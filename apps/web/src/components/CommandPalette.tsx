@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Brain, CornerDownLeft, FileText, Home, LayoutGrid, PenLine, Search, Wand2
+  Brain, CheckSquare, Compass, CornerDownLeft, FileText, Home, LayoutGrid, PenLine, Search, Settings, Archive, Wand2
 } from 'lucide-react';
 import { pinyin } from 'pinyin-pro';
 import { api } from '../api';
@@ -18,6 +18,8 @@ type ContentHit = { id: string; pageId?: string; title: string; excerpt?: string
 type Item =
   | { kind: 'page'; id: string; title: string; subtitle?: string }
   | { kind: 'command'; id: string; title: string; icon: React.ReactNode; run: () => void }
+  | { kind: 'task'; id: string; title: string; subtitle?: string; run: () => void }
+  | { kind: 'link'; id: string; title: string; subtitle?: string; run: () => void }
   | { kind: 'search'; id: string; title: string };
 
 /**
@@ -32,7 +34,7 @@ type Item =
  * to a page from its body text.
  */
 export function CommandPalette({
-  open, onClose, tree, onSelectPage, onNavigate, onNewNote, onRunSearch, workspaceId, spaceId
+  open, onClose, tree, onSelectPage, onNavigate, onNewNote, onRunSearch, workspaceId, spaceId, onOpenTask
 }: {
   open: boolean;
   onClose: () => void;
@@ -43,14 +45,16 @@ export function CommandPalette({
   onRunSearch: (q: string) => void;
   workspaceId: string;
   spaceId?: string | null;
+  onOpenTask?: (id: string) => void;
 }) {
   const [q, setQ] = useState('');
   const [active, setActive] = useState(0);
   const [contentHits, setContentHits] = useState<ContentHit[]>([]);
+  const [crossHits, setCrossHits] = useState<Item[]>([]);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (open) { setQ(''); setActive(0); setContentHits([]); setTimeout(() => inputRef.current?.focus(), 20); }
+    if (open) { setQ(''); setActive(0); setContentHits([]); setCrossHits([]); setTimeout(() => inputRef.current?.focus(), 20); }
   }, [open]);
 
   const flat = useMemo(() => flatten(tree), [tree]);
@@ -96,12 +100,47 @@ export function CommandPalette({
     return () => { clearTimeout(t); ctrl.abort(); };
   }, [q, workspaceId, spaceId]);
 
+  // Tasks and bookmarks are workspace-scoped; fetch them on demand so ⌘K is
+  // a real global entry point even while the user is in another module.
+  useEffect(() => {
+    const query = q.trim().toLowerCase();
+    if (!query || !workspaceId) { setCrossHits([]); return; }
+    const ctrl = new AbortController();
+    void Promise.all([
+      api<{ tasks: { id: string; title: string; status: string }[] }>(`/api/tasks?workspaceId=${workspaceId}`, { signal: ctrl.signal }),
+      api<{ groups: { links: { id: string; name: string; url: string }[] }[] }>(`/api/nav?workspaceId=${workspaceId}`, { signal: ctrl.signal })
+    ]).then(([taskData, navData]) => {
+      if (ctrl.signal.aborted) return;
+      const tasks: Item[] = (taskData.tasks ?? [])
+        .filter((t) => (t.title ?? '').toLowerCase().includes(query))
+        .slice(0, 5)
+        .map((t) => ({
+          kind: 'task', id: t.id, title: t.title, subtitle: '任务',
+          run: () => { if (onOpenTask) onOpenTask(t.id); else onNavigate('tasks'); }
+        }));
+      const links: Item[] = (navData.groups ?? [])
+        .flatMap((g) => g.links ?? [])
+        .filter((l) => (l.name ?? '').toLowerCase().includes(query) || (l.url ?? '').toLowerCase().includes(query))
+        .slice(0, 5)
+        .map((l) => ({
+          kind: 'link', id: l.id, title: l.name, subtitle: l.url,
+          run: () => { window.open(l.url, '_blank', 'noopener,noreferrer'); }
+        }));
+      setCrossHits([...tasks, ...links]);
+    }).catch(() => { if (!ctrl.signal.aborted) setCrossHits([]); });
+    return () => ctrl.abort();
+  }, [q, workspaceId, onNavigate, onOpenTask]);
+
   const commands = useMemo<Item[]>(() => [
     { kind: 'command', id: 'new', title: '新建笔记', icon: <PenLine size={15} />, run: onNewNote },
     { kind: 'command', id: 'home', title: '前往首页', icon: <Home size={15} />, run: () => onNavigate('home') },
     { kind: 'command', id: 'organize', title: '前往智能整理', icon: <Wand2 size={15} />, run: () => onNavigate('organize') },
     { kind: 'command', id: 'ask', title: '前往知识问答', icon: <Brain size={15} />, run: () => onNavigate('ask') },
-    { kind: 'command', id: 'map', title: '前往关系图', icon: <LayoutGrid size={15} />, run: () => onNavigate('map') }
+    { kind: 'command', id: 'map', title: '前往关系图', icon: <LayoutGrid size={15} />, run: () => onNavigate('map') },
+    { kind: 'command', id: 'tasks', title: '打开任务管理', icon: <CheckSquare size={15} />, run: () => onNavigate('tasks') },
+    { kind: 'command', id: 'nav', title: '打开常用导航', icon: <Compass size={15} />, run: () => onNavigate('nav') },
+    { kind: 'command', id: 'archive', title: '打开归档中心', icon: <Archive size={15} />, run: () => onNavigate('archive') },
+    { kind: 'command', id: 'settings', title: '打开设置', icon: <Settings size={15} />, run: () => onNavigate('settings') }
   ], [onNavigate, onNewNote]);
 
   const sections = useMemo<{ label?: string; items: Item[] }[]>(() => {
@@ -130,10 +169,11 @@ export function CommandPalette({
     const out: { label?: string; items: Item[] }[] = [];
     if (pageHits.length) out.push({ label: '标题匹配', items: pageHits });
     if (contentHitsItems.length) out.push({ label: '内容匹配', items: contentHitsItems });
+    if (crossHits.length) out.push({ label: '任务与书签', items: crossHits });
     if (cmdHits.length) out.push({ label: '命令', items: cmdHits });
     out.push({ items: [{ kind: 'search', id: 'search', title: `在全部笔记中搜索「${q.trim()}」` }] });
     return out;
-  }, [q, flat, pinyinIndex, contentHits, commands]);
+  }, [q, flat, pinyinIndex, contentHits, crossHits, commands]);
 
   const flatItems = useMemo(() => sections.flatMap((s) => s.items), [sections]);
 
@@ -143,7 +183,7 @@ export function CommandPalette({
 
   const choose = (item: Item) => {
     if (item.kind === 'page') onSelectPage(item.id);
-    else if (item.kind === 'command') item.run();
+    else if (item.kind === 'command' || item.kind === 'task' || item.kind === 'link') item.run();
     else onRunSearch(q.trim());
     onClose();
   };
@@ -183,6 +223,8 @@ export function CommandPalette({
                   >
                     <span className="cmdk-item-icon">
                       {item.kind === 'page' ? <FileText size={15} />
+                        : item.kind === 'task' ? <CheckSquare size={15} />
+                        : item.kind === 'link' ? <Compass size={15} />
                         : item.kind === 'search' ? <Search size={15} />
                         : (item as { icon: React.ReactNode }).icon}
                     </span>

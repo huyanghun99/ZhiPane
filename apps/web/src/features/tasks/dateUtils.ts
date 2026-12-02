@@ -162,11 +162,12 @@ export function generateRecurrenceSeries(
       ? new Date(parent.endDate).getTime() - new Date(parent.startDate).getTime()
       : (parent.estimatedDuration || 30) * 60 * 1000;
 
+  const interval = Math.max(1, parent.recurrenceInterval ?? 1);
   for (let i = 0; i < 100; i++) {
-    if (unit === 'day') current = addDays(current, 1);
-    else if (unit === 'week') current = addDays(current, 7);
-    else if (unit === 'month') current = addMonths(current, 1);
-    else if (unit === 'year') current = addMonths(current, 12);
+    if (unit === 'day') current = addDays(current, interval);
+    else if (unit === 'week') current = addDays(current, 7 * interval);
+    else if (unit === 'month') current = addMonths(current, interval);
+    else if (unit === 'year') current = addMonths(current, 12 * interval);
     else break;
 
     const checkStart = startOfDay(current);

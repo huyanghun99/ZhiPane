@@ -1,40 +1,13 @@
 import { Hono } from 'hono';
-import { mkdir, writeFile, readFile, unlink } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { env } from '../env';
 import { db } from '../db/client';
 import { attachments, pages } from '@zhipane/db';
 import { canEditPage, canViewPage } from '../services/permission.service';
-
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
-
-// Allow-list of accepted MIME types. Anything else is rejected (no executable /
-// html / svg uploads that could lead to stored XSS or RCE).
-const ALLOWED_MIME = new Set<string>([
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-  'image/bmp',
-  'image/avif',
-  'application/pdf',
-  'text/plain',
-  'text/markdown',
-  'text/csv',
-  'application/json',
-  'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.ms-excel',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'video/mp4',
-  'video/webm',
-  'audio/mpeg',
-  'audio/wav',
-  'audio/webm'
-]);
+import { AttachmentError, storeAttachment } from '../services/attachments.service';
 
 export const attachmentRoutes = new Hono<AppEnv>();
 attachmentRoutes.use('*', authMiddleware);
@@ -55,37 +28,22 @@ attachmentRoutes.post('/upload', async (c) => {
   if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
 
   const buffer = Buffer.from(await file.arrayBuffer());
-  if (buffer.length === 0) return c.json({ error: 'empty file' }, 400);
-  if (buffer.length > MAX_UPLOAD_BYTES) return c.json({ error: 'file too large' }, 413);
-
   const mime = file.type || 'application/octet-stream';
-  if (!ALLOWED_MIME.has(mime)) return c.json({ error: 'unsupported file type' }, 415);
-
-  // Sanitize the display name: strip path separators and non-printable /
-  // control characters. This is for presentation only - the on-disk key is
-  // generated below and never contains user input, so path traversal is
-  // impossible regardless.
-  const rawName = (file.name || 'upload').replace(/[/\\]/g, '_');
-  const safeName = rawName.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) || 'upload';
-
-  const ext = safeName.includes('.') ? '.' + safeName.split('.').pop()!.slice(0, 12) : '';
-  const storageKey = join(page.workspaceId, page.spaceId, `${randomUUID()}${ext}`);
-  const diskPath = join(env.UPLOAD_DIR, storageKey);
-  await mkdir(join(env.UPLOAD_DIR, page.workspaceId, page.spaceId), { recursive: true });
-  await writeFile(diskPath, buffer);
-
-  const [row] = await db.insert(attachments).values({
-    workspaceId: page.workspaceId,
-    spaceId: page.spaceId,
-    pageId,
-    uploaderId: user.id,
-    fileName: safeName,
-    mimeType: mime,
-    sizeBytes: buffer.length,
-    storageDriver: 'local',
-    storageKey
-  }).returning();
-  return c.json({ attachment: row }, 201);
+  try {
+    const row = await storeAttachment({
+      workspaceId: page.workspaceId,
+      spaceId: page.spaceId,
+      pageId,
+      uploaderId: user.id,
+      fileName: file.name || 'upload',
+      mimeType: mime,
+      buffer
+    });
+    return c.json({ attachment: row }, 201);
+  } catch (err) {
+    if (err instanceof AttachmentError) return c.json({ error: err.message }, err.status as never);
+    throw err;
+  }
 });
 
 attachmentRoutes.get('/', async (c) => {

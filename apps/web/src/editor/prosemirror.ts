@@ -28,6 +28,27 @@ const BLOCK_TYPES = new Set([
   'toggle'
 ]);
 
+/**
+ * Defensive cleanup before feeding a document to Tiptap. Imported Markdown
+ * may contain `{"type":"text","text":""}` nodes; ProseMirror throws
+ * "Empty text nodes are not allowed" and `setContent` leaves a blank editor.
+ */
+export function sanitizeProseMirrorDoc<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((child) => sanitizeProseMirrorDoc(child))
+      .filter((child) => {
+        const n = child as PMNode | null;
+        return !(n && typeof n === 'object' && n.type === 'text' && !n.text);
+      }) as unknown as T;
+  }
+  const node = value as unknown as PMNode;
+  const out: PMNode = { ...node };
+  if (Array.isArray(node.content)) out.content = sanitizeProseMirrorDoc(node.content);
+  return out as unknown as T;
+}
+
 export function extractText(node: PMNode | null | undefined): string {
   if (!node) return '';
   const out: string[] = [];

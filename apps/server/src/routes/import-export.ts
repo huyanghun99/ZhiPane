@@ -8,9 +8,20 @@ import { pages } from '@zhipane/db';
 import { canViewPage, canViewSpace, canEditSpace } from '../services/permission.service';
 import { enqueueJob } from '../services/job-runner';
 import { tokenizeChineseFriendly } from '../utils/text';
+import { markdownToProseMirror } from '../utils/markdown';
 
 export const importExportRoutes = new Hono<AppEnv>();
 importExportRoutes.use('*', authMiddleware);
+
+function nodeText(node: any): string {
+  if (!node) return '';
+  if (typeof node.text === 'string') return node.text;
+  return (node.content ?? []).map(nodeText).join('');
+}
+
+function tableRowMarkdown(row: any): string {
+  return `| ${(row?.content ?? []).map((cell: unknown) => nodeText(cell).replace(/\|/g, '\\|')).join(' | ')} |`;
+}
 
 function docToMarkdown(title: string, contentJson: unknown, textContent: string): string {
   const lines: string[] = [`# ${title}`, ''];
@@ -21,6 +32,15 @@ function docToMarkdown(title: string, contentJson: unknown, textContent: string)
         lines.push(`## ${(block.content ?? []).map((n) => n.text ?? '').join('')}`, '');
       } else if (block.type === 'codeBlock') {
         lines.push('```', (block.content ?? []).map((n) => n.text ?? '').join(''), '```', '');
+      } else if (block.type === 'table') {
+        const rows = (block as unknown as { content?: unknown[] }).content ?? [];
+        if (rows.length) {
+          lines.push(tableRowMarkdown(rows[0]));
+          const width = (rows[0] as { content?: unknown[] }).content?.length ?? 0;
+          lines.push(`| ${Array.from({ length: width }, () => '---').join(' | ')} |`);
+          for (const row of rows.slice(1)) lines.push(tableRowMarkdown(row));
+          lines.push('');
+        }
       } else {
         const text = (block.content ?? []).map((n) => n.text ?? '').join('');
         if (text) lines.push(text, '');
@@ -60,7 +80,7 @@ importExportRoutes.post('/import/markdown', zValidator('json', importMarkdownSch
   if (!(await canEditSpace(user.id, input.spaceId))) return c.json({ error: 'Forbidden' }, 403);
   const [page] = await db.insert(pages).values({
     workspaceId: input.workspaceId, spaceId: input.spaceId, title: input.title,
-    contentJson: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: input.content }] }] },
+    contentJson: markdownToProseMirror(input.content),
     textContent: input.content, ftsTokens: tokenizeChineseFriendly(`${input.title}\n${input.content}`),
     createdById: user.id, updatedById: user.id, llmDirtyReason: 'import'
   }).returning();

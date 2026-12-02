@@ -1,25 +1,30 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { zValidator } from '@hono/zod-validator';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
-import { navGroups, navLinks, navSearchEngines, workspaceMembers, workspaces } from '@zhipane/db';
+import { navGroups, navLinks, navSearchEngines } from '@zhipane/db';
+import { canViewWorkspace } from '../services/permission.service';
 
 export const navRoutes = new Hono<AppEnv>();
 navRoutes.use('*', authMiddleware);
 
-/** Resolve the caller's primary workspace (personal workbench scope). */
-async function getUserWorkspaceId(userId: string): Promise<string> {
-  const [wm] = await db
-    .select({ workspaceId: workspaces.id })
-    .from(workspaceMembers)
-    .innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
-    .where(eq(workspaceMembers.userId, userId))
-    .orderBy(workspaces.createdAt)
-    .limit(1);
-  if (!wm) throw new Error('No workspace found for user');
-  return wm.workspaceId;
+/** Navigation is workspace-scoped; the UI always sends the active workspace. */
+async function resolveWorkspace(c: Context, userId: string): Promise<string> {
+  let raw = c.req.query('workspaceId');
+  if (!raw && c.req.method !== 'GET') {
+    try {
+      const body = await c.req.json() as { workspaceId?: unknown };
+      if (typeof body?.workspaceId === 'string') raw = body.workspaceId;
+    } catch { /* bodyless DELETE / empty body */ }
+  }
+  if (!raw || !/^[0-9a-f-]{36}$/i.test(raw) || !(await canViewWorkspace(userId, raw))) {
+    throw new HTTPException(403, { message: 'workspaceId is missing or not accessible' });
+  }
+  return raw;
 }
 
 const DEFAULT_ENGINE = { name: 'Bing', urlTemplate: 'https://cn.bing.com/search?q=%s' };
@@ -27,7 +32,7 @@ const DEFAULT_ENGINE = { name: 'Bing', urlTemplate: 'https://cn.bing.com/search?
 // ---------------------------------------------------------------- read
 navRoutes.get('/', async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const [groups, links] = await Promise.all([
     db.select().from(navGroups).where(eq(navGroups.workspaceId, workspaceId)).orderBy(asc(navGroups.position), asc(navGroups.title)),
     db
@@ -54,7 +59,7 @@ const groupInput = z.object({ title: z.string().min(1).max(120), position: z.num
 
 navRoutes.post('/groups', zValidator('json', groupInput), async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const body = c.req.valid('json');
   const [row] = await db
     .insert(navGroups)
@@ -65,7 +70,7 @@ navRoutes.post('/groups', zValidator('json', groupInput), async (c) => {
 
 navRoutes.patch('/groups/:id', zValidator('json', groupInput.partial()), async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
   const body = c.req.valid('json');
   const [row] = await db
@@ -79,7 +84,7 @@ navRoutes.patch('/groups/:id', zValidator('json', groupInput.partial()), async (
 
 navRoutes.delete('/groups/:id', async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
   const [row] = await db
     .delete(navGroups)
@@ -99,7 +104,7 @@ const linkInput = z.object({
 
 navRoutes.post('/groups/:id/links', zValidator('json', linkInput), async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const groupId = c.req.param('id');
   const body = c.req.valid('json');
   const [group] = await db.select().from(navGroups).where(and(eq(navGroups.id, groupId), eq(navGroups.workspaceId, workspaceId))).limit(1);
@@ -159,7 +164,7 @@ const reorderSchema = z.object({
 
 navRoutes.post('/reorder', zValidator('json', reorderSchema), async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const body = c.req.valid('json');
   await db.transaction(async (tx) => {
     if (body.groups) {
@@ -181,7 +186,7 @@ navRoutes.post('/reorder', zValidator('json', reorderSchema), async (c) => {
 // ---------------------------------------------------------------- search engine
 navRoutes.get('/search-engine', async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const rows = await db.select().from(navSearchEngines).where(eq(navSearchEngines.workspaceId, workspaceId)).orderBy(asc(navSearchEngines.isDefault));
   if (rows.length === 0) {
     const [created] = await db.insert(navSearchEngines).values({ workspaceId, ...DEFAULT_ENGINE, isDefault: true }).returning();
@@ -199,25 +204,34 @@ const engineInput = z.object({
 
 navRoutes.put('/search-engine', zValidator('json', engineInput), async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const body = c.req.valid('json');
   if (!/^https?:\/\//.test(body.urlTemplate) || !body.urlTemplate.includes('%s')) {
     return c.json({ error: 'urlTemplate must be an http(s) URL containing %s' }, 400);
+  }
+  let desiredDefault = body.isDefault;
+  if (body.id && desiredDefault === undefined) {
+    const [existing] = await db.select({ isDefault: navSearchEngines.isDefault })
+      .from(navSearchEngines)
+      .where(and(eq(navSearchEngines.id, body.id), eq(navSearchEngines.workspaceId, workspaceId)))
+      .limit(1);
+    if (!existing) return c.json({ error: 'Not found' }, 404);
+    desiredDefault = existing.isDefault;
   }
   let row;
   if (body.id) {
     [row] = await db
       .update(navSearchEngines)
-      .set({ name: body.name, urlTemplate: body.urlTemplate, isDefault: body.isDefault ?? false })
+      .set({ name: body.name, urlTemplate: body.urlTemplate, isDefault: desiredDefault ?? false })
       .where(and(eq(navSearchEngines.id, body.id), eq(navSearchEngines.workspaceId, workspaceId)))
       .returning();
   } else {
     [row] = await db
       .insert(navSearchEngines)
-      .values({ workspaceId, name: body.name, urlTemplate: body.urlTemplate, isDefault: body.isDefault ?? false })
+      .values({ workspaceId, name: body.name, urlTemplate: body.urlTemplate, isDefault: desiredDefault ?? false })
       .returning();
   }
-  if (body.isDefault) {
+  if (desiredDefault) {
     await db.update(navSearchEngines).set({ isDefault: false })
       .where(and(eq(navSearchEngines.workspaceId, workspaceId), sql`${navSearchEngines.id} <> ${row.id}`));
     row = { ...row, isDefault: true };
@@ -225,10 +239,26 @@ navRoutes.put('/search-engine', zValidator('json', engineInput), async (c) => {
   return c.json({ engine: row });
 });
 
+navRoutes.delete('/search-engine/:id', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  const id = c.req.param('id');
+  const [deleted] = await db.delete(navSearchEngines)
+    .where(and(eq(navSearchEngines.id, id), eq(navSearchEngines.workspaceId, workspaceId)))
+    .returning({ id: navSearchEngines.id });
+  if (!deleted) return c.json({ error: 'Not found' }, 404);
+  const remaining = await db.select().from(navSearchEngines)
+    .where(eq(navSearchEngines.workspaceId, workspaceId)).orderBy(asc(navSearchEngines.name));
+  if (remaining.length > 0 && !remaining.some((e) => e.isDefault)) {
+    await db.update(navSearchEngines).set({ isDefault: true }).where(eq(navSearchEngines.id, remaining[0].id));
+  }
+  return c.json({ ok: true });
+});
+
 // ---------------------------------------------------------------- export / import
 navRoutes.get('/export', async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const groups = await db.select().from(navGroups).where(eq(navGroups.workspaceId, workspaceId)).orderBy(asc(navGroups.position));
   const links = await db.select().from(navLinks).innerJoin(navGroups, eq(navGroups.id, navLinks.groupId))
     .where(eq(navGroups.workspaceId, workspaceId)).orderBy(asc(navLinks.position));
@@ -251,7 +281,7 @@ const importSchema = z.object({
 
 navRoutes.post('/import', zValidator('json', importSchema), async (c) => {
   const user = c.get('user');
-  const workspaceId = await getUserWorkspaceId(user.id);
+  const workspaceId = await resolveWorkspace(c, user.id);
   const body = c.req.valid('json');
   const created = [];
   await db.transaction(async (tx) => {

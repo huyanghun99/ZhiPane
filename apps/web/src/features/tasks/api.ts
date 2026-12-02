@@ -4,7 +4,7 @@ import { api, post, patch, del } from '../../api';
  * Task model mirrors ZenithFlow's, extended with ZhiPane's `today` status and
  * `priority` field. `scheduled` places a task on the calendar/gantt timeline.
  */
-export type TaskStatus = 'inbox' | 'today' | 'next' | 'waiting' | 'someday' | 'done' | 'scheduled';
+export type TaskStatus = 'inbox' | 'today' | 'next' | 'waiting' | 'someday' | 'done' | 'scheduled' | 'cancelled';
 export type TaskPriority = 'none' | 'low' | 'medium' | 'high';
 export type RecurrenceUnit = 'day' | 'week' | 'month' | 'year';
 export type FocusKind = 'focus' | 'short_break' | 'long_break';
@@ -29,6 +29,8 @@ export interface Task {
   workspaceId: string;
   spaceId: string | null;
   projectId: string | null;
+  /** Page in the knowledge base this task was captured from. */
+  pageId: string | null;
   createdById: string;
   title: string;
   notes: string | null;
@@ -79,7 +81,8 @@ export const GTD_COLUMNS: { key: TaskStatus; label: string; hint: string }[] = [
   { key: 'scheduled', label: '已排期', hint: '已安排到日历' },
   { key: 'waiting', label: '等待中', hint: '等待他人/外部' },
   { key: 'someday', label: '将来/也许', hint: '有空再做' },
-  { key: 'done', label: '已完成', hint: '已归档' }
+  { key: 'done', label: '已完成', hint: '已归档' },
+  { key: 'cancelled', label: '已取消', hint: '不再执行，不计入完成率' }
 ];
 
 export const PRIORITY_META: Record<TaskPriority, { label: string; weight: number; color: string }> = {
@@ -102,18 +105,29 @@ export const RECURRENCE_LABELS: Record<string, string> = {
   year: '每年'
 };
 
+// The shell owns the active workspace and injects it here on every change.
+let activeWorkspaceId = '';
+export function setTaskWorkspaceId(id: string) { activeWorkspaceId = id; }
+function wsParams(base: URLSearchParams = new URLSearchParams()): URLSearchParams {
+  if (activeWorkspaceId) base.set('workspaceId', activeWorkspaceId);
+  return base;
+}
+function wsBody<T extends object>(body: T): T & { workspaceId?: string } {
+  return activeWorkspaceId ? { ...body, workspaceId: activeWorkspaceId } : body;
+}
+
 // ------------------------------------------------------------- projects
 export function listProjects(): Promise<{ projects: Project[] }> {
-  return api('/api/tasks/projects');
+  return api(`/api/tasks/projects?${wsParams()}`);
 }
 export function createProject(input: Partial<Project>): Promise<{ project: Project }> {
-  return post('/api/tasks/projects', input);
+  return post('/api/tasks/projects', wsBody(input));
 }
 export function updateProject(id: string, input: Partial<Project>): Promise<{ project: Project }> {
-  return patch(`/api/tasks/projects/${id}`, input);
+  return patch(`/api/tasks/projects/${id}`, wsBody(input));
 }
 export function deleteProject(id: string): Promise<{ ok: boolean }> {
-  return del(`/api/tasks/projects/${id}`);
+  return del(`/api/tasks/projects/${id}?${wsParams()}`);
 }
 
 // ---------------------------------------------------------------- tasks
@@ -126,26 +140,25 @@ export interface TaskQuery {
 }
 
 export function listTasks(q: TaskQuery = {}): Promise<{ tasks: Task[] }> {
-  const p = new URLSearchParams();
+  const p = wsParams();
   if (q.status) p.set('status', q.status);
   if (q.projectId) p.set('projectId', q.projectId);
   if (q.from) p.set('from', q.from);
   if (q.to) p.set('to', q.to);
-  const s = p.toString();
-  return api(`/api/tasks${s ? `?${s}` : ''}`);
+  return api(`/api/tasks?${p}`);
 }
 export function createTask(input: Partial<Task>): Promise<{ task: Task }> {
-  return post('/api/tasks', input);
+  return post('/api/tasks', wsBody(input));
 }
 export function updateTask(id: string, input: Partial<Task>): Promise<{ task: Task }> {
-  return patch(`/api/tasks/${id}`, input);
+  return patch(`/api/tasks/${id}`, wsBody(input));
 }
 export function deleteTask(id: string): Promise<{ ok: boolean }> {
-  return del(`/api/tasks/${id}`);
+  return del(`/api/tasks/${id}?${wsParams()}`);
 }
 /** Copy a task, applying overrides (ctrl-drag on calendar, session splitting). */
 export function duplicateTask(id: string, overrides: Partial<Task> = {}): Promise<{ task: Task }> {
-  return post(`/api/tasks/${id}/duplicate`, overrides);
+  return post(`/api/tasks/${id}/duplicate`, wsBody(overrides));
 }
 
 // -------------------------------------------------------- focus sessions
@@ -155,10 +168,12 @@ export function logFocusSession(input: {
   durationSeconds?: number;
   startedAt?: string;
 }): Promise<{ session: FocusSession }> {
-  return post('/api/tasks/focus', input);
+  return post('/api/tasks/focus', wsBody(input));
 }
 export function listFocusSessions(taskId?: string): Promise<{ sessions: FocusSession[] }> {
-  return api(`/api/tasks/focus${taskId ? `?taskId=${taskId}` : ''}`);
+  const p = wsParams();
+  if (taskId) p.set('taskId', taskId);
+  return api(`/api/tasks/focus?${p}`);
 }
 
 // ------------------------------------------------------------------- AI
@@ -167,8 +182,8 @@ export function listFocusSessions(taskId?: string): Promise<{ sessions: FocusSes
 export function aiBreakdown(input: { title: string; notes?: string; count?: number }): Promise<{
   subtasks: { title: string; estimatedDuration: number }[];
 }> {
-  return post('/api/tasks/ai/breakdown', input);
+  return post('/api/tasks/ai/breakdown', wsBody(input));
 }
 export function aiPrioritize(taskIds?: string[]): Promise<{ ranking: { id: string; reason: string }[] }> {
-  return post('/api/tasks/ai/prioritize', taskIds ? { taskIds } : {});
+  return post('/api/tasks/ai/prioritize', wsBody(taskIds ? { taskIds } : {}));
 }

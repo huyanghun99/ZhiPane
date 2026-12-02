@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAdaptivePolling } from '../../hooks/useAdaptivePolling';
-import { Archive, Brain, Check, Layers, Link2, Network, Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Trash2, X, Zap } from 'lucide-react';
+import { Archive, Brain, Check, ChevronRight, Layers, Link2, Network, Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Trash2, X, Zap } from 'lucide-react';
 import { api, post, consolidateSpace, getJob, skipPageLlm, updateTopic, archiveTopic, reactivateTopic, deleteTopic } from '../../api';
 import { GraphView } from '../../GraphView';
 import { useToast } from '../../components/Toast';
@@ -19,11 +19,19 @@ type WikiTopic = {
   // Phase B (B2.1/B2.3): fields needed for manual edit / archive / delete.
   pinned?: boolean; lifecycleStatus?: string; publicationStatus?: string;
   contentJson?: unknown;
+  pageType?: string;
 };
 
+type WikiDomain = {
+  id: string; name: string; slug: string; summary: string;
+  keyPoints?: Array<{ title: string; detail: string; topicId?: string }>;
+  topicIds: string[]; source: string; confidence: number;
+};
 type InboxItem = { id: string; title: string; llmProcessStatus: string; updatedAt?: string };
 
 type WikiError = { id: string; title: string; wikiErrorMessage: string };
+
+const TOPIC_TYPE_LABEL: Record<string, string> = { topic: '概念', entity: '实体', decision: '决策', contradiction: '矛盾', answer: '回答' };
 
 const TOPIC_STATUS_LABEL: Record<string, string> = {
   suggested: '待审阅', accepted: '已采纳', user_edited: '已编辑', stale: '待更新', archived: '已归档', synthesis_failed: '综合失败'
@@ -90,6 +98,8 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   // Phase B3.2: Topic list dimension filters (lifecycle + source).
   const [topicLifecycle, setTopicLifecycle] = useState<'active' | 'archived'>('active');
   const [topicSource, setTopicSource] = useState<'all' | 'ai' | 'user'>('all');
+  const [groupByDomain, setGroupByDomain] = useState(true);
+  const [collapsedDomains, setCollapsedDomains] = useState<Set<string>>(() => new Set());
 
   const [hasActivity, setHasActivity] = useState(false);
   const poll = useAdaptivePolling({ enabled: !!space, hasActivity });
@@ -111,18 +121,41 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   });
   const suggestions = suggData?.suggestions ?? [];
 
-  const { data: topicData, isLoading: topicLoading, isError: topicError, error: topicErr, refetch: refetchTopics } = useQuery<{ topics: WikiTopic[] }>({
+  const { data: topicData, isLoading: topicLoading, isError: topicError, error: topicErr, refetch: refetchTopics } = useQuery<{ topics: WikiTopic[]; domains?: WikiDomain[] }>({
     queryKey: ['topics', space.id, topicLifecycle],
     queryFn: () => api(`/api/llm-wiki/topics?spaceId=${space.id}${topicLifecycle === 'archived' ? '&lifecycle=archived' : ''}`),
     refetchInterval: poll
   });
   const topics = topicData?.topics ?? [];
+  const domains = topicData?.domains ?? [];
   // Phase B3.2: client-side source filter (ai-generated vs user-created).
   const visibleTopics = useMemo(() => {
     if (topicSource === 'all') return topics;
     if (topicSource === 'ai') return topics.filter((t) => t.source === 'ai_generated');
     return topics.filter((t) => t.source !== 'ai_generated');
   }, [topics, topicSource]);
+
+  // 领域视图：把平铺主题按 WorkBuddy 标注的领域折叠展示。
+  const groupedTopics = useMemo(() => {
+    if (!groupByDomain || domains.length === 0) return null;
+    const groups = domains
+      .map((d) => {
+        const ids: string[] = Array.isArray(d.topicIds)
+          ? d.topicIds
+          : Array.isArray((d as unknown as { topic_ids?: string[] }).topic_ids)
+            ? (d as unknown as { topic_ids: string[] }).topic_ids
+            : [];
+        return { domain: d, items: visibleTopics.filter((t) => ids.includes(t.id)) };
+      })
+      .filter((g) => g.items.length > 0);
+    const assigned = new Set(groups.flatMap((g) => g.items.map((t) => t.id)));
+    const loose = visibleTopics.filter((t) => !assigned.has(t.id));
+    if (loose.length > 0) groups.push({
+      domain: { id: '__loose__', name: '未归领域', slug: 'loose', summary: '', topicIds: [], source: 'fallback', confidence: 0 },
+      items: loose
+    });
+    return groups;
+  }, [groupByDomain, domains, visibleTopics]);
 
   // Phase 0 task 6: surface pages whose Wiki artifact generation failed.
   const { data: wikiErrData } = useQuery<{ errors: WikiError[] }>({
@@ -159,10 +192,11 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const [doneIds, setDoneIds] = useState<Set<string>>(new Set());
   const markDone = (ids: string[]) => setDoneIds((p) => { const n = new Set(p); ids.forEach((i) => n.add(i)); return n; });
 
-  const bulkProcess = useMutation({
-    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => post(`/api/llm-wiki/pages/${id}/process-now`, {}))),
-    onSuccess: () => { markDone(inbox.map((p) => p.id)); qc.invalidateQueries({ queryKey: ['inbox', space.id] }); toast.success('已加入处理队列'); },
-    onError: (e) => toast.error(`操作失败：${(e as Error).message}`)
+  // Local inbox gesture only: marking as handled must not enqueue LLM jobs
+  // (that is what the per-page "立即处理" button is for).
+  const bulkMarkDone = useMutation({
+    mutationFn: async (ids: string[]) => ids,
+    onSuccess: (ids) => { markDone(ids); toast.success(`已将 ${ids.length} 篇标记为已处理`); }
   });
   const bulkIgnore = useMutation({
     mutationFn: (ids: string[]) => Promise.all(ids.map((id) => skipPageLlm(id))),
@@ -221,10 +255,19 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
     }
   });
 
-  // Low-risk (tag) suggestions are applied automatically — but transparently,
-  // via a toast — so the user always knows what changed (never "secret" edits).
+  // Low-risk suggestions are auto-applied only while the user's preference is
+  // on. RightPanel owns the preference and broadcasts changes in-tab.
+  const [autoApplyLow, setAutoApplyLow] = useState<boolean>(() => {
+    try { return (localStorage.getItem('zhipane:auto-apply-low') ?? localStorage.getItem('ml.autoApplyLowRiskTags')) !== '0'; } catch { return true; }
+  });
+  useEffect(() => {
+    const onPref = (e: Event) => setAutoApplyLow((e as CustomEvent<boolean>).detail);
+    window.addEventListener('zhipane:auto-apply-low', onPref);
+    return () => window.removeEventListener('zhipane:auto-apply-low', onPref);
+  }, []);
   const autoHandled = useRef<Set<string>>(new Set());
   useEffect(() => {
+    if (!autoApplyLow) return;
     for (const s of suggestions) {
       if (s.risk === 'low' && !autoHandled.current.has(s.id)) {
         autoHandled.current.add(s.id);
@@ -232,10 +275,10 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
           ?? (s.payload as { targetPageTitle?: string })?.targetPageTitle
           ?? (s.type === 'topic_proposal' ? '新主题' : '关联');
         accept.mutate(s.id);
-        toast.info(`已自动添加标签：${label}`);
+        toast.info(s.type === 'topic_proposal' ? `已采纳新主题：${label}` : `已自动添加标签：${label}`);
       }
     }
-  }, [suggestions, accept, toast]);
+  }, [suggestions, accept, toast, autoApplyLow]);
 
   const lowRiskIds = suggestions.filter((s) => s.risk === 'low').map((s) => s.id);
   const visibleSuggestions = suggestions.filter((s) => !snoozed.has(s.id));
@@ -396,7 +439,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
             <div className="batch-bar">
               <span className="muted small">待处理 {inbox.length} 篇</span>
               <div className="spacer" />
-              <button className="ghost sm" disabled={bulkProcess.isPending} onClick={() => bulkProcess.mutate(inbox.map((p) => p.id))}>
+              <button className="ghost sm" onClick={() => bulkMarkDone.mutate(inbox.map((p) => p.id))}>
                 <Check size={14} /> 全部标记已处理
               </button>
               <button className="ghost sm" disabled={bulkIgnore.isPending} onClick={() => bulkIgnore.mutate(inbox.map((p) => p.id))}>
@@ -451,9 +494,11 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
                 </label>
                 <span className="muted small">已选 {selected.size} / {visibleSuggestions.length}</span>
                 <div className="spacer" />
-                <button className="ghost sm" disabled={lowRiskIds.length === 0 || bulkAccept.isPending} onClick={() => bulkAccept.mutate(lowRiskIds)} title="一次性接受所有低风险建议">
-                  <Check size={14} /> 批量接受低风险（{lowRiskIds.length}）
-                </button>
+                {!autoApplyLow && (
+                  <button className="ghost sm" disabled={lowRiskIds.length === 0 || bulkAccept.isPending} onClick={() => bulkAccept.mutate(lowRiskIds)} title="一次性接受所有低风险建议">
+                    <Check size={14} /> 批量接受低风险（{lowRiskIds.length}）
+                  </button>
+                )}
                 <button className="primary sm" disabled={selected.size === 0 || bulkAccept.isPending} onClick={() => bulkAccept.mutate([...selected])}>
                   <Check size={14} /> 批量接受
                 </button>
@@ -494,6 +539,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
                 <button className={topicLifecycle === 'active' ? 'on' : ''} onClick={() => setTopicLifecycle('active')}>活跃</button>
                 <button className={topicLifecycle === 'archived' ? 'on' : ''} onClick={() => setTopicLifecycle('archived')}>已归档</button>
               </div>
+              <button className={`ghost sm${groupByDomain ? ' active' : ''}`} onClick={() => setGroupByDomain((v) => !v)} title="按领域分组">按领域</button>
               <select value={topicSource} onChange={(e) => setTopicSource(e.target.value as 'all' | 'ai' | 'user')} title="来源">
                 <option value="all">全部来源</option>
                 <option value="ai">AI 生成</option>
@@ -506,9 +552,9 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
               <>
                 {topicLoading && <SkeletonList rows={5} />}
                 {!topicLoading && visibleTopics.length === 0 && <EmptyState icon={<Network size={36} />} title={topicLifecycle === 'archived' ? '归档中暂无主题' : '暂无 Topic'} hint="处理笔记后，AI 会提炼候选主题；也可手动创建。" />}
-                {!topicLoading && visibleTopics.map((t) => (
+                {!topicLoading && !groupedTopics && visibleTopics.map((t) => (
               <button key={t.id} className={`topic-item${activeTopic?.id === t.id ? ' active' : ''}`} onClick={() => setActiveTopic(t)}>
-                <div><b>{t.title}</b><span className={`tag status-${t.status}`}>{TOPIC_STATUS_LABEL[t.status] ?? t.status}</span></div>
+                <div><b>{t.title}</b><span className={`tag status-${t.status}`}>{TOPIC_STATUS_LABEL[t.status] ?? t.status}</span>{t.pageType && t.pageType !== 'topic' && <span className="tag">{TOPIC_TYPE_LABEL[t.pageType] ?? t.pageType}</span>}</div>
                 {t.status === 'stale' && (
                   <button
                     className="stale-updated"
@@ -521,6 +567,30 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
                 {t.aiSummary && <p className="muted small topic-sum">{t.aiSummary}</p>}
               </button>
             ))}
+                {!topicLoading && groupedTopics && groupedTopics.map(({ domain, items }) => (
+                  <div className="topic-domain" key={domain.id}>
+                    <button className="topic-domain-head" onClick={() => setCollapsedDomains((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(domain.id)) next.delete(domain.id); else next.add(domain.id);
+                      return next;
+                    })}>
+                      <span className={`tree-caret${collapsedDomains.has(domain.id) ? '' : ' open'}`}><ChevronRight size={13} /></span>
+                      <b>{domain.name}</b><em>{items.length}</em>
+                      <span className="muted small">{domain.source === 'agent' ? '原始分组' : '自动归类'}</span>
+                    </button>
+                    {!collapsedDomains.has(domain.id) && (
+                      <>
+                        {domain.summary && <p className="muted small topic-domain-sum">{domain.summary}</p>}
+                        {items.map((t) => (
+                          <button key={t.id} className={`topic-item topic-item-nested${activeTopic?.id === t.id ? ' active' : ''}`} onClick={() => setActiveTopic(t)}>
+                            <div><b>{t.title}</b><span className={`tag status-${t.status}`}>{TOPIC_STATUS_LABEL[t.status] ?? t.status}</span>{t.pageType && t.pageType !== 'topic' && <span className="tag">{TOPIC_TYPE_LABEL[t.pageType] ?? t.pageType}</span>}</div>
+                            {t.aiSummary && <p className="muted small topic-sum">{t.aiSummary}</p>}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                ))}
               </>
             )}
           </div>

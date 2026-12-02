@@ -161,7 +161,9 @@ export const ExcalidrawView = memo(function ExcalidrawView({ node, updateAttribu
           <BlockPreview
             preview={preview}
             alt="whiteboard"
-            emptyText="点击「编辑」打开 Excalidraw 白板自由绘制"
+            emptyText={elements.length
+              ? `白板包含 ${elements.length} 个图元，点击「编辑」查看并生成预览图`
+              : '点击「编辑」打开 Excalidraw 白板自由绘制'}
             width={width}
             updateAttributes={updateAttributes}
             onEdit={startEdit}

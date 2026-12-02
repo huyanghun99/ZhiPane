@@ -302,6 +302,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Build the embeddings endpoint from a user-supplied base URL.
+ *
+ * People configure either a bare base (`https://host/v1`), the full endpoint
+ * (`https://host/v1/embeddings`) or the singular variant (`/v1/embedding`).
+ * Blindly appending `/embeddings` produced `/v1/embedding/embeddings` (404).
+ */
+export function embeddingEndpoint(baseUrl: string): string {
+  const clean = (baseUrl || '').replace(/\/+$/, '');
+  if (/\/embeddings$/i.test(clean)) return clean;
+  if (/\/embedding$/i.test(clean)) return clean.replace(/\/embedding$/i, '/embeddings');
+  return clean + '/embeddings';
+}
+
 export class OpenAICompatibleProvider implements AiProvider {
   private lastUsage: AiUsage | null = null;
   readonly embeddingModel: string;
@@ -376,8 +390,11 @@ export class OpenAICompatibleProvider implements AiProvider {
 
   async embed(text: string): Promise<number[]> {
     const res = await fetchWithRetry(
-      `${this.opts.embeddingBaseUrl.replace(/\/$/, '')}/embeddings`,
-      { method: 'POST', headers: this.headers(this.opts.embeddingApiKey), body: JSON.stringify({ model: this.opts.embeddingModel, input: text, dimensions: this.opts.embeddingDimension, encoding_format: 'float' }) },
+      embeddingEndpoint(this.opts.embeddingBaseUrl),
+      // `dimensions` is NOT sent: OpenAI accepts it but SiliconFlow / bge-m3
+      // and many other providers reject the whole request with 400. The
+      // returned vector is aligned to embeddingDimension locally instead.
+      { method: 'POST', headers: this.headers(this.opts.embeddingApiKey), body: JSON.stringify({ model: this.opts.embeddingModel, input: text, encoding_format: 'float' }) },
       { timeoutMs: 60_000 }
     );
     if (!res.ok) {
@@ -394,8 +411,8 @@ export class OpenAICompatibleProvider implements AiProvider {
   async embedBatch(texts: string[]): Promise<number[][]> {
     if (texts.length === 0) return [];
     const res = await fetchWithRetry(
-      `${this.opts.embeddingBaseUrl.replace(/\/$/, '')}/embeddings`,
-      { method: 'POST', headers: this.headers(this.opts.embeddingApiKey), body: JSON.stringify({ model: this.opts.embeddingModel, input: texts, dimensions: this.opts.embeddingDimension, encoding_format: 'float' }) },
+      embeddingEndpoint(this.opts.embeddingBaseUrl),
+      { method: 'POST', headers: this.headers(this.opts.embeddingApiKey), body: JSON.stringify({ model: this.opts.embeddingModel, input: texts, encoding_format: 'float' }) },
       { timeoutMs: 60_000 }
     );
     if (!res.ok) {

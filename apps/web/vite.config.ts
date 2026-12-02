@@ -42,7 +42,9 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       proxy: {
         '/api': { target: 'http://127.0.0.1:39280', changeOrigin: true },
-        '/health': { target: 'http://127.0.0.1:39280', changeOrigin: true }
+        '/health': { target: 'http://127.0.0.1:39280', changeOrigin: true },
+        '/mcp': { target: 'http://127.0.0.1:39280', changeOrigin: true },
+        '/caldav': { target: 'http://127.0.0.1:39280', changeOrigin: true }
       }
     },
     // `vite preview` (production build) does NOT inherit `server.proxy`, so we
@@ -52,7 +54,9 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       proxy: {
         '/api': { target: 'http://127.0.0.1:39280', changeOrigin: true },
-        '/health': { target: 'http://127.0.0.1:39280', changeOrigin: true }
+        '/health': { target: 'http://127.0.0.1:39280', changeOrigin: true },
+        '/mcp': { target: 'http://127.0.0.1:39280', changeOrigin: true },
+        '/caldav': { target: 'http://127.0.0.1:39280', changeOrigin: true }
       }
     },
     build: {

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Brain, Check, FileText, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Brain, Check, FileText, Plus, Sparkles } from 'lucide-react';
 
 const STEPS = [
   { icon: <Sparkles size={22} />, title: '创建空间', desc: '在左侧新建一个空间（项目 / 领域 / 资料），把相关笔记归拢在一起。' },
@@ -12,16 +12,23 @@ const STEPS = [
  * localStorage) so returning users are never interrupted. Purely client-side —
  * no backend endpoint.
  */
-export function Onboarding({ onClose }: { onClose: () => void }) {
+export function Onboarding({ onClose, onCreateSpace }: { onClose: () => void; onCreateSpace?: () => void }) {
   const [step, setStep] = useState(0);
   const finish = () => {
-    try { localStorage.setItem('ml.onboarded', '1'); } catch { /* ignore */ }
+    try { localStorage.setItem('zhipane:onboarded', '1'); } catch { /* ignore */ }
     onClose();
   };
+  const finishRef = useRef(finish);
+  finishRef.current = finish;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') finishRef.current(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   const last = step === STEPS.length - 1;
 
   return (
-    <div className="cmdk-backdrop" onClick={finish}>
+    <div className="cmdk-backdrop">
       <div className="onboarding" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="新手引导">
         <div className="onboarding-head">
           <span className="onboarding-brand"><Sparkles size={16} /> ZhiPane</span>
@@ -36,6 +43,11 @@ export function Onboarding({ onClose }: { onClose: () => void }) {
           </div>
         </div>
         <div className="onboarding-actions">
+          {step === 0 && onCreateSpace && (
+            <button className="ghost sm" onClick={() => { onCreateSpace(); finish(); }}>
+              <Plus size={14} /> 立即创建空间
+            </button>
+          )}
           {step > 0 && <button className="ghost sm" onClick={() => setStep(step - 1)}>上一步</button>}
           <button className="primary sm" onClick={() => (last ? finish() : setStep(step + 1))}>
             {last ? <><Check size={14} /> 开始使用</> : '下一步'}

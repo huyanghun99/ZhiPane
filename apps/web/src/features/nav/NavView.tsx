@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Check, Plus, Search, Download, Upload, Pencil, Trash2, Settings as SettingsIcon, X
+  Check, Plus, Search, Download, Upload, Pencil, Star, Trash2, Settings as SettingsIcon, X
 } from 'lucide-react';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import {
   listNav, createGroup, updateGroup, deleteGroup, createLink, updateLink, deleteLink,
-  recordOpen, reorderNav, getSearchEngines, setSearchEngine, exportNav, importNav,
+  recordOpen, reorderNav, getSearchEngines, setSearchEngine, deleteSearchEngine, exportNav, importNav,
   type NavGroup, type SearchEngine, buildSearchUrl, firstChar
 } from './api';
 
 const DEFAULT_ENGINE: SearchEngine = { id: '', workspaceId: '', name: 'Bing', urlTemplate: 'https://cn.bing.com/search?q=%s', isDefault: true };
+
+function faviconUrl(url: string): string {
+  try { return `https://icons.duckduckgo.com/ip3/${new URL(url).hostname}.ico`; }
+  catch { return ''; }
+}
 
 /** Isolated clock — owns its own 1s tick so the whole nav tree doesn't
  *  re-render every second just to refresh the time display. */
@@ -53,7 +58,7 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const [editMode, setEditMode] = useState(false);
   const [search, setSearch] = useState('');
   const [engineModal, setEngineModal] = useState(false);
-  const [engineDraft, setEngineDraft] = useState({ name: '', urlTemplate: '' });
+  const [engineDraft, setEngineDraft] = useState({ id: '' as string | undefined, name: '', urlTemplate: '' });
 
   // mutations
   const invalidate = useCallback(() => qc.invalidateQueries({ queryKey: ['nav', workspaceId] }), [qc, workspaceId]);
@@ -84,13 +89,42 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     mutationFn: setSearchEngine,
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); setEngineModal(false); toast.success('搜索引擎已保存'); }
   });
+  const engineDeleteMut = useMutation({
+    mutationFn: deleteSearchEngine,
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); toast.success('搜索引擎已删除'); }
+  });
 
-  // search submit
+  // Local bookmarks are filtered live; the same input can still launch an
+  // external search with a temporary engine prefix (g/b/add engine name).
+  const [sortByOpens, setSortByOpens] = useState(false);
+  const localHits = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = q
+      ? groups
+          .map((g) => ({ ...g, links: g.links.filter((l) =>
+            (l.name ?? '').toLowerCase().includes(q) || (l.url ?? '').toLowerCase().includes(q)) }))
+          .filter((g) => g.links.length > 0)
+      : groups;
+    return sortByOpens
+      ? filtered.map((g) => ({ ...g, links: [...g.links].sort((a, b) => (b.openCount ?? 0) - (a.openCount ?? 0)) }))
+      : filtered;
+  }, [groups, search, sortByOpens]);
+
   const onSearch = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key !== 'Enter') return;
-    const q = search.trim();
+    let q = search.trim();
     if (!q) return;
-    window.open(buildSearchUrl(activeEngine.urlTemplate, q), '_blank');
+    const prefix = q.match(/^(\S+)\s+(.+)$/);
+    let engine = activeEngine;
+    if (prefix) {
+      const hit = engines.find((en) => en.name.toLowerCase() === prefix[1].toLowerCase());
+      if (hit) { engine = hit; q = prefix[2]; }
+    }
+    const direct = /^https?:\/\//i.test(q) ? q : /^[\w-]+(\.[\w-]+)+/.test(q) ? `https://${q}` : null;
+    if (direct) { window.open(direct, '_blank', 'noopener,noreferrer'); setSearch(''); return; }
+    const flat = localHits.flatMap((g) => g.links);
+    if (flat.length === 1) { onOpenLink(flat[0].id, flat[0].url); setSearch(''); return; }
+    window.open(buildSearchUrl(engine.urlTemplate, q), '_blank', 'noopener,noreferrer');
     setSearch('');
   };
 
@@ -215,7 +249,10 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
           onKeyDown={onSearch}
           placeholder={`使用 ${activeEngine.name} 搜索…`}
         />
-        <button className="nav-engine-btn" title="搜索引擎设置" onClick={() => { setEngineDraft({ name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>
+        <button className={`nav-engine-btn${sortByOpens ? ' is-active' : ''}`} title="按打开次数排序" onClick={() => setSortByOpens((v) => !v)}>
+          <Star size={16} />
+        </button>
+        <button className="nav-engine-btn" title="搜索引擎设置" onClick={() => { setEngineDraft({ id: activeEngine.id || undefined, name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>
           <SettingsIcon size={16} />
         </button>
       </div>
@@ -224,13 +261,13 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
         <div className="nav-loading">加载中…</div>
       ) : (
         <div className="nav-container">
-          {groups.length === 0 && (
+          {localHits.length === 0 && (
             <div className="nav-empty">
-              <p>还没有导航分组。</p>
+              <p>{search.trim() ? '没有匹配的书签。' : '还没有导航分组。'}</p>
               <button className="btn-primary" onClick={() => openGroupModal(null)}><Plus size={14} /> 新建分组</button>
             </div>
           )}
-          {groups.map((group, gIndex) => (
+          {localHits.map((group, gIndex) => (
             <section
               key={group.id}
               id={`nav-group-${group.id}`}
@@ -253,8 +290,8 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
                 <span className="nav-group-title">{group.title}</span>
                 {editMode && (
                   <span className="nav-group-actions">
-                    <button className="nav-mini" onClick={() => openGroupModal(group.id)}><Pencil size={12} /></button>
-                    <button className="nav-mini danger" onClick={() => { dialog.confirm({ title: '删除分组', message: '删除分组及全部链接？', danger: true }).then((ok) => { if (ok) deleteGroupMut.mutate(group.id); }); }}><Trash2 size={12} /></button>
+                    <button className="nav-mini" title="重命名分组" onClick={() => openGroupModal(group.id)}><Pencil size={12} /><span>重命名</span></button>
+                    <button className="nav-mini danger" title="删除分组" onClick={() => { dialog.confirm({ title: '删除分组', message: '删除分组及全部链接？', danger: true }).then((ok) => { if (ok) deleteGroupMut.mutate(group.id); }); }}><Trash2 size={12} /><span>删除</span></button>
                   </span>
                 )}
               </div>
@@ -283,7 +320,10 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
                     {editMode && (
                       <button className="nav-card-del" title="删除网址" onClick={(e) => { e.stopPropagation(); dialog.confirm({ title: '删除链接', message: '删除该链接？', danger: true }).then((ok) => { if (ok) deleteLinkMut.mutate(link.id); }); }}><X size={13} /></button>
                     )}
-                    <div className="nav-text-icon">{link.iconChar || firstChar(link.name)}</div>
+                    <div className="nav-text-icon">
+                      <img src={faviconUrl(link.url)} alt="" onError={(e) => e.currentTarget.remove()} />
+                      <span>{link.iconChar || firstChar(link.name)}</span>
+                    </div>
                     <span>{link.name}</span>
                   </div>
                 ))}
@@ -332,8 +372,22 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
             <h3>搜索引擎设置</h3>
             <div className="nav-form-group"><label>名称</label><input value={engineDraft.name} onChange={(e) => setEngineDraft({ ...engineDraft, name: e.target.value })} placeholder="如 Bing / Google" /></div>
             <div className="nav-form-group"><label>搜索地址（用 %s 代替关键词）</label><input value={engineDraft.urlTemplate} onChange={(e) => setEngineDraft({ ...engineDraft, urlTemplate: e.target.value })} placeholder="https://cn.bing.com/search?q=%s" /></div>
-            <p className="muted small">当前可用：{engines.map((e) => e.name).join('、') || 'Bing'}</p>
+            <div className="nav-engine-list">
+              {engines.map((e) => (
+                <div key={e.id || e.name} className="nav-engine-row">
+                  <span>{e.name}{e.isDefault ? ' · 默认' : ''}</span>
+                  <button className="nav-btn-cancel" onClick={() => setEngineDraft({ id: e.id, name: e.name, urlTemplate: e.urlTemplate })}>编辑</button>
+                  {!e.isDefault && e.id && (
+                    <>
+                      <button className="nav-btn-cancel" onClick={() => engineMut.mutate({ id: e.id, name: e.name, urlTemplate: e.urlTemplate, isDefault: true })}>设为默认</button>
+                      <button className="nav-btn-cancel" onClick={() => engineDeleteMut.mutate(e.id)}>删除</button>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
             <div className="nav-modal-btns">
+              <button className="nav-btn-cancel" onClick={() => setEngineDraft({ id: undefined, name: '', urlTemplate: '' })}>新增</button>
               <button className="nav-btn-cancel" onClick={() => setEngineModal(false)}>取消</button>
               <button className="nav-btn-confirm" onClick={() => engineMut.mutate({ ...engineDraft, isDefault: true })}>保存为默认</button>
             </div>

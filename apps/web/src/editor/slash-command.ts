@@ -154,6 +154,11 @@ const ITEMS: SlashItem[] = [
       .insertContent({ type: 'excalidraw', attrs: { elements: [], appState: {}, files: {}, preview: '' } }).run()
   },
   {
+    title: '页面链接', description: '插入 [[页面标题]] 双向链接', icon: '🔗', group: 'basic',
+    searchTerms: ['link', 'wiki', 'lianjie', '链接', '双向链接'],
+    command: ({ editor, range }) => (editor.storage.slashCommand?.onPickWikiLink as ((r: Range) => void) | undefined)?.(range)
+  },
+  {
     title: 'AI 续写', description: '让 AI 接着当前段落继续写', icon: '✍️', group: 'ai',
     searchTerms: ['ai', 'continue', 'xuxie', '续写', '生成'],
     command: ({ editor, range }) => aiAction(editor, range, 'continue')
@@ -206,6 +211,7 @@ export interface SlashCommandOptions {
   suggestion: Record<string, unknown>;
   onPickFile: (kind: MediaKind) => void;
   onAiAction: (kind: AiActionKind, range: Range) => void;
+  onPickWikiLink: (range: Range) => void;
 }
 
 export const SlashCommand = Extension.create<SlashCommandOptions>({
@@ -221,20 +227,27 @@ export const SlashCommand = Extension.create<SlashCommandOptions>({
         }
       },
       onPickFile: () => {},
-      onAiAction: () => {}
+      onAiAction: () => {},
+      onPickWikiLink: () => {}
     };
   },
 
   addStorage() {
     return {
       onPickFile: (_k: MediaKind) => {},
-      onAiAction: (_k: AiActionKind, _r: Range) => {}
-    } as { onPickFile: (k: MediaKind) => void; onAiAction: (k: AiActionKind, r: Range) => void };
+      onAiAction: (_k: AiActionKind, _r: Range) => {},
+      onPickWikiLink: (_r: Range) => {}
+    } as {
+      onPickFile: (k: MediaKind) => void;
+      onAiAction: (k: AiActionKind, r: Range) => void;
+      onPickWikiLink: (r: Range) => void;
+    };
   },
 
   onCreate() {
     this.storage.onPickFile = this.options.onPickFile;
     this.storage.onAiAction = this.options.onAiAction;
+    this.storage.onPickWikiLink = this.options.onPickWikiLink;
   },
 
   addProseMirrorPlugins() {

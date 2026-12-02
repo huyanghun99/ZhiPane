@@ -101,3 +101,19 @@
 :root[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
   background: var(--muted);
 }
+
+/* Auto-dark must get the same interaction fixes as manual dark. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .fav-toggle.on:hover,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .more-item.danger:hover,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .ml-block-del:hover,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .sb-item-row .icon-btn.danger:hover,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .ss-item-row .icon-btn.danger:hover {
+    background: color-mix(in srgb, var(--danger) 18%, transparent);
+  }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .auth-screen {
+    background: radial-gradient(1200px 600px at 50% -10%, var(--primary-soft), var(--bg));
+  }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) ::-webkit-scrollbar-thumb { background: var(--surface-3); }
+  :root:not([data-theme="light"]):not([data-theme="dark"]) ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+}

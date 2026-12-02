@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  BookOpen, CheckSquare, ChevronDown, Compass, LogOut, Monitor, Moon,
+  BookOpen, CheckSquare, ChevronDown, Compass, Loader2, LogOut, Monitor, Moon,
   Pencil, Plus, Search, Settings, Settings2, Sparkles, Sun, Trash2
 } from 'lucide-react';
 import { del, patch, post } from '../../api';
@@ -111,8 +111,8 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
           <span className="topbar-brand-name">知行台</span>
         </div>
 
-        {/* The knowledge-base picker only makes sense in the kb module. */}
-        {module === 'kb' && (
+        {/* Tasks and nav are workspace-scoped too: keep the picker visible. */}
+        {module !== 'settings' && (
           <div className="topbar-ws" ref={wsRef}>
             <button className="topbar-ws-trigger" onClick={() => setWsOpen((v) => !v)}>
               <BookOpen size={14} />
@@ -137,7 +137,9 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
                   <input value={wsName} placeholder="新建知识库"
                     onChange={(e) => setWsName(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') createWs.mutate(); }} />
-                  <button className="icon-btn" title="创建" onClick={() => createWs.mutate()}><Plus size={14} /></button>
+                  <button className="icon-btn" title="创建" disabled={createWs.isPending} onClick={() => createWs.mutate()}>
+                    {createWs.isPending ? <Loader2 className="spin" size={14} /> : <Plus size={14} />}
+                  </button>
                 </div>
               </div>
             )}

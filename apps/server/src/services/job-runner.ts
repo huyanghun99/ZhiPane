@@ -147,8 +147,12 @@ async function processPageLlm(job: any) {
     );
   }
 
-  const embeddingModel: string | null = env.AI_EMBEDDING_MODEL;
-  const embeddingDim: number | null = env.EMBEDDING_DIMENSION;
+  // Record the model/dimension that actually produced these vectors, not the
+  // env defaults (the global setting may point at a completely different
+  // provider, and mock-driver chat does not mean mock embeddings).
+  const embeddingModel: string | null = ai.embeddingModel ?? env.AI_EMBEDDING_MODEL;
+  const firstVector = embeddings.find((e): e is number[] => Array.isArray(e) && e.length > 0);
+  const embeddingDim: number | null = firstVector?.length ?? env.EMBEDDING_DIMENSION;
 
   // ---- Batch INSERT (Phase 2 perf) ----
   // All chunks land in ONE insert statement, not N sequential writes.
@@ -173,18 +177,33 @@ async function processPageLlm(job: any) {
 
   await generatePageKnowledgeArtifacts(page.id);
 
-  // Phase 2 (D3): structured Page Profile (summary + tags + keywords + entities).
-  const profile = buildPageProfile(page.text_content || '', page.title);
-  await db.execute(sql`
-    INSERT INTO page_ai_profiles(page_id, workspace_id, space_id, summary, tags, keywords, entities, model)
-    VALUES (
-      ${page.id}, ${page.workspace_id}, ${page.space_id}, ${profile.summary},
-      ${JSON.stringify(profile.tags)}::jsonb, ${JSON.stringify(profile.keywords)}::jsonb, ${JSON.stringify(profile.entities)}::jsonb, 'mock'
-    )
-    ON CONFLICT(page_id) DO UPDATE SET
-      summary = excluded.summary, tags = excluded.tags,
-      keywords = excluded.keywords, entities = excluded.entities, updated_at = now()
-  `);
+  // Phase 2 (D3) heuristic profile. In external mode the desktop Agent owns
+  // summary/topics — writing a deterministic text slice here would show up as
+  // a fake ("mock") summary and could later overwrite the real Agent result.
+  const mode = await getAiExecutionMode();
+  if (mode !== 'external') {
+    const profile = buildPageProfile(page.text_content || '', page.title);
+    await db.execute(sql`
+      INSERT INTO page_ai_profiles(page_id, workspace_id, space_id, summary, tags, keywords, entities, model)
+      VALUES (
+        ${page.id}, ${page.workspace_id}, ${page.space_id}, ${profile.summary},
+        ${JSON.stringify(profile.tags)}::jsonb, ${JSON.stringify(profile.keywords)}::jsonb,
+        ${JSON.stringify(profile.entities)}::jsonb, 'heuristic'
+      )
+      ON CONFLICT(page_id) DO UPDATE SET
+        summary = CASE WHEN page_ai_profiles.model LIKE 'external-agent%'
+                       THEN page_ai_profiles.summary ELSE excluded.summary END,
+        tags = CASE WHEN page_ai_profiles.model LIKE 'external-agent%'
+                    THEN page_ai_profiles.tags ELSE excluded.tags END,
+        keywords = CASE WHEN page_ai_profiles.model LIKE 'external-agent%'
+                        THEN page_ai_profiles.keywords ELSE excluded.keywords END,
+        entities = CASE WHEN page_ai_profiles.model LIKE 'external-agent%'
+                        THEN page_ai_profiles.entities ELSE excluded.entities END,
+        model = CASE WHEN page_ai_profiles.model LIKE 'external-agent%'
+                     THEN page_ai_profiles.model ELSE excluded.model END,
+        updated_at = now()
+    `);
+  }
 
   await db.execute(sql`UPDATE pages SET llm_process_status = 'processed', llm_processed_at = now() WHERE id = ${page.id}`);
 
@@ -195,7 +214,6 @@ async function processPageLlm(job: any) {
   try {
     // D2/D3: vectorisation always runs above via the configured embedding
     // interface. Only LLM Wiki reasoning may be offloaded to a desktop agent.
-    const mode = await getAiExecutionMode();
     if (mode === 'external') {
       await enqueueJob({
         workspaceId: page.workspace_id,
@@ -284,6 +302,7 @@ export async function runOneJob(workerId = `worker-${process.pid}`): Promise<boo
     WITH next_job AS (
       SELECT id FROM jobs
       WHERE status = 'pending' AND run_after <= now()
+        AND type NOT LIKE 'external.%'
       ORDER BY priority ASC, created_at ASC
       LIMIT 1
       FOR UPDATE SKIP LOCKED
@@ -295,6 +314,12 @@ export async function runOneJob(workerId = `worker-${process.pid}`): Promise<boo
   `);
   const job = locked.rows[0];
   if (!job) return false;
+
+  // Defensive: an external job must stay pending for the desktop Agent.
+  if (String(job.type).startsWith('external.')) {
+    await db.execute(sql`UPDATE jobs SET status='pending', locked_by=NULL, locked_at=NULL WHERE id=${job.id}`);
+    return true;
+  }
 
   metrics.recordProcessed();
   try {

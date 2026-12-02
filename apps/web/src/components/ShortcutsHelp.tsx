@@ -6,7 +6,7 @@ const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
     title: '全局',
     items: [
       { keys: '⌘/Ctrl + K', desc: '打开命令面板（搜索笔记 / 执行命令）' },
-      { keys: '⌘/Ctrl + N', desc: '新建笔记' },
+      { keys: '⌘/Ctrl + Shift + N', desc: '新建笔记（⌘N 被浏览器保留）' },
       { keys: '⌘/Ctrl + P', desc: '快速切换笔记' },
       { keys: '⌘/Ctrl + S', desc: '保存当前笔记' },
       { keys: '?', desc: '打开本快捷键面板' },
@@ -19,14 +19,15 @@ const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
       { keys: '/', desc: '唤起块命令（插入标题 / 表格 / 图片等）' },
       { keys: '# / ## / ###', desc: 'Markdown 快捷输入标题' },
       { keys: '> / - / 1.', desc: 'Markdown 快捷输入引用 / 列表' },
-      { keys: '```', desc: 'Markdown 快捷输入代码块' }
+      { keys: '```', desc: 'Markdown 快捷输入代码块' },
+      { keys: '⌘/Ctrl + K（选中文字或光标在链接内）', desc: '编辑超链接地址' }
     ]
   },
   {
     title: '导航',
     items: [
-      { keys: '点击面包屑', desc: '回到空间 / 首页' },
-      { keys: '关系图 / 归档中心', desc: '在左侧导航切换不同视图' }
+      { keys: '点击面包屑空间名', desc: '展开空间切换菜单' },
+      { keys: '顶栏模块图标', desc: '在知识库 / 任务 / 导航之间切换' }
     ]
   }
 ];

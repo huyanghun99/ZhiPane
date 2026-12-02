@@ -19,6 +19,7 @@ import { EditorSkeleton } from '../../components/Skeleton';
 import { NewPageDialog } from '../../components/NewPageDialog';
 import { useToast } from '../../components/Toast';
 import { useAiCompletionNotify } from '../../hooks/useAiCompletionNotify';
+import { useGlobalShortcuts } from '../../hooks/useGlobalShortcuts';
 import { getTemplate } from '../../editor/templates';
 import { TopBar } from './TopBar';
 import { KbToolbar } from './KbToolbar';
@@ -36,15 +37,19 @@ import { AskView } from '../ask/AskView';
 import { GraphView } from '../../GraphView';
 import { SettingsView } from '../settings/SettingsView';
 import { TasksView } from '../tasks/TasksView';
-import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, type Task, type TaskStatus, type Project } from '../tasks/api';
+import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, setTaskWorkspaceId, type Task, type TaskStatus, type Project } from '../tasks/api';
 import { TasksSidebar, type TaskFilter } from '../tasks/components/TasksSidebar';
+import { setNavWorkspaceId } from '../nav/api';
 import { useDialog } from '../../components/Dialog';
 import { NavView } from '../nav/NavView';
 import type { MainRoute, PageDetail, Space, TreeNode, User, Workspace } from '../../types';
 
-const MODULE_POSITIONS_KEY = 'zp.modulePositions';
+const MODULE_POSITIONS_KEY = 'zhipane:modulePositions';
 function loadModulePositions(): Record<string, string> {
-  try { return JSON.parse(sessionStorage.getItem(MODULE_POSITIONS_KEY) || '{}'); } catch { return {}; }
+  try {
+    const raw = sessionStorage.getItem(MODULE_POSITIONS_KEY) ?? sessionStorage.getItem('zp.modulePositions');
+    return JSON.parse(raw || '{}');
+  } catch { return {}; }
 }
 
 export function ShellLayout({ me }: { me: User }) {
@@ -53,7 +58,15 @@ export function ShellLayout({ me }: { me: User }) {
   const qc = useQueryClient();
 
   const ctx = useShellContext(me);
-  const { workspaces, spaces, workspace, space, pageId, activeRoute, me: meUser } = ctx;
+  const { workspaces, workspacesLoaded, spaces, workspace, space, pageId, activeRoute, me: meUser } = ctx;
+
+  // Tasks and nav are workspace-scoped but their routes carry no ids, so the
+  // shell is the single source of truth for their API scope.
+  useEffect(() => {
+    if (!workspace?.id) return;
+    setTaskWorkspaceId(workspace.id);
+    setNavWorkspaceId(workspace.id);
+  }, [workspace?.id]);
 
   const toast = useToast();
   // Phase 6: surface an "AI 已完成整理" toast when a page transitions out of
@@ -65,23 +78,23 @@ export function ShellLayout({ me }: { me: User }) {
   // Sidebar collapse belongs to the shell: it changes the shell-body grid
   // track, so the main column reflows instead of leaving a ~216px dead gap.
   const [sbCollapsed, setSbCollapsed] = useState<boolean>(() => {
-    try { return localStorage.getItem('sb.collapsed') === '1'; } catch { return false; }
+    try { return (localStorage.getItem('zhipane:sidebar-collapsed') ?? localStorage.getItem('sb.collapsed')) === '1'; } catch { return false; }
   });
   const toggleSbCollapsed = useCallback(() => {
     setSbCollapsed((c) => {
       const next = !c;
-      try { localStorage.setItem('sb.collapsed', next ? '1' : '0'); } catch { /* ignore */ }
+      try { localStorage.setItem('zhipane:sidebar-collapsed', next ? '1' : '0'); } catch { /* ignore */ }
       return next;
     });
   }, []);
   // Article reading width preference, shared by the kb toolbar and Settings.
   const [fullWidth, setFullWidth] = useState<boolean>(() => {
-    try { return localStorage.getItem('kb.fullWidth') === '1'; } catch { return false; }
+    try { return (localStorage.getItem('zhipane:full-width') ?? localStorage.getItem('kb.fullWidth')) === '1'; } catch { return false; }
   });
   const toggleFullWidth = useCallback(() => {
     setFullWidth((v) => {
       const next = !v;
-      try { localStorage.setItem('kb.fullWidth', next ? '1' : '0'); } catch { /* ignore */ }
+      try { localStorage.setItem('zhipane:full-width', next ? '1' : '0'); } catch { /* ignore */ }
       return next;
     });
   }, []);
@@ -89,7 +102,7 @@ export function ShellLayout({ me }: { me: User }) {
   const [kbSettingsOpen, setKbSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
-    try { return !localStorage.getItem('ml.onboarded'); } catch { return false; }
+    try { return !(localStorage.getItem('zhipane:onboarded') ?? localStorage.getItem('ml.onboarded')); } catch { return false; }
   });
 
   const pathname = location.pathname;
@@ -114,7 +127,7 @@ export function ShellLayout({ me }: { me: User }) {
   });
   const provisionedRef = useRef(false);
   useEffect(() => {
-    if (!workspaces || provisionedRef.current) return;
+    if (!workspacesLoaded || provisionedRef.current) return;
     if (workspaces.length > 0) {
       provisionedRef.current = true;
       return;
@@ -188,59 +201,17 @@ export function ShellLayout({ me }: { me: User }) {
     }
   }, [isRoot, validLast, lastSpaces, workspaces, defaultSpaces, navigate]);
 
-  // Cmd/Ctrl+K opens the command palette — unless there is a live text
-  // selection inside the editor, in which case Cmd+K is the "insert link"
-  // shortcut and the editor handles it.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        const sel = window.getSelection();
-        const inEditor = !!sel && !sel.isCollapsed && !!sel.anchorNode &&
-          !!(sel.anchorNode.nodeType === 1
-            ? (sel.anchorNode as Element)
-            : sel.anchorNode.parentElement)?.closest('.ProseMirror');
-        if (inEditor) return; // editor's Mod-k opens the link editor
-        e.preventDefault();
-        setPaletteOpen((o) => !o);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  // Phase 6: Cmd/Ctrl+N → new page (template picker); Cmd/Ctrl+P → quick page
-  // switcher (reuses the command palette, which already does title search).
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const k = e.key.toLowerCase();
-      if (k === 'n') { e.preventDefault(); if (space) setNewPageOpen(true); }
-      else if (k === 'p') { e.preventDefault(); setPaletteOpen((o) => !o); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [space]);
-
-  // Phase C2.7 (U12): `?` opens the keyboard-shortcuts panel — unless the user
-  // is typing in a field or the editor (where `?` is literal input).
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== '?') return;
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || !!t.closest('.ProseMirror'))) return;
-      e.preventDefault();
-      setShortcutsOpen((o) => !o);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  // Browser tab title follows the current page (deep-link friendly).
-  useEffect(() => {
-    if (pageId) document.title = ctx.pageTitle ? `${ctx.pageTitle} - ZhiPane` : 'ZhiPane';
-    else document.title = 'ZhiPane';
-  }, [pageId, ctx.pageTitle]);
+  const togglePalette = useCallback(() => setPaletteOpen((o) => !o), []);
+  const toggleShortcuts = useCallback(() => setShortcutsOpen((o) => !o), []);
+  const openNewNote = useCallback(() => setNewPageOpen(true), []);
+  useGlobalShortcuts({
+    onPalette: togglePalette,
+    onNewNote: openNewNote,
+    onShortcuts: toggleShortcuts,
+    canNewNote: !!space,
+    pageId,
+    pageTitle: ctx.pageTitle
+  });
 
   const onSelectPage = useCallback(
     (id: string) => {
@@ -276,9 +247,17 @@ export function ShellLayout({ me }: { me: User }) {
       // Persist BEFORE navigating: the "/" redirect and context-less routes
       // read this, otherwise they would resolve to the previous workspace.
       saveLastSpace({ workspaceId: w.id, spaceId: first.id });
-      navigate(urls.spaceHome(w.id, first.id));
+      if (activeRoute === 'tasks' || activeRoute === 'nav') {
+        // Stay in the current workspace-scoped module; a same-path navigate
+        // refreshes location.key so useShellContext re-resolves the scope.
+        qc.invalidateQueries();
+        navigate(location.pathname + location.search);
+        toast.success(`已切换到「${w.name}」`);
+      } else {
+        navigate(urls.spaceHome(w.id, first.id));
+      }
     },
-    [navigate, qc, toast]
+    [navigate, qc, toast, activeRoute, location.pathname, location.search]
   );
   const onPickSpace = useCallback(
     (s: Space) => {
@@ -397,7 +376,7 @@ export function ShellLayout({ me }: { me: User }) {
       // available workspace so the workbench can resolve its scope.
       const tasksWs = workspace ?? workspaces[0] ?? null;
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!tasksWs) return <AccessDenied />;
+      if (!tasksWs) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return (
         <TasksView
           workspace={tasksWs}
@@ -411,28 +390,28 @@ export function ShellLayout({ me }: { me: User }) {
     if (navMatch) {
       const navWs = workspace ?? workspaces[0] ?? null;
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!navWs) return <AccessDenied />;
+      if (!navWs) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return <NavView workspace={navWs} />;
     }
 
     if (wikiMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!space) return <AccessDenied />;
+      if (!space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return <WikiView space={space} onOpenPage={onOpenPage} />;
     }
     if (askMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!workspace || !space) return <AccessDenied />;
+      if (!workspace || !space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return <AskView workspace={workspace} space={space} onOpenPage={onOpenPage} />;
     }
     if (mapMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!space) return <AccessDenied />;
+      if (!space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return <GraphView space={space} onOpenPage={onOpenPage} />;
     }
     if (isSearch) {
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!workspace || !space) return <AccessDenied />;
+      if (!workspace || !space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       const q = new URLSearchParams(location.search).get('q') ?? undefined;
       return (
         <SearchView
@@ -446,12 +425,12 @@ export function ShellLayout({ me }: { me: User }) {
     }
     if (pageMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!workspace || !space) return <AccessDenied />;
+      if (!workspace || !space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return <PageEditor workspace={workspace} space={space} pageId={pageId!} onSelectPage={onSelectPage} />;
     }
     if (spaceHomeMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!workspace || !space) return <AccessDenied />;
+      if (!workspace || !space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return (
         <HomeView
           workspace={workspace}
@@ -468,6 +447,7 @@ export function ShellLayout({ me }: { me: User }) {
           icon={<BookOpen size={40} />}
           title="选择一个空间开始"
           hint="在左侧选择或创建知识库与空间。"
+          action={<button className="primary sm" onClick={onCreateSpace}>新建空间</button>}
         />
       );
     }
@@ -476,6 +456,7 @@ export function ShellLayout({ me }: { me: User }) {
         icon={<BookOpen size={40} />}
         title="页面不存在"
         hint="返回首页或选择一个空间。"
+        action={<button className="primary sm" onClick={() => onNavigate('home')}>返回首页</button>}
       />
     );
   };
@@ -575,24 +556,25 @@ export function ShellLayout({ me }: { me: User }) {
         {/* Nav module has no shell-level sidebar; its controls live in NavView. */}
 
         <div className="main-col">
-          {/* Sits inside the main column so breadcrumbs start AFTER the left
-              sidebar instead of spanning the whole window edge-to-edge. */}
-          {moduleKey === 'kb' && (
-            <KbToolbar
-              space={space}
-              spaces={spaces ?? []}
-              route={activeRoute}
-              pageId={pageId}
-              pageTitle={ctx.pageTitle}
-              tree={treeData?.tree ?? []}
-              onSwitchSpace={(spId) => { const sp = spaces?.find((s) => s.id === spId); if (sp) onPickSpace(sp); }}
-              onCreateSpace={onCreateSpace}
-              onOpenKbSettings={() => setKbSettingsOpen(true)}
-              fullWidth={fullWidth}
-              onToggleFullWidth={toggleFullWidth}
-            />
-          )}
           <div className="center-and-right">
+            {/* Breadcrumbs occupy the first grid row of the centre column; the
+                right outline panel spans both rows, making it exactly as tall
+                as the left sidebar. */}
+            {moduleKey === 'kb' && (
+              <KbToolbar
+                space={space}
+                spaces={spaces ?? []}
+                route={activeRoute}
+                pageId={pageId}
+                pageTitle={ctx.pageTitle}
+                tree={treeData?.tree ?? []}
+                onSwitchSpace={(spId) => { const sp = spaces?.find((s) => s.id === spId); if (sp) onPickSpace(sp); }}
+                onCreateSpace={onCreateSpace}
+                onOpenKbSettings={() => setKbSettingsOpen(true)}
+                fullWidth={fullWidth}
+                onToggleFullWidth={toggleFullWidth}
+              />
+            )}
             <div className="center">{renderCenter()}</div>
 
             {showRight && (
@@ -637,6 +619,11 @@ export function ShellLayout({ me }: { me: User }) {
             onRunSearch={onRunSearch}
             workspaceId={workspace?.id ?? ''}
             spaceId={space?.id}
+            onOpenTask={(id) => {
+              const hit = sidebarTasks.find((t) => t.id === id);
+              if (hit) setSelectedTask(hit);
+              navigate(urls.tasks());
+            }}
           />
         </Suspense>
       )}
@@ -649,17 +636,20 @@ export function ShellLayout({ me }: { me: User }) {
       )}
 
       <ShortcutsHelp open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      {showOnboarding && <Onboarding onClose={() => setShowOnboarding(false)} />}
+      {showOnboarding && (activeRoute === 'home' || activeRoute === 'page') && (
+        <Onboarding onClose={() => setShowOnboarding(false)} onCreateSpace={() => { void onCreateSpace(); }} />
+      )}
     </div>
   );
 }
 
-function AccessDenied() {
+function AccessDenied({ onGoHome }: { onGoHome: () => void }) {
   return (
     <EmptyState
       icon={<BookOpen size={40} />}
       title="空间不存在或无权访问"
       hint="它可能已被删除，或你当前的账号无权访问。请返回首页或选择一个空间。"
+      action={<button className="primary sm" onClick={onGoHome}>返回首页</button>}
     />
   );
 }

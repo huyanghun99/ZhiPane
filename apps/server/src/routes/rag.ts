@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { eq, desc } from 'drizzle-orm';
+import { and, eq, desc } from 'drizzle-orm';
 import { ragAskSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { rateLimitMiddleware } from '../middleware/rate-limit';
@@ -9,6 +9,7 @@ import { isAiDisabledError, createAiProviderForContext } from '../services/ai.se
 import { db } from '../db/client';
 import { ragSessions } from '@zhipane/db';
 import { recordActivity } from '../services/activity.service';
+import { canViewSpace, canViewWorkspace } from '../services/permission.service';
 
 export const ragRoutes = new Hono<AppEnv>();
 ragRoutes.use('*', authMiddleware);
@@ -96,7 +97,14 @@ ragRoutes.post('/ask/stream', rateLimitMiddleware('rag.ask.stream'), zValidator(
 
 ragRoutes.get('/sessions', async (c) => {
   const user = c.get('user');
-  const rows = await db.select().from(ragSessions).where(eq(ragSessions.userId, user.id)).orderBy(desc(ragSessions.createdAt)).limit(50);
+  const spaceId = c.req.query('spaceId');
+  const workspaceId = c.req.query('workspaceId');
+  if (spaceId && !(await canViewSpace(user.id, spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  if (workspaceId && !(await canViewWorkspace(user.id, workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  const conditions = [eq(ragSessions.userId, user.id)];
+  if (spaceId) conditions.push(eq(ragSessions.spaceId, spaceId));
+  if (workspaceId) conditions.push(eq(ragSessions.workspaceId, workspaceId));
+  const rows = await db.select().from(ragSessions).where(and(...conditions)).orderBy(desc(ragSessions.createdAt)).limit(50);
   return c.json({ sessions: rows });
 });
 

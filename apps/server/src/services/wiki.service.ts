@@ -6,7 +6,8 @@ import { logger } from './logger';
 import { createAiProviderForContext, vectorToSqlLiteral, isAiDisabledError } from './ai.service';
 import { recordActivity } from './activity.service';
 import { env } from '../env';
-import { tokenizeChineseFriendly } from '../utils/text';
+import { tokenizeChineseFriendly, stripLoneSurrogates, sanitizeJsonStrings, cleanImportedText, isBoilerplateTitle } from '../utils/text';
+import { getAiExecutionMode } from './app-preferences';
 import { topicSynthesisSchema, topicRefreshDiffSchema, type TopicSynthesis, type CitationRef, type TopicRefreshDiff, type TopicRefreshDiffItem } from '@zhipane/shared';
 import type { AiProvider } from '@zhipane/ai';
 import { TOPIC_SYNTHESIS_PROMPT, TOPIC_REPAIR_PROMPT, TOPIC_EXTRACTION_PROMPT, TOPIC_ROUTING_PROMPT, CLAIM_RELATION_PROMPT, type TopicExtractionContext, type TopicSynthesisContext, type TopicRepairContext, type TopicRoutingContext, type TopicRoutingDecision, type RoutingAction } from '@zhipane/ai';
@@ -424,7 +425,7 @@ export type SynthesisResult =
   | { status: 'failed'; error: string; evidencePreview: Array<{ chunkId: string; pageId: string; excerpt: string }>; diagnostics: SynthesisDiagnostics };
 
 function compactText(value: string): string {
-  return value.replace(/\s+/g, ' ').trim();
+  return stripLoneSurrogates(value).replace(/\s+/g, ' ').trim();
 }
 
 function normalizedForQuality(value: string): string {
@@ -583,6 +584,209 @@ function failedSynthesis(chunks: SupportChunk[], error: string, processedCharact
   };
 }
 
+/**
+ * Truncate a Claim-Evidence synthesis prompt on a Claim boundary.
+ *
+ * Both synthesis paths used to measure a DIFFERENT context string (chunk-only
+ * for the first path) and use its length to slice the *actual* prompt. Because
+ * the two formats have different overhead, short evidence was cut in the
+ * middle of a `[CID:...]` block, leaving the model with no valid citation and
+ * producing "模型输出无法解析为带有效引用的综合结果" for almost every Topic.
+ * Now we measure the real prompt and never cut inside a Claim block.
+ */
+function truncateSynthesisPrompt(text: string, maxChars: number): { text: string; length: number } {
+  if (text.length <= maxChars) return { text, length: text.length };
+  const boundary = text.lastIndexOf('\n\n[CLID:', maxChars);
+  const kept = boundary > 0 ? text.slice(0, boundary) : text.slice(0, maxChars);
+  return { text: kept, length: kept.length };
+}
+
+/**
+ * External AI mode: the desktop Agent (e.g. WorkBuddy) already did the
+ * reasoning and submitted `topics[{title, summary, confidence}]`, `claims` and
+ * `tags` through `ai_submit_result`. Those fields ARE the synthesis. Re-running
+ * an internal chat model here would (a) require an LLM API we deliberately do
+ * not configure and (b) overwrite the Agent's work with mock/template text.
+ *
+ * Assemble a schema-valid `topic-synthesis-v1` directly from the Agent's
+ * candidates, with real chunk citations. Only vectorisation (embeddings) is
+ * still done server-side; no chat completion is involved.
+ */
+export interface AgentSeed {
+  title: string;
+  summary: string;
+  /** Agent-submitted key claims for the source page(s). */
+  claims?: string[];
+  /** Page-level summary from the Agent, used as additional context. */
+  context?: string;
+}
+
+export function buildAgentGroundedSynthesis(
+  seeds: AgentSeed[],
+  chunks: SupportChunk[]
+): TopicSynthesis {
+  const clean = (v: string) => stripLoneSurrogates(v ?? '').replace(/\s+/g, ' ').trim();
+  const uniq = (xs: string[]) => [...new Set(xs.map(clean).filter(Boolean))];
+
+  const titles = uniq(seeds.map((s) => s.title)).filter((t) => !isBoilerplateTitle(t));
+  const summaries = uniq(seeds.map((s) => s.summary)).filter((t) => t.length >= 8);
+  const claims = uniq(seeds.flatMap((s) => s.claims ?? []))
+    .filter((c) => c.length >= 10 && !isBoilerplateTitle(c));
+  const context = clean(seeds.find((s) => s.context)?.context ?? '');
+
+  // Strip repeated navigation chrome before using the corpus as evidence.
+  const evidenceTexts = uniq(chunks.map((c) => cleanImportedText(c.content))).filter((t) => t.length >= 15);
+  const evidence = clean(evidenceTexts.join(' '));
+
+  // Rank the page's claims by relevance to THIS topic, so every facet of a
+  // document does not end up with an identical set of key points.
+  const topicText = clean([...titles, ...summaries].join(' '));
+  const scored = claims
+    .map((c) => ({ c, score: diceSimilarity(normalizedForQuality(topicText), normalizedForQuality(c)) }))
+    .sort((a, b) => b.score - a.score);
+  const related = scored.slice(0, 6).map((x) => x.c);
+  const rest = scored.slice(6).map((x) => x.c);
+
+  // definition: one concise statement of what the Topic is.
+  // Prefer the Agent's page-level summary: after merging chapter fragments
+  // into one page Topic, a section summary must not become the definition.
+  const contextFirst = context
+    .split(/[。！？!?\n]/)
+    .map((part) => part.trim())
+    .find((part) => part.length >= 20) ?? '';
+  const primary = contextFirst
+    || [...summaries].sort((a, b) => b.length - a.length)[0]
+    || titles[0] || evidence.slice(0, 120);
+  const definition = (titles[0] && !primary.startsWith(titles[0])
+    ? `${titles[0]}：${primary}` : primary).slice(0, 160);
+
+  // overview: several distinct, substantive statements. Never a copy of
+  // definition (that was the "定义/概述/要点三块一样" defect).
+  const parts = uniq([
+    ...summaries,
+    ...related,
+    context.length >= 20 ? context.slice(0, 260) : ''
+  ]);
+  let overview = parts.join(' ').slice(0, 600);
+  if (overview === definition || overview.length < Math.min(120, definition.length + 30)) {
+    overview = uniq([overview, ...rest, evidence]).join(' ').slice(0, 600);
+  }
+  if (overview === definition) overview = `${definition} ${evidence}`.trim().slice(0, 600);
+
+  // keyPoints: the Topic itself plus its most relevant claims; de-duplicate
+  // content so no two points repeat the same sentence.
+  const items: Array<{ title: string; content: string }> = [];
+  if (titles[0] && primary !== titles[0]) {
+    items.push({ title: titles[0].slice(0, 80), content: primary.slice(0, 400) });
+  }
+  for (const c of (related.length > 0 ? related : rest).slice(0, 8)) {
+    items.push({ title: c.slice(0, 60), content: c.slice(0, 400) });
+  }
+  if (items.length === 0) {
+    items.push({ title: (titles[0] || '要点').slice(0, 80), content: (evidence || overview).slice(0, 400) });
+  }
+  const seen = new Set<string>();
+  const uniqueItems: Array<{ title: string; content: string }> = [];
+  for (const item of items) {
+    if (seen.has(item.content)) continue;
+    seen.add(item.content);
+    uniqueItems.push(item);
+  }
+
+  const keyPoints = uniqueItems.slice(0, 10).map((item, i) => {
+    const chunk = chunks[i % chunks.length];
+    return {
+      id: `agent-kp-${i + 1}`,
+      title: item.title,
+      content: item.content,
+      citations: [{
+        chunkId: chunk.chunkId,
+        pageId: chunk.pageId,
+        excerpt: (cleanImportedText(chunk.content) || clean(chunk.content)).slice(0, 200)
+      }]
+    };
+  });
+
+  const seenPage = new Set<string>();
+  const versions: Array<{ pageId: string; contentVersion: number }> = [];
+  for (const c of chunks) {
+    if (seenPage.has(c.pageId)) continue;
+    seenPage.add(c.pageId);
+    versions.push({ pageId: c.pageId, contentVersion: c.contentVersion });
+  }
+
+  return {
+    schemaVersion: 'topic-synthesis-v1',
+    definition, overview, keyPoints,
+    subtopics: [], conflicts: [], decisions: [], openQuestions: [], relatedTopicIds: [],
+    generatedFromContentVersions: versions
+  };
+}
+
+/** Enrich seeds with the Agent's claims / page summary from stored results. */
+async function enrichAgentSeeds(seeds: AgentSeed[], support: SupportChunk[]): Promise<AgentSeed[]> {
+  const pageIds = [...new Set(support.map((c) => c.pageId))].slice(0, 10);
+  if (pageIds.length === 0) return seeds;
+  const r = await db.execute(sql`
+    SELECT res.result::text AS result
+    FROM agent_job_results res
+    JOIN jobs j ON j.id = res.job_id
+    WHERE j.type = 'external.wiki_extract'
+      AND j.entity_id = ANY(ARRAY[${sql.join(pageIds.map((id) => sql`${id}::uuid`), sql`, `)}])
+    LIMIT 5
+  `);
+  const claims: string[] = [];
+  let context = '';
+  for (const row of (r as unknown as { rows: { result: string }[] }).rows) {
+    try {
+      const parsed = JSON.parse(row.result) as { claims?: string[]; summary?: string };
+      for (const c of parsed.claims ?? []) if (typeof c === 'string') claims.push(c);
+      if (!context && parsed.summary) context = parsed.summary;
+    } catch { /* skip malformed historical row */ }
+  }
+  const uniqueClaims = [...new Set(claims.map((c) => stripLoneSurrogates(c)))].filter(Boolean);
+  return seeds.map((s) => ({
+    ...s,
+    claims: [...new Set([...(s.claims ?? []), ...uniqueClaims])],
+    context: s.context || context
+  }));
+}
+
+/** Wrap the Agent-grounded synthesis in the standard SynthesisResult shape. */
+export function agentSynthesisResult(
+  seeds: AgentSeed[],
+  chunks: SupportChunk[]
+): SynthesisResult {
+  if (chunks.length === 0) return failedSynthesis(chunks, '没有可用于综合的证据');
+  const synthesis = sanitizeJsonStrings(buildAgentGroundedSynthesis(seeds, chunks));
+  const chars = chunks.reduce((n, c) => n + c.content.length, 0);
+  // No LLM quality gate: the content comes from the reviewed Agent result, not
+  // from a generated completion. `usedFallback` records the non-LLM path.
+  return {
+    status: 'ready',
+    synthesis,
+    diagnostics: synthesisDiagnostics(chunks, chars, 100, [], true)
+  };
+}
+
+/**
+ * Single dispatch point for every Topic synthesis. In `external` mode no chat
+ * completion is ever called; in `internal` mode the original LLM + quality-gate
+ * pipeline is preserved unchanged.
+ */
+export async function synthesizeFromSupport(
+  support: SupportChunk[],
+  ai: AiProvider,
+  seeds: AgentSeed[],
+  claimBundles: ClaimBundle[] = []
+): Promise<SynthesisResult> {
+  if (await getAiExecutionMode() === 'external') {
+    return agentSynthesisResult(await enrichAgentSeeds(seeds, support), support);
+  }
+  if (claimBundles.length > 0) return generateTopicSynthesisFromClaims(claimBundles, ai);
+  return generateTopicSynthesis(support, ai);
+}
+
 function sanitizeSynthesis(raw: unknown, validChunkIds: Set<string>): TopicSynthesis | null {
   const parsed = topicSynthesisSchema.safeParse(raw);
   if (!parsed.success) return null;
@@ -695,23 +899,26 @@ async function applyRepairLoop(
 export async function generateTopicSynthesis(chunks: SupportChunk[], ai: AiProvider): Promise<SynthesisResult> {
   if (chunks.length === 0) return failedSynthesis(chunks, '没有可用于综合的证据');
   const validIds = new Set(chunks.map((chunk) => chunk.chunkId));
-  const context = chunks.map((chunk) => `[CID:${chunk.chunkId}] (page ${chunk.pageId})\n${chunk.content}`).join('\n\n');
-  const processedCharacterCount = Math.min(context.length, 6000);
-  try {
-    // P0-6: use the centralized TOPIC_SYNTHESIS_PROMPT spec. The chunk-only
-    // path synthesizes directly from SupportChunks (no Claim grouping), so we
-    // adapt the context shape: each chunk becomes a single-evidence Claim.
-    const synthCtx: TopicSynthesisContext = {
-      claims: chunks.map((c) => ({
+  // P0-6: use the centralized TOPIC_SYNTHESIS_PROMPT spec. The chunk-only
+  // path synthesizes directly from SupportChunks (no Claim grouping), so we
+  // adapt the context shape: each chunk becomes a single-evidence Claim.
+  const synthCtx: TopicSynthesisContext = {
+    claims: chunks.map((c) => {
+      const clean = stripLoneSurrogates(c.content);
+      return {
         claimId: c.chunkId,
-        text: c.content.replace(/\s+/g, ' ').trim().slice(0, 200),
+        text: clean.replace(/\s+/g, ' ').trim().slice(0, 200),
         sectionAnchor: '-',
-        evidence: [{ chunkId: c.chunkId, pageId: c.pageId, content: c.content }]
-      }))
-    };
+        evidence: [{ chunkId: c.chunkId, pageId: c.pageId, content: clean }]
+      };
+    })
+  };
+  const userContent = TOPIC_SYNTHESIS_PROMPT.buildUser(synthCtx);
+  const { text: promptText, length: processedCharacterCount } = truncateSynthesisPrompt(userContent, 6000);
+  try {
     const output = await ai.generateText([
       { role: 'system', content: `${PROMPT_VERSION_MARKER}${TOPIC_SYNTHESIS_PROMPT.version}] ${TOPIC_SYNTHESIS_PROMPT.system}` },
-      { role: 'user', content: TOPIC_SYNTHESIS_PROMPT.buildUser(synthCtx).slice(0, processedCharacterCount) }
+      { role: 'user', content: promptText }
     ]);
     const initial = sanitizeSynthesis(extractJson(output), validIds);
     if (!initial) return failedSynthesis(chunks, '模型输出无法解析为带有效引用的综合结果', processedCharacterCount);
@@ -839,14 +1046,6 @@ async function persistTopicClaims(
  */
 export async function generateTopicSynthesisFromClaims(claims: ClaimBundle[], ai: AiProvider): Promise<SynthesisResult> {
   if (claims.length === 0) return failedSynthesis([], '没有可用于综合的 Claim-Evidence 捆绑包');
-  const sections = claims.map((claim) => {
-    const evBlocks = claim.evidence
-      .map((ev) => `  [CID:${ev.chunkId}] (page ${ev.pageId})\n  ${ev.content.replace(/\s+/g, ' ').trim().slice(0, 600)}`)
-      .join('\n');
-    return `[CLID:${claim.claimId}] (section ${claim.sectionAnchor || '-'})\n${claim.text}\nEvidence:\n${evBlocks}`;
-  });
-  const context = sections.join('\n\n');
-  const processedCharacterCount = Math.min(context.length, 8000);
   const validChunkIds = new Set<string>();
   const allChunks: SupportChunk[] = [];
   const seenChunk = new Set<string>();
@@ -859,19 +1058,21 @@ export async function generateTopicSynthesisFromClaims(claims: ClaimBundle[], ai
       }
     }
   }
+  // P0-6: use the centralized TOPIC_SYNTHESIS_PROMPT spec (Claim-Evidence path).
+  const synthCtx: TopicSynthesisContext = {
+    claims: claims.map((c) => ({
+      claimId: c.claimId,
+      text: stripLoneSurrogates(c.text),
+      sectionAnchor: c.sectionAnchor,
+      evidence: c.evidence.map((ev) => ({ chunkId: ev.chunkId, pageId: ev.pageId, content: stripLoneSurrogates(ev.content) }))
+    }))
+  };
+  const userContent = TOPIC_SYNTHESIS_PROMPT.buildUser(synthCtx);
+  const { text: promptText, length: processedCharacterCount } = truncateSynthesisPrompt(userContent, 8000);
   try {
-    // P0-6: use the centralized TOPIC_SYNTHESIS_PROMPT spec (Claim-Evidence path).
-    const synthCtx: TopicSynthesisContext = {
-      claims: claims.map((c) => ({
-        claimId: c.claimId,
-        text: c.text,
-        sectionAnchor: c.sectionAnchor,
-        evidence: c.evidence.map((ev) => ({ chunkId: ev.chunkId, pageId: ev.pageId, content: ev.content }))
-      }))
-    };
     const output = await ai.generateText([
       { role: 'system', content: `${PROMPT_VERSION_MARKER}${TOPIC_SYNTHESIS_PROMPT.version}] ${TOPIC_SYNTHESIS_PROMPT.system}` },
-      { role: 'user', content: TOPIC_SYNTHESIS_PROMPT.buildUser(synthCtx).slice(0, processedCharacterCount) }
+      { role: 'user', content: promptText }
     ]);
     const initial = sanitizeSynthesis(extractJson(output), validChunkIds);
     if (!initial) return failedSynthesis(allChunks, '模型输出无法解析为带有效引用的综合结果', processedCharacterCount);
@@ -1061,16 +1262,21 @@ export async function indexTopicForSearch(
   synth: TopicSynthesis,
   ai: AiProvider
 ): Promise<void> {
-  const embModel = env.AI_EMBEDDING_MODEL;
-  const dim = env.EMBEDDING_DIMENSION;
+  const embModel = ai.embeddingModel ?? env.AI_EMBEDDING_MODEL;
+  let dim = env.EMBEDDING_DIMENSION;
   const items: any[] = [];
   // Compute embeddings FIRST. If embedding fails we bail out and keep the
   // existing index untouched, so the Topic never vanishes from search / RAG
   // (gate: 索引更新失败不丢旧数据 — 老 chunk 仍可搜到).
+  // Batch instead of one request per key point: external mode can produce a
+  // dozen key points per Topic, and rebuilding a corpus must not issue
+  // thousands of embedding calls.
+  const texts = synth.keyPoints.map((kp) => `${kp.title}\n${kp.content}`);
+  const embeddings = texts.length > 0 ? await ai.embedBatch(texts) : [];
+  if (embeddings[0]?.length) dim = embeddings[0].length;
   for (let i = 0; i < synth.keyPoints.length; i++) {
-    const kp = synth.keyPoints[i];
-    const text = `${kp.title}\n${kp.content}`;
-    const emb = await ai.embed(text);
+    const text = texts[i];
+    const emb = embeddings[i];
     items.push({
       workspaceId: topic.workspaceId,
       spaceId: topic.spaceId,
@@ -1336,10 +1542,12 @@ export async function consolidateCandidates(
     }
     if (support.length === 0) continue;
 
-    // P0-4: prefer Claim-Evidence synthesis; fall back to chunk-only.
-    const synthesisResult = claimBundles.length > 0
-      ? await generateTopicSynthesisFromClaims(claimBundles, ai)
-      : await generateTopicSynthesis(support, ai);
+    // P0-4 / external mode: Agent-submitted candidates are the synthesis.
+    const synthesisResult = await synthesizeFromSupport(
+      support, ai,
+      group.map((c) => ({ title: c.title, summary: c.summary ?? '' })),
+      claimBundles
+    );
     const isReady = synthesisResult.status === 'ready';
     const topicPayload = isReady
       ? {
@@ -1631,11 +1839,13 @@ export async function promoteCandidate(candidateId: string, userId: string): Pro
   // only synthesis when the page has not yet produced a Page Knowledge Map.
   const siblingPageIds = [...new Set(siblings.map((s) => s.pageId))];
   const claimBundles = await getClaimBundlesForPages(siblingPageIds);
-  const synthesisResult = claimBundles.length > 0
-    ? await generateTopicSynthesisFromClaims(claimBundles, ai)
-    : support.length > 0
-      ? await generateTopicSynthesis(support, ai)
-      : { status: 'failed' as const, error: '没有可用于综合的证据', evidencePreview: [], diagnostics: synthesisDiagnostics([], 0) };
+  const synthesisResult = support.length > 0
+    ? await synthesizeFromSupport(
+        support, ai,
+        siblings.map((s) => ({ title: s.title, summary: s.summary ?? '' })),
+        claimBundles
+      )
+    : { status: 'failed' as const, error: '没有可用于综合的证据', evidencePreview: [], diagnostics: synthesisDiagnostics([], 0) };
 
   const isReady = synthesisResult.status === 'ready';
   const [topic] = await db.insert(wikiTopics).values({
@@ -1833,7 +2043,7 @@ async function getTopicSourcePages(topicId: string): Promise<{ id: string; title
 
 // Build the supporting chunks for a topic from its *current* source pages, so a
 // refresh diff is grounded in the real, up-to-date corpus (spec E5).
-async function getTopicSupportChunks(topicId: string): Promise<{ support: SupportChunk[]; pages: { id: string; title: string }[] }> {
+async function getTopicSupportChunks(topicId: string): Promise<{ support: SupportChunk[]; pages: { id: string; title: string; textContent: string; contentVersion: number }[] }> {
   const pages = await getTopicSourcePages(topicId);
   if (pages.length === 0) return { support: [], pages };
   const ids = pages.map((p) => p.id);
@@ -1870,7 +2080,8 @@ export async function generateRefreshDiff(topicId: string, ai: AiProvider): Prom
   const { support, pages } = await getTopicSupportChunks(topicId);
   if (support.length === 0) return null; // nothing to refresh from -> keep stale
 
-  const freshResult = await generateTopicSynthesis(support, ai);
+  const seeds = pages.map((pg) => ({ title: pg.title, summary: pg.textContent.slice(0, 400) }));
+  const freshResult = await synthesizeFromSupport(support, ai, seeds);
   if (freshResult.status === 'failed') return null;
   const fresh = freshResult.synthesis;
 
@@ -2244,6 +2455,7 @@ export async function mergeTopics(survivorId: string, mergedId: string, userId: 
           lifecycle_status = 'archived', status = 'archived', freshness_status = 'fresh', updated_at = now()
       WHERE id = ${mergedId}
     `);
+    await retireTopicEdges(mergedId, tx);
 
     // Audit record (reversible: re-point chunks + sources back, restore stub).
     const [operation] = await tx
@@ -2516,6 +2728,19 @@ export async function undoTopicOperation(operationId: string, userId: string): P
   }
 }
 
+/**
+ * Archiving a Topic must retire its graph edges too. The graph query already
+ * filters archived endpoints, but leaving the rows behind silently grows stale
+ * data and can collide with the partial unique index on a later rebuild.
+ */
+async function retireTopicEdges(topicId: string, exec: any = db): Promise<void> {
+  await exec.execute(sql`
+    UPDATE knowledge_edges SET status = 'deleted', updated_at = now()
+    WHERE status <> 'deleted'
+      AND (source_id = ${topicId}::uuid OR target_id = ${topicId}::uuid)
+  `);
+}
+
 /* ------------------------------------------- Phase 5: archive center -------- */
 
 /**
@@ -2531,6 +2756,7 @@ export async function archiveTopic(topicId: string, userId: string, reason = 'ma
         updated_at = now()
     WHERE id = ${topicId}::uuid
   `);
+  await retireTopicEdges(topicId);
 }
 
 /**
@@ -2570,19 +2796,66 @@ export async function deleteTopic(topicId: string, userId: string): Promise<void
         updated_at = now()
     WHERE id = ${topicId}::uuid
   `);
+  await retireTopicEdges(topicId);
   await recordActivity({ workspaceId: topic.workspace_id, spaceId: topic.space_id, entityType: 'topic', entityId: topicId, eventType: 'view', userId, metadata: { deleted: true } });
 }
 
+
+/**
+ * Collect the Agent-authored content for a Topic. Internal-mode candidates
+ * carry mock template summaries ("围绕「X」的核心知识概念…"); those must never
+ * be mistaken for WorkBuddy's result when rebuilding a Topic in external mode.
+ * Falls back to the structured results stored in agent_job_results.
+ */
+async function getAgentSeedsForTopic(topicId: string, fallbackTitle: string, fallbackText: string) {
+  const candidates = await db
+    .select({ title: topicCandidates.title, summary: topicCandidates.summary })
+    .from(topicCandidates)
+    .where(and(
+      eq(topicCandidates.promotedTopicId, topicId),
+      sql`${topicCandidates.profile}->>'source' = 'external-agent'`
+    ));
+  const seeds = candidates.map((c) => ({ title: c.title, summary: c.summary ?? '' }));
+  if (seeds.length > 0) return seeds;
+
+  const submitted = await db.execute(sql`
+    SELECT r.result::text AS result
+    FROM agent_job_results r
+    JOIN jobs j ON j.id = r.job_id
+    JOIN topic_sources ts ON ts.page_id = j.entity_id
+    WHERE ts.topic_id = ${topicId}::uuid
+    LIMIT 5
+  `);
+  for (const row of (submitted as unknown as { rows: { result: string }[] }).rows) {
+    try {
+      const parsed = JSON.parse(row.result) as { topics?: Array<{ title?: string; summary?: string }> };
+      for (const t of parsed.topics ?? []) {
+        if (t.title?.trim()) seeds.push({ title: t.title.trim(), summary: t.summary ?? '' });
+      }
+    } catch { /* skip malformed historical row */ }
+  }
+  if (seeds.length > 0) return seeds.slice(0, 12);
+  return [{ title: fallbackTitle, summary: stripLoneSurrogates(fallbackText).slice(0, 400) }];
+}
 
 export async function retryFailedTopicSynthesis(topicId: string, ai: AiProvider): Promise<{ ok: boolean; error?: string }> {
   const [topic] = await db.select().from(wikiTopics).where(eq(wikiTopics.id, topicId)).limit(1);
   if (!topic) return { ok: false, error: 'topic not found' };
   const { support } = await getTopicSupportChunks(topicId);
-  const result = await generateTopicSynthesis(support, ai);
+  // In external mode rebuild from the Agent's own content, never from the
+  // internal-mode mock templates that share the topic_candidates table.
+  const seeds = await getAgentSeedsForTopic(topicId, topic.title, topic.textContent ?? '');
+  // The Topic title (page-level after fragment merging) is the primary seed;
+  // chapter candidates only contribute key points, never the definition prefix.
+  const ordered = [
+    { title: topic.title, summary: '' },
+    ...seeds.filter((s) => normalizeTitle(s.title) !== normalizeTitle(topic.title))
+  ].slice(0, 8);
+  const result = await synthesizeFromSupport(support, ai, ordered);
   if (result.status === 'failed') {
     await db.update(wikiTopics).set({
       status: 'synthesis_failed', synthesisStatus: 'failed', aiSummary: result.error,
-      contentJson: { schemaVersion: 'topic-synthesis-failed-v1', error: result.error, evidencePreview: result.evidencePreview },
+      contentJson: sanitizeJsonStrings({ schemaVersion: 'topic-synthesis-failed-v1', error: result.error, evidencePreview: result.evidencePreview }),
       textContent: '', qualityIssues: result.diagnostics.qualityIssues,
       synthesisDiagnostics: result.diagnostics, updatedAt: sql`now()`
     }).where(eq(wikiTopics.id, topicId));
@@ -2599,8 +2872,8 @@ export async function retryFailedTopicSynthesis(topicId: string, ai: AiProvider)
   const lockViolations = evaluateLockedFieldViolations(result.synthesis, topic.lockedFields);
   await db.update(wikiTopics).set({
     status: 'suggested', synthesisStatus: 'ready', synthesisVersion: 'topic-synthesis-v1',
-    contentJson: finalSynthesis, textContent: extractTextFromSynthesis(finalSynthesis),
-    aiSummary: finalSynthesis.definition || finalSynthesis.overview.slice(0, 200),
+    contentJson: sanitizeJsonStrings(finalSynthesis), textContent: stripLoneSurrogates(extractTextFromSynthesis(finalSynthesis)),
+    aiSummary: stripLoneSurrogates(finalSynthesis.definition || finalSynthesis.overview.slice(0, 200)),
     qualityIssues: result.diagnostics.qualityIssues, synthesisDiagnostics: result.diagnostics,
     updatedAt: sql`now()`
   }).where(eq(wikiTopics.id, topicId));
@@ -2613,7 +2886,9 @@ export async function retryFailedTopicSynthesis(topicId: string, ai: AiProvider)
     }).where(eq(wikiTopics.id, topicId));
   }
   const [updated] = await db.select().from(wikiTopics).where(eq(wikiTopics.id, topicId)).limit(1);
-  if (updated) await indexTopicForSearch(updated, result.synthesis, ai);
+  // Sanitise before embedding: imported text can contain lone surrogates that
+  // both jsonb and the embedding endpoint reject.
+  if (updated) await indexTopicForSearch(updated, sanitizeJsonStrings(result.synthesis), ai);
   return { ok: true };
 }
 

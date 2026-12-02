@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { type Editor } from '@tiptap/react';
 import {
   Bold, Italic, Underline as UnderlineIcon, Strikethrough, Code, Highlighter,
-  Link as LinkIcon, Check, Sparkles, ChevronDown, Type
+  Link as LinkIcon, Check, Sparkles, ChevronDown, Type, ExternalLink
 } from 'lucide-react';
 import { AI_ACTIONS, BUBBLE_AI_ACTIONS, type AiActionKind } from './ai-actions';
+import { normalizeHref } from './url';
 
 const PRESET_COLORS = ['#1a2233', '#dc2626', '#ea580c', '#d97706', '#16a34a', '#0891b2'];
 
@@ -40,6 +41,7 @@ export function BubbleMenu({
   const [linkOpen, setLinkOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState('');
+  const [linkError, setLinkError] = useState('');
   const [active, setActive] = useState({ bold: false, italic: false, underline: false, strike: false, code: false, highlight: false, link: false });
   const [turnOpen, setTurnOpen] = useState(false);
 
@@ -47,7 +49,8 @@ export function BubbleMenu({
 
   const update = useCallback(() => {
     const { from, to, empty } = editor.state.selection;
-    if (empty) {
+    const inLink = editor.isActive('link');
+    if (empty && !inLink) {
       clearTimer();
       setShow(false);
       setLinkOpen(false);
@@ -99,6 +102,7 @@ export function BubbleMenu({
   // Mod-k (with a selection) opens the link editor via a custom event.
   const openLink = useCallback(() => {
     setLinkUrl(editor.getAttributes('link').href ?? '');
+    setLinkError('');
     setLinkOpen(true);
     if (!show) setShow(true);
   }, [editor, show]);
@@ -129,11 +133,28 @@ export function BubbleMenu({
   const stop = (e: React.MouseEvent) => e.preventDefault();
 
   const applyLink = () => {
-    const url = linkUrl.trim();
-    if (!url) editor.chain().focus().extendMarkRange('link').unsetLink().run();
-    else editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run();
+    const input = linkUrl.trim();
+    if (!input) {
+      editor.chain().focus().extendMarkRange('link').unsetLink().run();
+      setLinkOpen(false);
+      setLinkUrl('');
+      setLinkError('');
+      return;
+    }
+    const href = normalizeHref(input);
+    if (!href) {
+      setLinkError('链接地址无效，请使用 http(s)、mailto、tel 或站内路径');
+      return;
+    }
+    editor.chain().focus().extendMarkRange('link').setLink({ href }).run();
     setLinkOpen(false);
     setLinkUrl('');
+    setLinkError('');
+  };
+
+  const openHref = () => {
+    const href = normalizeHref(linkUrl) ?? (editor.getAttributes('link').href as string | undefined);
+    if (href) window.open(href, '_blank', 'noopener,noreferrer');
   };
 
   const runAi = (kind: AiActionKind) => {
@@ -185,7 +206,7 @@ export function BubbleMenu({
         <button key={c} type="button" className="bub-swatch" style={{ background: c }} title="文字颜色" onMouseDown={stop} onClick={() => editor.chain().focus().setColor(c).run()} />
       ))}
       <span className="bub-sep" />
-      <button type="button" className={`bub-btn${active.link ? ' active' : ''}`} title="链接" onMouseDown={stop} onClick={() => { setLinkUrl(editor.getAttributes('link').href ?? ''); setLinkOpen((o) => !o); setAiOpen(false); }}><LinkIcon size={15} /></button>
+      <button type="button" className={`bub-btn${active.link ? ' active' : ''}`} title="编辑链接" onMouseDown={stop} onClick={() => { setLinkUrl(editor.getAttributes('link').href ?? ''); setLinkError(''); setLinkOpen((o) => !o); setAiOpen(false); }}><LinkIcon size={15} /></button>
       {onAi && (
         <button type="button" className={`bub-btn bub-ai${aiOpen ? ' active' : ''}`} title="AI 操作" onMouseDown={stop} onClick={() => { setAiOpen((o) => !o); setLinkOpen(false); }}>
           <Sparkles size={15} /> <ChevronDown size={11} />
@@ -204,14 +225,20 @@ export function BubbleMenu({
 
       {linkOpen && (
         <div className="bub-link-bar" onMouseDown={(e) => e.stopPropagation()}>
-          <input
-            autoFocus
-            value={linkUrl}
-            placeholder="https://…"
-            onChange={(e) => setLinkUrl(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') applyLink(); if (e.key === 'Escape') { setLinkOpen(false); setLinkUrl(''); } }}
-          />
-          <button className="primary sm" onMouseDown={stop} onClick={applyLink}><Check size={13} /></button>
+          <div className="bub-link-row">
+            <input
+              autoFocus
+              value={linkUrl}
+              placeholder="https://…"
+              onChange={(e) => { setLinkUrl(e.target.value); setLinkError(''); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') applyLink(); if (e.key === 'Escape') { setLinkOpen(false); setLinkUrl(''); setLinkError(''); } }}
+            />
+            {linkUrl.trim() && (
+              <button type="button" className="bub-link-open" title="打开链接" onMouseDown={stop} onClick={openHref}><ExternalLink size={13} /></button>
+            )}
+            <button className="primary sm" onMouseDown={stop} onClick={applyLink}><Check size={13} /></button>
+          </div>
+          {linkError && <div className="bub-link-error">{linkError}</div>}
         </div>
       )}
     </div>

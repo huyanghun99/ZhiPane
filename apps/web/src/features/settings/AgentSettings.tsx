@@ -21,6 +21,13 @@ const inputStyle: React.CSSProperties = {
   borderRadius: 6, background: 'var(--input-bg, #fff)', color: 'var(--text, #111)'
 };
 const row: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' };
+/** Visually separates the two independent endpoint groups. */
+const groupStyle: React.CSSProperties = {
+  border: '1px solid var(--border, #d0d4dc)', borderRadius: 10, padding: 12,
+  display: 'flex', flexDirection: 'column', gap: 10,
+  background: 'var(--surface-2, rgba(127,127,127,.04))'
+};
+const groupTitle: React.CSSProperties = { fontWeight: 600, fontSize: 13 };
 
 function copy(text: string, toast: ReturnType<typeof useToast>) {
   if (!navigator.clipboard) { toast.error('浏览器不支持剪贴板，请手动选择'); return; }
@@ -40,6 +47,11 @@ export function AgentSettings() {
 
   const p = prefsQ.data;
   const [mode, setMode] = useState<'internal' | 'external'>('internal');
+  // Chat / completion endpoint
+  const [chatBaseUrl, setChatBaseUrl] = useState('');
+  const [chatModel, setChatModel] = useState('');
+  const [chatApiKey, setChatApiKey] = useState('');
+  // Embedding endpoint
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
   const [dimension, setDimension] = useState(1536);
@@ -51,6 +63,8 @@ export function AgentSettings() {
   useEffect(() => {
     if (!p || loaded) return;
     setMode(p.aiExecutionMode);
+    setChatBaseUrl(p.completion?.baseUrl ?? '');
+    setChatModel(p.completion?.model ?? '');
     setBaseUrl(p.embedding.baseUrl);
     setModel(p.embedding.model);
     setDimension(p.embedding.dimension);
@@ -68,11 +82,16 @@ export function AgentSettings() {
   const savePrefs = useMutation({
     mutationFn: () => saveAgentPreferences({
       aiExecutionMode: mode, mcpEnabled, caldavEnabled,
+      completion: {
+        baseUrl: chatBaseUrl, model: chatModel,
+        ...(chatApiKey ? { apiKey: chatApiKey } : {})
+      },
       embedding: { baseUrl, model, dimension, ...(apiKey ? { apiKey } : {}) }
     }),
     onSuccess: (data: AgentPreferences) => {
       qc.setQueryData(['agent-preferences'], data);
       setApiKey('');
+      setChatApiKey('');
       toast.success('设置已保存');
     },
     onError: (e: Error) => toast.error(`保存失败：${e.message}`)
@@ -104,7 +123,7 @@ export function AgentSettings() {
   return (
     <>
       <div className="home-card" style={{ marginTop: 16 }}>
-        <div className="home-card-head"><span><Cpu size={15} /> AI 整理与 Embedding 接口</span></div>
+        <div className="home-card-head"><span><Cpu size={15} /> AI 模型接口（对话 / 向量化分开配置）</span></div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '4px 0' }}>
           <label style={fieldStyle}>
             <span>AI 整理（LLM Wiki 推理）执行方式</span>
@@ -114,17 +133,40 @@ export function AgentSettings() {
             </select>
           </label>
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-            两种模式下 <b>向量化都由服务端 embedding 接口完成</b>；external 模式只把「文本 → 结构化 Wiki 结果」交给智能体，服务端负责校验与落库。
+            对话与向量化可以是<b>两个不同的服务</b>，各自独立的 Base URL、API Key 与模型。两种模式下向量化都由服务端完成；external 模式只把「文本 → 结构化 Wiki 结果」交给智能体。
+            <br />
+            这里是<b>实例级默认</b>，对整个实例生效；下方「AI 提供方（个人覆盖）」仅对你生效且优先级更高。
           </p>
-          <label style={fieldStyle}><span>Embedding 接口 Base URL</span><input style={inputStyle} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" /></label>
-          <div style={row}>
-            <label style={{ ...fieldStyle, flex: 1, minWidth: 160 }}><span>模型</span><input style={inputStyle} value={model} onChange={(e) => setModel(e.target.value)} placeholder="text-embedding-3-small" /></label>
-            <label style={{ ...fieldStyle, width: 120 }}><span>维度</span><input type="number" style={inputStyle} value={dimension} onChange={(e) => setDimension(Number(e.target.value) || 1536)} /></label>
+
+          <div style={groupStyle}>
+            <span style={groupTitle}>对话模型（LLM）接口</span>
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              {mode === 'external'
+                ? <>external 模式下 LLM Wiki 整理由桌面智能体完成，<b>无需配置对话模型 / API Key</b>；此处仅用于知识问答与文本生成（可选）。</>
+                : 'internal 模式下用于 LLM Wiki 推理、知识问答与文本生成。'}
+            </p>
+            <label style={fieldStyle}><span>Base URL</span><input style={inputStyle} value={chatBaseUrl} onChange={(e) => setChatBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" /></label>
+            <label style={fieldStyle}><span>模型</span><input style={inputStyle} value={chatModel} onChange={(e) => setChatModel(e.target.value)} placeholder="gpt-4o-mini" /></label>
+            <label style={fieldStyle}>
+              <span>API Key {p?.completion?.hasApiKey ? `（已配置：${p.completion?.apiKeyMasked}）` : '（未配置）'}</span>
+              <input type="password" style={inputStyle} value={chatApiKey} onChange={(e) => setChatApiKey(e.target.value)} placeholder="留空保留现有密钥" />
+            </label>
           </div>
-          <label style={fieldStyle}>
-            <span>API Key {p?.embedding.hasApiKey ? `（已配置：${p.embedding.apiKeyMasked}）` : '（未配置）'}</span>
-            <input type="password" style={inputStyle} value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="留空保留现有密钥" />
-          </label>
+
+          <div style={groupStyle}>
+            <span style={groupTitle}>向量化（Embedding）接口</span>
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>用于笔记切块向量化与语义检索；<b>可以与上面的服务完全不同</b>。留空 Base URL 时才回退到对话接口。<code>AI_DRIVER=mock</code> 时对话仍用本地 mock，这里配的嵌入模型照常生效；数据库向量列固定 1536 维，其他维度会自动零填充对齐。</p>
+            <label style={fieldStyle}><span>Base URL</span><input style={inputStyle} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" /></label>
+            <div style={row}>
+              <label style={{ ...fieldStyle, flex: 1, minWidth: 160 }}><span>模型</span><input style={inputStyle} value={model} onChange={(e) => setModel(e.target.value)} placeholder="text-embedding-3-small" /></label>
+              <label style={{ ...fieldStyle, width: 120 }}><span>维度</span><input type="number" style={inputStyle} value={dimension} onChange={(e) => setDimension(Number(e.target.value) || 1536)} /></label>
+            </div>
+            <label style={fieldStyle}>
+              <span>API Key {p?.embedding?.hasApiKey ? `（已配置：${p.embedding?.apiKeyMasked}）` : '（未配置）'}</span>
+              <input type="password" style={inputStyle} value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="留空保留现有密钥" />
+            </label>
+          </div>
+
           <div style={row}>
             <label style={row}><input type="checkbox" checked={mcpEnabled} onChange={(e) => setMcpEnabled(e.target.checked)} /><span>启用云端 MCP</span></label>
             <label style={row}><input type="checkbox" checked={caldavEnabled} onChange={(e) => setCaldavEnabled(e.target.checked)} /><span>启用 CalDAV</span></label>

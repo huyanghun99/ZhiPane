@@ -1,16 +1,17 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Sparkles, Clock, Bot, Calendar, PlusCircle, Repeat, History,
-  Briefcase, ExternalLink, Trash2, ArrowRight, Flag
+  Briefcase, ExternalLink, Trash2, ArrowRight, Flag, Link2
 } from 'lucide-react';
 import type { Task, Project, TaskStatus, TaskPriority, RecurrenceUnit } from '../api';
-import { PRIORITY_META, aiBreakdown, aiPrioritize } from '../api';
+import { GTD_COLUMNS, PRIORITY_META, aiBreakdown, aiPrioritize } from '../api';
 import { addDays, format } from '../dateUtils';
 
 interface RightPanelProps {
   task: Task | null;
   tasks: Task[];
   projects: Project[];
+  pages?: { id: string; title: string }[];
   onUpdateTask: (id: string, updates: Partial<Task>) => void;
   onAddTask: (title: string, overrides: Partial<Task>) => void;
   onDeleteTask: (id: string) => void;
@@ -47,17 +48,48 @@ function NotesView({ text, onClick }: { text: string; onClick: () => void }) {
 }
 
 export function RightPanel({
-  task, tasks, projects, onUpdateTask, onAddTask, onDeleteTask, onAddSubtasks, onSelectTask
+  task, tasks, projects, pages = [], onUpdateTask, onAddTask, onDeleteTask, onAddSubtasks, onSelectTask
 }: RightPanelProps) {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [advice, setAdvice] = useState<{ id: string; reason: string }[] | null>(null);
   const [editingNotes, setEditingNotes] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(task?.title ?? '');
+  const [draftNotes, setDraftNotes] = useState(task?.notes ?? '');
+
+  // Text fields are debounced: a keystroke must not trigger a task PATCH on
+  // every character (recurring parents used to rebuild their whole series).
+  const onUpdateRef = useRef(onUpdateTask);
+  useEffect(() => { onUpdateRef.current = onUpdateTask; }, [onUpdateTask]);
+  const pendingRef = useRef<Map<string, { id: string; updates: Partial<Task> }>>(new Map());
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const flushPending = useCallback(() => {
+    timersRef.current.forEach(clearTimeout);
+    timersRef.current.clear();
+    pendingRef.current.forEach(({ id, updates }) => onUpdateRef.current(id, updates));
+    pendingRef.current.clear();
+  }, []);
+  const debouncedUpdate = useCallback((id: string, updates: Partial<Task>) => {
+    const key = Object.keys(updates)[0] ?? 'field';
+    const timer = timersRef.current.get(key);
+    if (timer) clearTimeout(timer);
+    pendingRef.current.set(key, { id, updates });
+    timersRef.current.set(key, setTimeout(() => {
+      const pending = pendingRef.current.get(key);
+      timersRef.current.delete(key);
+      pendingRef.current.delete(key);
+      if (pending) onUpdateRef.current(pending.id, pending.updates);
+    }, 300));
+  }, []);
 
   useEffect(() => {
+    flushPending();
     setEditingNotes(false);
     setAiError(null);
-  }, [task?.id]);
+    setDraftTitle(task?.title ?? '');
+    setDraftNotes(task?.notes ?? '');
+  }, [task?.id, flushPending]);
+  useEffect(() => () => flushPending(), [flushPending]);
 
   // All execution sessions belonging to this task's family, in time order.
   const sessions = useMemo(() => {
@@ -181,8 +213,9 @@ export function RightPanel({
               <label>核心任务标题</label>
               <input
                 className="rp-title-input"
-                value={task.title}
-                onChange={(e) => onUpdateTask(task.id, { title: e.target.value })}
+                value={draftTitle}
+                onChange={(e) => { setDraftTitle(e.target.value); debouncedUpdate(task.id, { title: e.target.value }); }}
+                onBlur={flushPending}
                 placeholder="任务名称…"
               />
             </div>
@@ -194,13 +227,9 @@ export function RightPanel({
                   value={task.status}
                   onChange={(e) => onUpdateTask(task.id, { status: e.target.value as TaskStatus })}
                 >
-                  <option value="inbox">📥 收件箱</option>
-                  <option value="today">🔥 今日</option>
-                  <option value="next">⚡ 下一步行动</option>
-                  <option value="scheduled">📅 日程安排</option>
-                  <option value="waiting">⏳ 等待中</option>
-                  <option value="someday">💡 将来/也许</option>
-                  <option value="done">✅ 已完成</option>
+                  {GTD_COLUMNS.map((c) => (
+                    <option key={c.key} value={c.key}>{c.label}</option>
+                  ))}
                 </select>
               </div>
               <div className="rp-field">
@@ -217,6 +246,19 @@ export function RightPanel({
             </div>
 
             <div className="rp-grid-2">
+              <div className="rp-field">
+                <label><Calendar size={10} /> 截止日期</label>
+                <input
+                  type="date"
+                  value={task.dueDate ? format(task.dueDate, 'yyyy-MM-dd') : ''}
+                  onChange={(e) => {
+                    if (!e.target.value) { onUpdateTask(task.id, { dueDate: null }); return; }
+                    const d = new Date(e.target.value);
+                    d.setHours(23, 59, 59, 999);
+                    onUpdateTask(task.id, { dueDate: d.toISOString() });
+                  }}
+                />
+              </div>
               <div className="rp-field">
                 <label><Repeat size={10} /> 循环周期</label>
                 <select
@@ -268,6 +310,19 @@ export function RightPanel({
                 <p className="rp-hint">完成当前任务后，会按周期自动生成下一个实例。</p>
               </div>
             )}
+
+            <div className="rp-field">
+              <label><Link2 size={10} /> 关联笔记</label>
+              <select
+                value={task.pageId ?? ''}
+                onChange={(e) => onUpdateTask(task.id, { pageId: e.target.value || null })}
+              >
+                <option value="">不关联</option>
+                {pages.map((p) => (
+                  <option key={p.id} value={p.id}>{p.title || '未命名笔记'}</option>
+                ))}
+              </select>
+            </div>
 
             <div className="rp-field">
               <label><Briefcase size={10} /> 所属项目</label>
@@ -359,10 +414,10 @@ export function RightPanel({
                 <textarea
                   autoFocus
                   rows={8}
-                  value={task.notes ?? ''}
+                  value={draftNotes}
                   placeholder="详情…"
-                  onBlur={() => setEditingNotes(false)}
-                  onChange={(e) => onUpdateTask(task.id, { notes: e.target.value })}
+                  onBlur={() => { setEditingNotes(false); flushPending(); }}
+                  onChange={(e) => { setDraftNotes(e.target.value); debouncedUpdate(task.id, { notes: e.target.value }); }}
                 />
               ) : (
                 <NotesView text={task.notes ?? ''} onClick={() => setEditingNotes(true)} />
@@ -377,6 +432,11 @@ export function RightPanel({
               {aiError && <div className="rp-ai-error">{aiError}</div>}
             </div>
 
+            {task.status !== 'cancelled' && (
+              <button className="rp-delete" onClick={() => onUpdateTask(task.id, { status: 'cancelled' })}>
+                🚫 取消此任务（不计入完成率）
+              </button>
+            )}
             <button className="rp-delete" onClick={() => onDeleteTask(task.id)}>
               <Trash2 size={16} /> 永久删除此任务
             </button>

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Timer, Play, Pause, RotateCcw, ChevronDown } from 'lucide-react';
 import type { FocusKind } from '../api';
 
@@ -45,57 +45,106 @@ function playChime() {
   }
 }
 
+const STORAGE_KEY = 'zhipane:pomodoro';
+type SavedPomo = {
+  mins: number;
+  duration: number;
+  remaining: number;
+  endsAt: number | null;
+  startedAt: string | null;
+};
+
+function loadPomo(): SavedPomo | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as SavedPomo) : null;
+  } catch { return null; }
+}
+
 export function PomodoroTimer({ activeTaskId, onSessionComplete }: PomodoroTimerProps) {
+  const savedRef = useRef(loadPomo());
+  const saved = savedRef.current;
   const [open, setOpen] = useState(false);
-  const [preset, setPreset] = useState(PRESETS[0]);
-  const [duration, setDuration] = useState(25 * 60);
-  const [timeLeft, setTimeLeft] = useState(25 * 60);
-  const [running, setRunning] = useState(false);
-  // When the current run began, so a completed session can be persisted.
-  const startedAtRef = useRef<string | null>(null);
+  const [preset, setPreset] = useState(() => PRESETS.find((p) => p.mins === saved?.mins) ?? PRESETS[0]);
+  const [duration, setDuration] = useState(saved?.duration ?? 25 * 60);
+  const [timeLeft, setTimeLeft] = useState(() => saved
+    ? (saved.endsAt ? Math.max(0, Math.ceil((saved.endsAt - Date.now()) / 1000)) : saved.remaining)
+    : 25 * 60);
+  const [running, setRunning] = useState(() => !!saved?.endsAt && saved.endsAt > Date.now());
+  const endsAtRef = useRef<number | null>(running && saved?.endsAt ? saved.endsAt : null);
+  const startedAtRef = useRef<string | null>(saved?.startedAt ?? null);
+  const completedRef = useRef(false);
+  const onCompleteRef = useRef(onSessionComplete);
+  useEffect(() => { onCompleteRef.current = onSessionComplete; }, [onSessionComplete]);
+
+  // Persist compact state so a refresh (or a throttled background tab) can
+  // resume from a wall-clock deadline instead of a drifting setInterval.
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        mins: preset.mins, duration, remaining: timeLeft,
+        endsAt: running ? endsAtRef.current : null,
+        startedAt: startedAtRef.current
+      } satisfies SavedPomo));
+    } catch { /* private mode */ }
+  }, [preset.mins, duration, timeLeft, running]);
+
+  const complete = useCallback(() => {
+    setRunning(false);
+    endsAtRef.current = null;
+    completedRef.current = true;
+    playChime();
+    if ('Notification' in window && Notification.permission === 'granted') {
+      new Notification('⏱️ 番茄钟时间到！', { body: '放松一下，准备下一次专注吧！' });
+    }
+    onCompleteRef.current({
+      kind: preset.kind,
+      durationSeconds: duration,
+      startedAt: startedAtRef.current ?? new Date(Date.now() - duration * 1000).toISOString()
+    });
+    startedAtRef.current = null;
+  }, [preset.kind, duration]);
 
   useEffect(() => {
     if (!running) return;
-
-    if (timeLeft <= 0) {
-      setRunning(false);
-      playChime();
-      if ('Notification' in window) {
-        if (Notification.permission === 'granted') {
-          new Notification('⏱️ 番茄钟时间到！', { body: '放松一下，准备下一次专注吧！' });
-        } else if (Notification.permission !== 'denied') {
-          void Notification.requestPermission();
-        }
-      }
-      // Persist the finished session (focus time rolls onto the task).
-      onSessionComplete({
-        kind: preset.kind,
-        durationSeconds: duration,
-        startedAt: startedAtRef.current ?? new Date(Date.now() - duration * 1000).toISOString()
-      });
-      startedAtRef.current = null;
-      return;
-    }
-
-    const id = setInterval(() => setTimeLeft((t) => t - 1), 1000);
+    const tick = () => {
+      const ends = endsAtRef.current;
+      if (!ends) return;
+      const left = Math.max(0, Math.ceil((ends - Date.now()) / 1000));
+      setTimeLeft(left);
+      if (left === 0 && !completedRef.current) complete();
+    };
+    const id = setInterval(tick, 500);
     return () => clearInterval(id);
-  }, [running, timeLeft, duration, preset.kind, onSessionComplete]);
+  }, [running, complete]);
 
   const toggle = () => {
-    setRunning((prev) => {
-      if (!prev && !startedAtRef.current) startedAtRef.current = new Date().toISOString();
-      return !prev;
-    });
+    if (running) {
+      setRunning(false);
+      endsAtRef.current = null;
+    } else {
+      if (!startedAtRef.current) startedAtRef.current = new Date().toISOString();
+      endsAtRef.current = Date.now() + timeLeft * 1000;
+      completedRef.current = false;
+      if ('Notification' in window && Notification.permission === 'default') {
+        void Notification.requestPermission();
+      }
+      setRunning(true);
+    }
   };
 
   const reset = () => {
     setRunning(false);
+    endsAtRef.current = null;
+    completedRef.current = false;
     setTimeLeft(duration);
     startedAtRef.current = null;
   };
 
   const selectPreset = (p: typeof PRESETS[number]) => {
     setRunning(false);
+    endsAtRef.current = null;
+    completedRef.current = false;
     setPreset(p);
     setDuration(p.mins * 60);
     setTimeLeft(p.mins * 60);
@@ -103,7 +152,11 @@ export function PomodoroTimer({ activeTaskId, onSessionComplete }: PomodoroTimer
   };
 
   const adjust = (mins: number) => {
-    setTimeLeft((prev) => Math.max(5, prev + mins * 60));
+    setTimeLeft((prev) => {
+      const next = Math.max(5, prev + mins * 60);
+      if (running) endsAtRef.current = Date.now() + next * 1000;
+      return next;
+    });
     setDuration((prev) => Math.max(5, prev + mins * 60));
   };
 

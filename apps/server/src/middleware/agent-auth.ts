@@ -63,10 +63,15 @@ export async function createAgentToken(input: {
 }): Promise<{ id: string; token: string; expiresAt: string | null }> {
   const token = generateAgentToken();
   const days = Math.min(input.ttlDays ?? env.AGENT_TOKEN_MAX_TTL_DAYS, env.AGENT_TOKEN_MAX_TTL_DAYS);
+  // Drizzle expands an interpolated JS array into a row expression `($1, $2)`,
+  // which PostgreSQL refuses to cast to text[] ("cannot cast type record to
+  // text[]"). Pass an explicit Postgres array literal as ONE parameter instead
+  // — same pattern as wiki.service.ts's aliasLiteral.
+  const scopesLiteral = `{${input.scopes.map((s) => `"${s.replace(/"/g, '\\"')}"`).join(',')}}`;
   const res = await db.execute<{ rows: Array<{ id: string; expires_at: string | null }> }>(sql`
     INSERT INTO agent_tokens (user_id, workspace_id, name, token_hash, scopes, expires_at)
     VALUES (${input.userId}::uuid, ${input.workspaceId}::uuid, ${input.name}, ${sha256Hex(token)},
-            ${input.scopes}::text[], now() + (${days} || ' days')::interval)
+            ${scopesLiteral}::text[], now() + make_interval(days => ${days}::int))
     RETURNING id, expires_at
   `);
   const row = (res as unknown as { rows: Array<{ id: string; expires_at: string | null }> }).rows[0];

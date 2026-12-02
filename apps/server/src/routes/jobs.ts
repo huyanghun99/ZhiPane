@@ -9,6 +9,12 @@ import { getJobMetrics } from '../services/job-metrics';
 export const jobRoutes = new Hono<AppEnv>();
 jobRoutes.use('*', authMiddleware);
 
+// Lightweight ops visibility into the single-process worker. Static path must
+// be registered before GET /:id or Hono resolves "metrics" as an id.
+jobRoutes.get('/metrics', async (c) => {
+  return c.json({ metrics: getJobMetrics() });
+});
+
 // Phase B (B1.3): poll a single job's status + progress so the UI can show a
 // progress bar (e.g. for space.consolidate_topic_candidates) instead of
 // blocking on a synchronous response.
@@ -34,9 +40,5 @@ jobRoutes.get('/:id', async (c) => {
   });
 });
 
-// Lightweight ops visibility into the single-process worker. Counters are
-// in-memory (see job-metrics.ts); a shared store would slot in behind the
-// same interface for multi-worker deployments.
-jobRoutes.get('/metrics', async (c) => {
-  return c.json({ metrics: getJobMetrics() });
-});
+// Counters are in-memory (see job-metrics.ts); a shared store would slot in
+// behind the same interface for multi-worker deployments.

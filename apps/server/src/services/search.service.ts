@@ -130,6 +130,7 @@ export async function hybridSearch(params: {
       WHERE workspace_id = ${params.workspaceId}
         AND space_id = ANY(ARRAY[${sql.join(readable.map((id) => sql`${id}::uuid`), sql`, `)}])
         AND to_tsvector('simple', fts_tokens) @@ plainto_tsquery('simple', ${ftsQuery})
+        AND (page_id IS NULL OR page_id NOT IN (SELECT id FROM pages WHERE status = 'deleted'))
         ${pageFilter}
       ORDER BY score DESC
       LIMIT ${params.limit * 3}
@@ -156,6 +157,7 @@ export async function hybridSearch(params: {
             WHERE workspace_id = ${params.workspaceId}
               AND space_id = ANY(ARRAY[${sql.join(readable.map((id) => sql`${id}::uuid`), sql`, `)}])
               AND embedding IS NOT NULL
+              AND (page_id IS NULL OR page_id NOT IN (SELECT id FROM pages WHERE status = 'deleted'))
               ${pageFilter}
             ORDER BY embedding <=> ${vectorLiteral}::vector
             LIMIT ${params.limit * 3}

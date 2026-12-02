@@ -42,8 +42,8 @@ export function get<T>(path: string): Promise<T> {
   return api<T>(path, { method: 'GET' });
 }
 
-export function put<T>(path: string, body: unknown): Promise<T> {
-  return api<T>(path, { method: 'PUT', body: JSON.stringify(body) });
+export function put<T>(path: string, body: unknown, init: RequestInit = {}): Promise<T> {
+  return api<T>(path, { method: 'PUT', body: JSON.stringify(body), ...init });
 }
 
 export function patch<T>(path: string, body: unknown): Promise<T> {
@@ -303,6 +303,20 @@ export function unarchivePage(pageId: string): Promise<{ ok: boolean }> {
 export function getArchivedPages(workspaceId: string): Promise<{ pages: ArchivedPage[] }> {
   return api(`/api/pages/archived?workspaceId=${workspaceId}`);
 }
+/** Pages that link to this page via [[title]]. */
+export function getBacklinks(pageId: string): Promise<{ pages: ArchivedPage[] }> {
+  return api(`/api/pages/${pageId}/backlinks`);
+}
+/** Recycle bin: soft-deleted pages (with their descendants) of a workspace. */
+export function getDeletedPages(workspaceId: string): Promise<{ pages: ArchivedPage[] }> {
+  return api(`/api/pages/deleted?workspaceId=${workspaceId}`);
+}
+export function restoreDeletedPage(pageId: string): Promise<{ ok: boolean }> {
+  return post(`/api/pages/deleted/${pageId}/restore`, {});
+}
+export function purgeDeletedPage(pageId: string): Promise<{ ok: boolean }> {
+  return post(`/api/pages/deleted/${pageId}/purge`, {});
+}
 
 /* ----------------------------------- Phase 6: closure / promotion --------- */
 
@@ -390,10 +404,15 @@ export function copyPage(input: {
 
 export interface AiConfigDTO {
   driver: string;
+  // Chat / completion endpoint
   baseUrl: string;
   apiKeyMasked: string;
   hasApiKey: boolean;
   completionModel: string;
+  // Embedding endpoint — independent host + credentials
+  embeddingBaseUrl: string;
+  embeddingApiKeyMasked: string;
+  embeddingHasApiKey: boolean;
   embeddingModel: string;
   embeddingDimension: number;
   personalOverrideEnabled: boolean;
@@ -408,6 +427,8 @@ export function saveAiConfig(input: {
   baseUrl?: string;
   apiKey?: string;
   completionModel: string;
+  embeddingBaseUrl?: string;
+  embeddingApiKey?: string;
   embeddingModel: string;
   embeddingDimension: number;
   personalOverrideEnabled: boolean;
@@ -429,6 +450,10 @@ export type AgentPreferences = {
   aiExecutionMode: 'internal' | 'external';
   mcpEnabled: boolean;
   caldavEnabled: boolean;
+  completion: {
+    baseUrl: string; model: string;
+    apiKeyMasked: string; hasApiKey: boolean;
+  };
   embedding: {
     baseUrl: string; model: string; dimension: number;
     apiKeyMasked: string; hasApiKey: boolean;
@@ -448,6 +473,7 @@ export function saveAgentPreferences(input: {
   aiExecutionMode?: 'internal' | 'external';
   mcpEnabled?: boolean;
   caldavEnabled?: boolean;
+  completion?: { baseUrl?: string; model?: string; apiKey?: string };
   embedding?: { baseUrl?: string; model?: string; dimension?: number; apiKey?: string };
 }): Promise<AgentPreferences> {
   return put('/api/agent/preferences', input);

@@ -34,6 +34,7 @@
 .editor-content h1 { font-size: 26px; font-weight: 700; }
 .editor-content h2 { font-size: 21px; font-weight: 700; }
 .editor-content h3 { font-size: 17px; font-weight: 600; }
+.editor-content h4 { font-size: 15px; font-weight: 600; }
 .editor-content ul, .editor-content ol { padding-left: 26px; }
 .editor-content li p { margin: 0; }
 .editor-content blockquote { border-left: 3px solid var(--primary); margin: 0; padding-left: 16px; color: var(--text-2); }
@@ -332,8 +333,12 @@ button.primary.sm { padding: 6px 9px; font-size: 12px; }
 .bub-sep { width: 1px; height: 18px; background: rgba(255,255,255,.18); margin: 0 4px; }
 .bub-swatch { width: 18px; height: 18px; border-radius: 5px; border: 1px solid rgba(255,255,255,.25); padding: 0; }
 .bub-swatch:hover { transform: scale(1.1); }
-.bub-link-bar { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); display: flex; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 6px; box-shadow: var(--shadow-pop); width: 240px; }
-.bub-link-bar input { padding: 6px 10px; font-size: 13px; }
+.bub-link-bar { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 6px; box-shadow: var(--shadow-pop); width: 300px; }
+.bub-link-row { display: flex; align-items: center; gap: 6px; }
+.bub-link-row input { flex: 1; min-width: 0; padding: 6px 10px; font-size: 13px; }
+.bub-link-open { border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); border-radius: 6px; padding: 6px; display: inline-flex; cursor: pointer; }
+.bub-link-open:hover { background: var(--surface-3); color: var(--text); }
+.bub-link-error { color: #dc2626; font-size: 11px; line-height: 1.4; padding: 5px 2px 0; }
 
 /* ------- Block handle (hover drag) ------- */
 .block-handle { position: fixed; z-index: 30; display: none; align-items: center; }
@@ -380,7 +385,7 @@ button.primary.sm { padding: 6px 9px; font-size: 12px; }
   align-items: center;
   gap: 2px;
   padding: 6px 40px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
   background: var(--surface);
   position: sticky;
   top: 0;

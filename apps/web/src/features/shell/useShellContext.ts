@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../api';
@@ -29,6 +29,12 @@ interface Parsed {
   pageId?: string;
 }
 
+/** Routes with no space in the path: they follow the last selected workspace. */
+export const CONTEXTLESS_ROUTES = ['/tasks', '/nav', '/archive', '/settings', '/search'] as const;
+export function isContextlessRoute(pathname: string): boolean {
+  return (CONTEXTLESS_ROUTES as readonly string[]).includes(pathname);
+}
+
 /** Parse the current pathname/search into the route's explicit ids. */
 export function parsePath(pathname: string, search: string): Parsed {
   let m: RegExpMatchArray | null;
@@ -39,7 +45,9 @@ export function parsePath(pathname: string, search: string): Parsed {
     const sp = new URLSearchParams(search).get('spaceId') ?? undefined;
     return { spaceId: sp };
   }
-  if (pathname === '/tasks' || pathname === '/archive' || pathname === '/settings') return {};
+  if (isContextlessRoute(pathname)) return pathname === '/search'
+    ? { spaceId: new URLSearchParams(search).get('spaceId') ?? undefined }
+    : {};
   return {};
 }
 
@@ -70,6 +78,11 @@ export function activeRouteFromPath(pathname: string): MainRoute {
  */
 export function useShellContext(me: User) {
   const location = useLocation();
+  // Remember the last successfully resolved context. Switching between
+  // /p/:pageId URLs starts a fresh page-detail query; without this fallback
+  // the space briefly becomes null and the sidebar (incl. the page tree)
+  // unmounts, collapsing every expanded branch.
+  const lastCtxRef = useRef<{ workspaceId?: string; spaceId?: string }>({});
   const parsed = useMemo(
     () => parsePath(location.pathname, location.search),
     [location.pathname, location.search]
@@ -95,20 +108,16 @@ export function useShellContext(me: User) {
     queryKey: ['resolve-space', parsed.spaceId, workspaces.map((w) => w.id).join('|')],
     enabled: !!parsed.spaceId && !parsed.workspaceId && !pageWorkspaceId && workspaces.length > 0,
     queryFn: async () => {
-      for (const w of workspaces) {
-        const sp = await api<{ spaces: Space[] }>(`/api/spaces?workspaceId=${w.id}`);
-        if (sp.spaces.some((s) => s.id === parsed.spaceId)) {
-          return { workspaceId: w.id, spaceId: parsed.spaceId! };
-        }
-      }
-      return null;
+      const lists = await Promise.all(workspaces.map((w) => api<{ spaces: Space[] }>(`/api/spaces?workspaceId=${w.id}`)));
+      const hit = lists.findIndex((sp) => sp.spaces.some((s) => s.id === parsed.spaceId));
+      return hit >= 0 ? { workspaceId: workspaces[hit].id, spaceId: parsed.spaceId! } : null;
     }
   });
 
   // /tasks, /archive and /settings are workspace-scoped routes that carry no
   // ids in the URL; default to the first available workspace so their views can
   // resolve their scope and fire their data queries.
-  const isCtxlessRoute = location.pathname === '/archive' || location.pathname === '/settings';
+  const isCtxlessRoute = isContextlessRoute(location.pathname);
   // Context-less routes must follow the knowledge base the user actually
   // selected, not always workspaces[0]. Re-read on every navigation since
   // lastSpace lives outside React state.
@@ -116,12 +125,17 @@ export function useShellContext(me: User) {
     const last = loadLastSpace();
     return last && workspaces.some((w) => w.id === last.workspaceId) ? last.workspaceId : undefined;
   }, [location.key, workspaces]);
-  const defaultWorkspaceId = (location.pathname === '/tasks' || isCtxlessRoute) && !parsed.workspaceId
+  const defaultWorkspaceId = isCtxlessRoute && !parsed.workspaceId
     ? (preferredWorkspaceId ?? workspaces[0]?.id)
     : undefined;
 
-  const workspaceId = parsed.workspaceId ?? pageWorkspaceId ?? resolved?.workspaceId ?? defaultWorkspaceId;
-  const spaceId = parsed.spaceId ?? pageSpaceId ?? resolved?.spaceId;
+  const resolvingPage = !!parsed.pageId && !pageData && !pageError;
+  const fallbackCtx = resolvingPage
+    ? (lastCtxRef.current.workspaceId ? lastCtxRef.current : (loadLastSpace() ?? undefined))
+    : undefined;
+  const workspaceId = parsed.workspaceId ?? pageWorkspaceId ?? resolved?.workspaceId
+    ?? fallbackCtx?.workspaceId ?? defaultWorkspaceId;
+  const spaceId = parsed.spaceId ?? pageSpaceId ?? resolved?.spaceId ?? fallbackCtx?.spaceId;
 
   const { data: spData } = useQuery<{ spaces: Space[] }>({
     queryKey: ['spaces', workspaceId],
@@ -142,7 +156,10 @@ export function useShellContext(me: User) {
 
   useEffect(() => {
     if (isCtxlessRoute) return;
-    if (workspace?.id && space?.id) saveLastSpace({ workspaceId: workspace.id, spaceId: space.id });
+    if (workspace?.id && space?.id) {
+      lastCtxRef.current = { workspaceId: workspace.id, spaceId: space.id };
+      saveLastSpace({ workspaceId: workspace.id, spaceId: space.id });
+    }
   }, [isCtxlessRoute, workspace?.id, space?.id]);
 
   const activeRoute = activeRouteFromPath(location.pathname);
@@ -154,6 +171,7 @@ export function useShellContext(me: User) {
   return {
     me,
     workspaces,
+    workspacesLoaded: !!wsData,
     spaces,
     workspace,
     space,

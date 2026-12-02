@@ -16,7 +16,7 @@ import TableCell from '@tiptap/extension-table-cell';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import type { PMNode } from './prosemirror';
-import { emptyDoc, extractText } from './prosemirror';
+import { emptyDoc, extractText, sanitizeProseMirrorDoc } from './prosemirror';
 import { SlashCommand, type MediaKind } from './slash-command';
 import { EditorKeymap } from './editor-keymap';
 import { AiPopover, type AiRequest } from './AiPopover';
@@ -37,8 +37,9 @@ import { ImageView } from './ImageView';
 import { BlockHandle } from './BlockHandle';
 import { useUploads, inferKind } from './useUploads';
 import { UploadOverlay } from './UploadOverlay';
-import { classifyUrl, isSingleUrl } from './url';
+import { classifyUrl, isSingleUrl, normalizeHref } from './url';
 import { useToast } from '../components/Toast';
+import { useDialog } from '../components/Dialog';
 
 type RichEditorProps = {
   content: PMNode;
@@ -68,6 +69,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   const [pendingKind, setPendingKind] = useState<MediaKind>('image');
   const [aiReq, setAiReq] = useState<AiRequest | null>(null);
   const toast = useToast();
+  const dialog = useDialog();
 
   // Distinguishes edits we emitted (local) from external `content` changes so
   // the sync effect never clobbers in-progress typing (replaces the old
@@ -151,7 +153,14 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       Color,
       Highlight.configure({ multicolor: true }),
       Underline,
-      Link.configure({ openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' } }),
+      Link.configure({
+        openOnClick: true,
+        autolink: true,
+        linkOnPaste: true,
+        defaultProtocol: 'https',
+        HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' },
+        isAllowedUri: (uri) => normalizeHref(uri) !== null
+      }),
       Image.extend({
       addAttributes() {
         return {
@@ -184,6 +193,18 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       Excalidraw,
       SlashCommand.configure({
         onPickFile: (kind) => openFilePicker(kind),
+        onPickWikiLink: (range) => {
+          void dialog.prompt({
+            title: '插入页面链接',
+            message: '输入目标页面标题，正文会生成 [[标题]] 引用并被反向链接面板识别。',
+            placeholder: '页面标题',
+            confirmText: '插入'
+          }).then((title) => {
+            const text = title?.trim();
+            if (!text || !editorRef.current) return;
+            editorRef.current.chain().focus().deleteRange(range).insertContent(`[[${text}]]`).run();
+          });
+        },
         onAiAction: (kind, range) => {
           const ed = editorRef.current;
           if (!ed) return;
@@ -253,11 +274,15 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   // while restoring the cursor position where possible.
   useEffect(() => {
     if (!editor) return;
-    const target = (content ?? emptyDoc) as PMNode;
+    const target = sanitizeProseMirrorDoc((content ?? emptyDoc) as PMNode);
     const targetStr = JSON.stringify(target);
     if (targetStr === lastJsonRef.current) return;
     const { from, to } = editor.state.selection;
-    editor.commands.setContent(target, false);
+    try {
+      editor.commands.setContent(target, false);
+    } catch (err) {
+      console.error('[RichEditor] failed to load page content', err);
+    }
     lastJsonRef.current = targetStr;
     const size = editor.state.doc.content.size;
     try {

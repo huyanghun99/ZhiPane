@@ -6,7 +6,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { TaskCard } from './TaskCard';
 import { ProjectModal } from './ProjectModal';
-import type { Task, TaskStatus, Project } from '../api';
+import { GTD_COLUMNS, type Task, type TaskStatus, type Project } from '../api';
 
 /** Either a GTD status bucket or a `p_<projectId>` selection. */
 export type TaskFilter = TaskStatus | 'all' | `p_${string}`;
@@ -25,14 +25,13 @@ interface TasksSidebarProps {
   selectedTaskId?: string | null;
 }
 
-const NAV: { icon: LucideIcon; label: string; value: TaskStatus }[] = [
-  { icon: Inbox, label: '收件箱', value: 'inbox' },
-  { icon: Flame, label: '今日', value: 'today' },
-  { icon: Zap, label: '下一步行动', value: 'next' },
-  { icon: CalendarIcon, label: '日程', value: 'scheduled' },
-  { icon: Layers, label: '等待', value: 'waiting' },
-  { icon: Archive, label: '将来/也许', value: 'someday' }
-];
+const STATUS_ICONS: Partial<Record<TaskStatus, LucideIcon>> = {
+  inbox: Inbox, today: Flame, next: Zap, scheduled: CalendarIcon,
+  waiting: Layers, someday: Archive
+};
+const NAV: { icon: LucideIcon; label: string; value: TaskStatus }[] = GTD_COLUMNS
+  .filter((c) => c.key !== 'done' && c.key !== 'cancelled')
+  .map((c) => ({ icon: STATUS_ICONS[c.key] ?? Inbox, label: c.label, value: c.key }));
 
 export function TasksSidebar({
   tasks, projects, filter, onFilterChange, onAddTask, onSelectTask, onToggleStatus,
@@ -89,7 +88,14 @@ export function TasksSidebar({
       <div className="ts-scroll">
         <nav className="ts-nav">
           {NAV.map(({ icon: Icon, label, value }) => {
-            const count = tasks.filter((t) => t.status === value).length;
+            const todayKey = new Date().toDateString();
+            const count = value === 'today'
+              ? tasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled' && (
+                  t.status === 'today'
+                  || (!!t.startDate && new Date(t.startDate).toDateString() === todayKey)
+                  || (!!t.dueDate && new Date(t.dueDate).getTime() < Date.now())
+                )).length
+              : tasks.filter((t) => t.status === value).length;
             return (
               <button
                 key={value}

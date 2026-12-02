@@ -121,7 +121,7 @@ export function KnowledgeSidebar({
   };
   const exportSpace = async (s: Space) => {
     try {
-      const res = await post<{ markdown: string }>(`/api/export/space/${s.id}`, {});
+      const res = await post<{ markdown: string }>(`/api/io/export/space/${s.id}`, {});
       const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -184,7 +184,7 @@ export function KnowledgeSidebar({
       setShareTarget(page);
     } else if (action === 'export') {
       try {
-        const res = await post<{ markdown: string; title: string }>(`/api/export/page/${page.id}`, {});
+        const res = await post<{ markdown: string; title: string }>(`/api/io/export/page/${page.id}`, {});
         downloadMarkdown(res.markdown, `${res.title || 'note'}.md`);
       } catch (e) { toast.error(`导出失败：${(e as Error).message}`); }
     } else if (action === 'delete') {
@@ -218,7 +218,8 @@ export function KnowledgeSidebar({
   const HOME_NAV = { key: 'home' as MainRoute, label: '首页', icon: <Home size={16} /> };
   const TOOL_NAV = [
     { key: 'organize' as MainRoute, label: '智能整理', icon: <Wand2 size={16} />, badge: inboxCount },
-    { key: 'ask' as MainRoute, label: '知识问答', icon: <Brain size={16} /> }
+    { key: 'ask' as MainRoute, label: '知识问答', icon: <Brain size={16} /> },
+    { key: 'map' as MainRoute, label: '关系图', icon: <LayoutGrid size={16} /> }
   ];
 
   return (

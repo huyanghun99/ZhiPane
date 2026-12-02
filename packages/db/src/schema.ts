@@ -279,6 +279,8 @@ export const wikiTopics = pgTable('wiki_topics', {
   // clustering job's alias / synonym matching; synthesisVersion pins the schema.
   aliases: text('aliases').array().notNull().default([]),
   normalizedTitle: text('normalized_title'),
+  /** Karpathy-style page class: topic | entity | decision | contradiction | answer. */
+  pageType: text('page_type').notNull().default('topic'),
   synthesisVersion: text('synthesis_version').notNull().default('topic-synthesis-v1'),
   synthesisStatus: text('synthesis_status').notNull().default('ready').$type<'ready' | 'failed'>(),
   qualityIssues: jsonb('quality_issues').$type<string[]>().notNull().default([]),
@@ -297,6 +299,27 @@ export const wikiTopics = pgTable('wiki_topics', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => ({ scopeIdx: index('idx_topics_scope_status').on(t.workspaceId, t.spaceId, t.status) }));
+
+/** High-level grouping above Topics (领域 -> 主题 -> 证据). */
+export const wikiDomains = pgTable('wiki_domains', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id),
+  spaceId: uuid('space_id').notNull().references(() => spaces.id),
+  name: text('name').notNull(),
+  slug: text('slug').notNull(),
+  summary: text('summary').notNull().default(''),
+  /** [{ title, detail, topicId }] — assembled from member Topics. */
+  keyPoints: jsonb('key_points').$type<Array<{ title: string; detail: string; topicId?: string }>>().notNull().default([]),
+  topicIds: uuid('topic_ids').array().notNull().default([]),
+  source: text('source').notNull().default('auto'),
+  status: text('status').notNull().default('active'),
+  confidence: integer('confidence').notNull().default(80),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+}, (t) => ({
+  scopeIdx: index('idx_wiki_domains_scope').on(t.workspaceId, t.spaceId, t.status),
+  slugUnique: uniqueIndex('uidx_wiki_domains_slug').on(t.spaceId, t.slug)
+}));
 
 // P0-4 (LLM wiki优化.md): Claim-Evidence model. A Topic is composed of multiple
 // Claims, each carrying its own Evidence (via claimEvidence). This replaces the
@@ -478,6 +501,10 @@ export const aiConfigs = pgTable('ai_configs', {
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
   driver: text('driver').notNull(),
   baseUrl: text('base_url'),
+  // Chat/completion and embedding can be different providers. Migration 0030
+  // added these two columns; NULL means "fall back to instance defaults".
+  embeddingBaseUrl: text('embedding_base_url'),
+  embeddingEncryptedApiKey: text('embedding_encrypted_api_key'),
   completionModel: text('completion_model').notNull(),
   embeddingModel: text('embedding_model').notNull(),
   embeddingDimension: integer('embedding_dimension').notNull().default(1536),
@@ -706,7 +733,8 @@ export const taskStatusEnum = pgEnum('task_status', [
   'waiting',   // 等待中
   'someday',   // 将来/也许
   'done',      // 已完成
-  'scheduled'  // 已排期（日历/甘特上占据时间块）
+  'scheduled', // 已排期（日历/甘特上占据时间块）
+  'cancelled'  // 已取消（不计入完成率）
 ]);
 
 export const taskPriorityEnum = pgEnum('task_priority', ['none', 'low', 'medium', 'high']);
@@ -735,6 +763,8 @@ export const tasks = pgTable('tasks', {
   workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
   spaceId: uuid('space_id').references(() => spaces.id, { onDelete: 'set null' }),
   projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+  /** Optional link to a knowledge page (the task's source material). */
+  pageId: uuid('page_id').references(() => pages.id, { onDelete: 'set null' }),
   createdById: uuid('created_by_id').notNull().references(() => users.id),
   title: text('title').notNull(),
   notes: text('notes'),

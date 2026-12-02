@@ -3,13 +3,13 @@ import { env } from '../env';
 import { db } from '../db/client';
 import { spaces, workspaces, aiConfigs } from '@zhipane/db';
 import { decryptSecret } from '../utils/crypto';
-import { getEffectiveEmbedding } from './app-preferences';
+import { getEffectiveCompletion, getEffectiveEmbedding } from './app-preferences';
 
 // Re-export everything from the shared AI package so existing imports
 // (`MockAiProvider`, `AiProvider`, `AiMessage`, `vectorToSqlLiteral`,
 // `deterministicVector`) keep working inside the server.
 export * from '@zhipane/ai';
-import { MockAiProvider, OpenAICompatibleProvider, type AiProvider } from '@zhipane/ai';
+import { MockAiProvider, OpenAICompatibleProvider, type AiProvider, type AiMessage } from '@zhipane/ai';
 
 export type AiPrivacyPolicy = 'cloud_allowed' | 'local_only' | 'disabled';
 
@@ -48,12 +48,13 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
   // precedence. Vectorisation always uses this server-side interface; the
   // external AI mode only offloads LLM text reasoning.
   const instanceEmbedding = await getEffectiveEmbedding();
+  const instanceCompletion = await getEffectiveCompletion();
   let policy: 'inherit_workspace' | AiPrivacyPolicy = 'cloud_allowed';
   let embeddingDimension = instanceEmbedding.dimension;
   let driver: string = env.AI_DRIVER;
-  let baseUrl = env.OPENAI_API_URL;
-  let apiKey = env.OPENAI_API_KEY ?? '';
-  let completionModel = env.AI_COMPLETION_MODEL;
+  let baseUrl = instanceCompletion.baseUrl;
+  let apiKey = instanceCompletion.apiKey;
+  let completionModel = instanceCompletion.model;
   let embeddingBaseUrl = instanceEmbedding.baseUrl;
   let embeddingApiKey = instanceEmbedding.apiKey;
   let embeddingModel = instanceEmbedding.model;
@@ -65,8 +66,17 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
     try {
       const [ws] = await db.select().from(workspaces).where(eq(workspaces.id, ctx.workspaceId)).limit(1);
       if (ws) {
-        embeddingDimension = ws.embeddingDimension || embeddingDimension;
-        embeddingModel = ws.embeddingModel || embeddingModel;
+        // Workspace rows were seeded from env defaults at creation time
+        // (e.g. 'mock-embedding'/1536). Those placeholders must NOT shadow an
+        // explicit 全局设置 embedding override, otherwise changing the global
+        // model has no effect on any existing knowledge base. Only a genuinely
+        // customised workspace value wins.
+        if (ws.embeddingModel && ws.embeddingModel !== env.AI_EMBEDDING_MODEL) {
+          embeddingModel = ws.embeddingModel;
+        }
+        if (ws.embeddingDimension && ws.embeddingDimension !== env.EMBEDDING_DIMENSION) {
+          embeddingDimension = ws.embeddingDimension;
+        }
       }
     } catch {
       /* invalid / unresolvable id -> keep defaults */
@@ -106,10 +116,11 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
           try { apiKey = decryptSecret(cfg.encryptedApiKey); } catch { apiKey = ''; }
         }
         if (cfg.completionModel) completionModel = cfg.completionModel;
-        // ai_configs shares baseUrl / encryptedApiKey for both chat and embedding.
-        if (cfg.baseUrl) embeddingBaseUrl = cfg.baseUrl;
-        if (cfg.encryptedApiKey) {
-          try { embeddingApiKey = decryptSecret(cfg.encryptedApiKey); } catch { embeddingApiKey = ''; }
+        // Chat and embedding are separate endpoints. A personal override that
+        // only sets the chat URL/key must NOT silently redirect vectorisation.
+        if (cfg.embeddingBaseUrl) embeddingBaseUrl = cfg.embeddingBaseUrl;
+        if (cfg.embeddingEncryptedApiKey) {
+          try { embeddingApiKey = decryptSecret(cfg.embeddingEncryptedApiKey); } catch { embeddingApiKey = ''; }
         }
         if (cfg.embeddingModel) embeddingModel = cfg.embeddingModel;
         if (cfg.embeddingDimension) embeddingDimension = cfg.embeddingDimension;
@@ -146,27 +157,53 @@ export function isAiDisabledError(err: unknown): boolean {
   return err instanceof Error && err.message.startsWith(DISABLED_ERROR);
 }
 
-function buildProvider(cfg: ResolvedAiRuntime): AiProvider {
-  // Tests and local dev never touch the network.
-  if (process.env.NODE_ENV === 'test') return new MockAiProvider(cfg.embeddingDimension);
-  if (cfg.driver === 'mock') return new MockAiProvider(cfg.embeddingDimension);
+/** pgvector columns in this schema are fixed at vector(1536). Shorter model
+ *  vectors (e.g. bge-m3's 1024) are zero-padded by normalizeVector() so they
+ *  can be stored without an ALTER TABLE / mixed-dimension index problem. */
+const DB_VECTOR_DIM = 1536;
 
-  const resolvedEmbeddingBaseUrl = cfg.embeddingBaseUrl || cfg.baseUrl;
-  const resolvedEmbeddingApiKey = cfg.embeddingApiKey || cfg.apiKey;
-  if (!cfg.apiKey || !resolvedEmbeddingApiKey) {
-    // No credentials: fall back to the deterministic local provider rather
-    // than throwing mid-pipeline.
-    return new MockAiProvider(cfg.embeddingDimension);
+/**
+ * Chat and embedding are independent. A user who configures a real embedding
+ * endpoint but keeps `AI_DRIVER=mock` (or has no chat key) still expects
+ * vectorisation to work: chat stays local/mock, embeddings hit the real model.
+ */
+class HybridAiProvider implements AiProvider {
+  readonly embeddingModel: string;
+  constructor(private readonly chat: AiProvider, private readonly embeddings: AiProvider) {
+    this.embeddingModel = embeddings.embeddingModel ?? 'mock-embedding';
   }
-  return new OpenAICompatibleProvider({
+  generateText(messages: AiMessage[]) { return this.chat.generateText(messages); }
+  streamText(messages: AiMessage[]) { return this.chat.streamText(messages); }
+  embed(text: string) { return this.embeddings.embed(text); }
+  embedBatch(texts: string[]) { return this.embeddings.embedBatch(texts); }
+  getLastUsage() { return this.chat.getLastUsage?.() ?? null; }
+}
+
+function buildProvider(cfg: ResolvedAiRuntime): AiProvider {
+  // Automated tests must never reach the network.
+  if (process.env.NODE_ENV === 'test') return new MockAiProvider(DB_VECTOR_DIM);
+
+  const embeddingBaseUrl = cfg.embeddingBaseUrl || cfg.baseUrl;
+  const embeddingApiKey = cfg.embeddingApiKey || cfg.apiKey;
+  const chatReady = cfg.driver !== 'mock' && !!cfg.apiKey;
+  const embeddingReady = !!embeddingApiKey && !!embeddingBaseUrl
+    && !!cfg.embeddingModel && cfg.embeddingModel !== 'mock-embedding';
+
+  const local = () => new MockAiProvider(DB_VECTOR_DIM);
+  const remote = () => new OpenAICompatibleProvider({
     baseUrl: cfg.baseUrl,
-    apiKey: cfg.apiKey,
+    apiKey: cfg.apiKey || embeddingApiKey,
     completionModel: cfg.completionModel,
-    embeddingBaseUrl: resolvedEmbeddingBaseUrl,
-    embeddingApiKey: resolvedEmbeddingApiKey,
+    embeddingBaseUrl,
+    embeddingApiKey,
     embeddingModel: cfg.embeddingModel,
-    embeddingDimension: cfg.embeddingDimension
+    embeddingDimension: DB_VECTOR_DIM
   });
+
+  if (chatReady && embeddingReady) return remote();
+  // The common case for a locally-configured embedding-only setup.
+  if (embeddingReady) return new HybridAiProvider(local(), remote());
+  return local();
 }
 
 /**
@@ -179,17 +216,19 @@ function buildProvider(cfg: ResolvedAiRuntime): AiProvider {
  * not call real LLMs from tests. We also force the mock whenever
  * `NODE_ENV === 'test'` so the test suite never reaches the network.
  */
-export function createAiProvider(): AiProvider {
+export async function createAiProvider(): Promise<AiProvider> {
+  const chat = await getEffectiveCompletion();
+  const emb = await getEffectiveEmbedding();
   return buildProvider({
     policy: 'cloud_allowed',
-    embeddingDimension: env.EMBEDDING_DIMENSION,
+    embeddingDimension: emb.dimension,
     driver: env.AI_DRIVER,
-    baseUrl: env.OPENAI_API_URL,
-    apiKey: env.OPENAI_API_KEY ?? '',
-    completionModel: env.AI_COMPLETION_MODEL,
-    embeddingBaseUrl: env.EMBEDDING_BASE_URL || env.OPENAI_API_URL,
-    embeddingApiKey: env.EMBEDDING_API_KEY || env.OPENAI_API_KEY || '',
-    embeddingModel: env.AI_EMBEDDING_MODEL
+    baseUrl: chat.baseUrl,
+    apiKey: chat.apiKey,
+    completionModel: chat.model,
+    embeddingBaseUrl: emb.baseUrl,
+    embeddingApiKey: emb.apiKey,
+    embeddingModel: emb.model
   });
 }
 
@@ -208,7 +247,7 @@ export async function createAiProviderForContext(ctx: AiContext): Promise<AiProv
   }
   if (cfg.policy === 'local_only') {
     // Never touch the public network; use the deterministic local provider.
-    return new MockAiProvider(cfg.embeddingDimension);
+    return new MockAiProvider(DB_VECTOR_DIM);
   }
   return buildProvider(cfg);
 }

@@ -77,6 +77,9 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const docRef = useRef<PMNode>(emptyDoc);
   const pageRef = useRef(page); pageRef.current = page;
   const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
+  // A deferred conflict decision pauses autosave until the user types again;
+  // otherwise closing the modal would immediately reopen it via a retry.
+  const pausedUntilEditRef = useRef(false);
 
   const syncFromServer = useCallback((p: PageDetail, remount: boolean) => {
     const content = (p.contentJson && Object.keys(p.contentJson).length ? p.contentJson : emptyDoc) as PMNode;
@@ -91,6 +94,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   // Load / switch page: seed the editor and check for a recoverable draft.
   useEffect(() => {
     if (!page) return;
+    pausedUntilEditRef.current = false;
     syncFromServer(page, true);
     const d = loadDraft(page.id);
     if (d && !draftEquals(d, page.title ?? '', page.contentJson)) {
@@ -141,16 +145,24 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     );
   }, [qc, space.id]);
 
-  const doSave = useCallback((autosave: boolean) => {
+  // Snapshot of exactly what the in-flight save sent. Used to detect edits
+  // made while the request was in flight so they are never dropped by onSuccess.
+  const savedSnapshotRef = useRef<{ title: string; doc: PMNode } | null>(null);
+  const [resaveTick, setResaveTick] = useState(0);
+
+  const doSave = useCallback((autosave: boolean, keepalive = false) => {
     const p = pageRef.current;
     if (!p) return Promise.reject(new Error('未选择页面'));
+    const title = titleRef.current || '未命名笔记';
+    const doc = docRef.current;
+    savedSnapshotRef.current = { title, doc };
     return put<{ page: PageDetail }>(`/api/pages/${p.id}`, {
-      title: titleRef.current || '未命名笔记',
-      contentJson: docRef.current,
-      textContent: extractText(docRef.current),
+      title,
+      contentJson: doc,
+      textContent: extractText(doc),
       contentVersion: p.contentVersion,
       autosave
-    });
+    }, keepalive ? { keepalive: true } : {});
   }, []);
 
   const showConflict = useCallback(async (serverVersion: number) => {
@@ -183,9 +195,20 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const autoSave = useMutation({
     mutationFn: () => doSave(true),
     onSuccess: (res) => {
-      setDirty(false);
+      const snapshot = savedSnapshotRef.current;
+      const changedWhileSaving = snapshot && (
+        snapshot.title !== (titleRef.current || '未命名笔记') ||
+        JSON.stringify(snapshot.doc) !== JSON.stringify(docRef.current)
+      );
       patchTreeNode(res.page);
-      saveDraft(res.page.id, { title: res.page.title, doc: res.page.contentJson, savedAt: Date.now() });
+      if (changedWhileSaving) {
+        // Keep the local draft and dirty flag; the next autosave tick will
+        // send the newer text instead of silently reverting the user.
+        setResaveTick((t) => t + 1);
+        return;
+      }
+      setDirty(false);
+      saveDraft(res.page.id, { title: titleRef.current || res.page.title, doc: docRef.current, savedAt: Date.now() });
     },
     onError: handleSaveError
   });
@@ -201,29 +224,34 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   useEffect(() => { savingRef.current = autoSave.isPending; }, [autoSave.isPending]);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!dirty || !page) return;
+    if (!dirty || !page || pausedUntilEditRef.current) return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     autosaveTimer.current = setTimeout(() => {
       if (!savingRef.current) autoSave.mutate();
     }, 2000);
     return () => { if (autosaveTimer.current) clearTimeout(autosaveTimer.current); };
-  }, [dirty, title, page?.id, autoSave]);
+  }, [dirty, title, page?.id, autoSave, resaveTick]);
 
   // Flush on blur / tab hidden / unload so work is never lost even if the 2s
-  // debounce hasn't fired. (The 800ms localStorage draft is the ultimate safety
-  // net; this just keeps the server copy fresher.)
+  // debounce hasn't fired. Unload uses keepalive so the browser cannot cancel
+  // the request mid-flight.
   useEffect(() => {
     const flush = () => { if (dirtyRef.current && !autoSave.isPending) autoSave.mutate(); };
+    const onUnload = () => {
+      if (!dirtyRef.current || savingRef.current) return;
+      dirtyRef.current = false;
+      void doSave(true, true).catch(() => { /* localStorage draft remains */ });
+    };
     const onVis = () => { if (document.visibilityState === 'hidden') flush(); };
-    window.addEventListener('beforeunload', flush);
+    window.addEventListener('beforeunload', onUnload);
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('blur', flush);
     return () => {
-      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('beforeunload', onUnload);
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('blur', flush);
     };
-  }, [autoSave]);
+  }, [autoSave, doSave]);
 
   // Ctrl/Cmd+S → immediate sync.
   useEffect(() => {
@@ -240,7 +268,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const exportPage = useCallback(async () => {
     if (!page) return;
     try {
-      const res = await post<{ markdown: string; title: string }>(`/api/export/page/${page.id}`, {});
+      const res = await post<{ markdown: string; title: string }>(`/api/io/export/page/${page.id}`, {});
       const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -479,7 +507,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
           className="title-input"
           value={title}
           placeholder="无标题笔记"
-          onChange={(e) => { setTitle(e.target.value); setDirty(true); }}
+          onChange={(e) => { pausedUntilEditRef.current = false; setTitle(e.target.value); setDirty(true); }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
@@ -495,7 +523,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         workspaceId={workspace.id}
         spaceId={space.id}
         pageId={page.id}
-        onChange={({ contentJson }) => { docRef.current = contentJson; setDirty(true); }}
+        onChange={({ contentJson }) => { pausedUntilEditRef.current = false; docRef.current = contentJson; setDoc(contentJson); setDirty(true); }}
         onSave={() => saveNow()}
       />
 
@@ -503,13 +531,13 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         <ConflictModal
           serverVersion={conflict.serverVersion}
           myTitle={title}
-          myText={page?.textContent}
+          myText={extractText(docRef.current)}
           serverTitle={conflict.serverTitle}
           serverText={conflict.serverText}
           onKeepMine={keepMine}
           onUseTheirs={useTheirs}
           onSaveCopy={saveCopy}
-          onCancel={() => setConflict(null)}
+          onCancel={() => { pausedUntilEditRef.current = true; setConflict(null); }}
         />
       )}
 

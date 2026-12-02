@@ -1,6 +1,7 @@
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pageRevisions, pages, spaces } from '@zhipane/db';
+import { sanitizeProseMirrorDoc } from '../utils/text';
 
 /**
  * Repository layer for pages.
@@ -58,7 +59,10 @@ export async function getPageById(id: string, exec: Executor = db) {
 
 export async function getPageDetail(id: string, exec: Executor = db) {
   const [p] = await exec.select().from(pages).where(eq(pages.id, id)).limit(1);
-  return p ?? null;
+  if (!p) return null;
+  // Defensive: legacy imported docs may contain empty text nodes that break
+  // ProseMirror on the client. Sanitise at the single read boundary.
+  return { ...p, contentJson: sanitizeProseMirrorDoc(p.contentJson) };
 }
 
 /** Lightweight list (NO contentJson / textContent) for a space, with `hasChildren`. */
@@ -74,6 +78,64 @@ export async function listPagesLight(spaceId: string, exec: Executor = db): Prom
   const parents = new Set<string>();
   for (const r of rows) if (r.parentPageId) parents.add(r.parentPageId);
   return rows.map((r: LightPageRow) => ({ ...r, hasChildren: parents.has(r.id) }));
+}
+
+/** Deleted pages of one workspace, for the Archive Center's recycle bin. */
+export async function listDeletedPages(workspaceId: string, userId: string) {
+  const rows = await db.execute(sql`
+    SELECT p.id, p.title, p.icon, p.space_id AS "spaceId", s.name AS "spaceName",
+           p.parent_page_id AS "parentPageId", p.updated_at AS "updatedAt"
+    FROM pages p
+    JOIN spaces s ON s.id = p.space_id
+    JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ${userId}
+    WHERE p.workspace_id = ${workspaceId}::uuid AND p.status = 'deleted'
+    ORDER BY p.updated_at DESC
+  `);
+  return rows.rows;
+}
+
+/** Self + all descendants, cycle-safe (parentPageId has no FK constraint). */
+export async function collectTreeIds(rootId: string, exec: Executor = db): Promise<string[]> {
+  const ids = new Set<string>([rootId]);
+  const queue = [rootId];
+  while (queue.length) {
+    const current = queue.shift()!;
+    const children = await exec.select({ id: pages.id }).from(pages).where(eq(pages.parentPageId, current));
+    for (const c of children) {
+      if (!ids.has(c.id)) { ids.add(c.id); queue.push(c.id); }
+    }
+  }
+  return [...ids];
+}
+
+/** Walk up to the root so restoring a child never leaves it under a deleted parent. */
+export async function collectAncestorIds(rootId: string, exec: Executor = db): Promise<string[]> {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let current: string | null = rootId;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    ids.push(current);
+    const rows: Array<{ parentPageId: string | null }> = await exec
+      .select({ parentPageId: pages.parentPageId })
+      .from(pages)
+      .where(eq(pages.id, current))
+      .limit(1);
+    current = rows[0]?.parentPageId ?? null;
+  }
+  return ids;
+}
+
+export async function setPageStatus(ids: string[], status: string, exec: Executor = db) {
+  if (ids.length === 0) return;
+  await exec.update(pages).set({ status, updatedAt: sql`now()` }).where(inArray(pages.id, ids));
+}
+
+export async function purgePages(ids: string[], exec: Executor = db) {
+  if (ids.length === 0) return;
+  // Child rows in dependent tables cascade via FK; pages.parentPageId has no FK
+  // so deleting the whole id set together handles the self-reference.
+  await exec.delete(pages).where(inArray(pages.id, ids));
 }
 
 export async function insertPage(

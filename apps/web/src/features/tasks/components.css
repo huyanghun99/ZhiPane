@@ -112,6 +112,7 @@
   background: var(--surface-2); color: var(--text-2);
 }
 .task-chip.is-accent { background: var(--primary-soft); color: var(--primary); }
+.task-chip.is-danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 
 /* ---------------------------------------------------------------- Kanban */
 .kanban-view { height: 100%; overflow: hidden; }

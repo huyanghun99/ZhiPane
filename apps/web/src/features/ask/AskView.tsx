@@ -1,26 +1,67 @@
 import { useEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Brain, Loader2, Send, Sparkles, Square, Trash2 } from 'lucide-react';
-import { streamRag } from '../../api';
+import { api, streamRag } from '../../api';
 import { applyRagEvent, finishTurn, startTurn, type ChatCitation, type ChatMessage } from './chat';
-import type { Space, Workspace } from '../../types';
+import type { RagSession, Space, Workspace } from '../../types';
 
 // Render the answer while turning inline [n] citation markers into clickable
 // badges that jump to the referenced source page (strict-citation UX).
-function renderAnswer(answer: string, citations: ChatCitation[], onOpen: (pageId: string) => void) {
-  const parts = answer.split(/(\[\d+\])/g);
+function renderInline(text: string, citations: ChatCitation[], onOpen: (pageId: string) => void) {
+  const parts = text.split(/(\[\d+\]|`[^`]+`|\*\*[^*]+\*\*)/g);
   return parts.map((part, i) => {
-    const m = part.match(/^\[(\d+)\]$/);
-    if (m) {
-      const c = citations[Number(m[1]) - 1];
+    const cite = part.match(/^\[(\d+)\]$/);
+    if (cite) {
+      const c = citations[Number(cite[1]) - 1];
       const pid = c?.pageId;
       return (
-        <button key={i} className="cite-badge" title={c?.title ?? `引用 ${m[1]}`} onClick={() => pid && onOpen(pid)}>
-          {m[1]}
+        <button key={i} className="cite-badge" title={c?.title ?? `引用 ${cite[1]}`} onClick={() => pid && onOpen(pid)}>
+          {cite[1]}
         </button>
       );
     }
+    const code = part.match(/^`([^`]+)`$/);
+    if (code) return <code key={i}>{code[1]}</code>;
+    const strong = part.match(/^\*\*([^*]+)\*\*$/);
+    if (strong) return <strong key={i}>{strong[1]}</strong>;
     return <span key={i}>{part}</span>;
   });
+}
+
+/** Minimal Markdown renderer — enough for model answers, no new dependency. */
+function MarkdownAnswer({ answer, citations, onOpen }: {
+  answer: string; citations: ChatCitation[]; onOpen: (pageId: string) => void;
+}) {
+  const lines = answer.split('\n');
+  const blocks: React.ReactNode[] = [];
+  let list: string[] = [];
+  let inCode = false;
+  let codeLines: string[] = [];
+  const flushList = () => {
+    if (list.length === 0) return;
+    blocks.push(<ul key={`ul-${blocks.length}`}>{list.map((s, i) => <li key={i}>{renderInline(s, citations, onOpen)}</li>)}</ul>);
+    list = [];
+  };
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      if (inCode) {
+        blocks.push(<pre key={`pre-${blocks.length}`}><code>{codeLines.join('\n')}</code></pre>);
+        codeLines = [];
+      }
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) { codeLines.push(line); continue; }
+    const m = line.match(/^\s*(-|\*|\d+\.)\s+(.*)$/);
+    if (m) { list.push(m[2]); continue; }
+    flushList();
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) blocks.push(<h4 key={`h-${blocks.length}`}>{renderInline(h[2], citations, onOpen)}</h4>);
+    else if (line.trim()) blocks.push(<p key={`p-${blocks.length}`}>{renderInline(line, citations, onOpen)}</p>);
+  }
+  flushList();
+  if (codeLines.length) blocks.push(<pre key="pre-tail"><code>{codeLines.join('\n')}</code></pre>);
+  return <>{blocks}</>;
 }
 
 function relevanceLabel(score?: number): string {
@@ -73,6 +114,30 @@ export function AskView({ workspace, space, onOpenPage }: {
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const location = useLocation();
+
+  // Restore a historical session when the workbench links here with ?sessionId=.
+  useEffect(() => {
+    const sid = new URLSearchParams(location.search).get('sessionId');
+    if (!sid) return;
+    let cancelled = false;
+    api<{ session: RagSession }>(`/api/rag/sessions/${sid}`)
+      .then(({ session }) => {
+        if (cancelled || !session) return;
+        setMessages([
+          { id: `restore:${sid}:user`, role: 'user', content: session.query, citations: [], status: 'done' },
+          {
+            id: `restore:${sid}:assistant`,
+            role: 'assistant',
+            content: session.answer,
+            citations: (session.citations ?? []).map((c) => ({ title: c.title, pageId: c.pageId })),
+            status: 'done'
+          }
+        ]);
+      })
+      .catch(() => { /* a missing session simply leaves the new-chat state */ });
+    return () => { cancelled = true; };
+  }, [location.search]);
 
   // Keep the newest turn visible as tokens stream in.
   useEffect(() => {
@@ -171,7 +236,7 @@ export function AskView({ workspace, space, onOpenPage }: {
                 <span className="muted small">已中止本轮回答</span>
               )}
               {m.content && (
-                <p className="answer-text">{renderAnswer(m.content, m.citations, onOpenPage)}</p>
+                <div className="answer-text"><MarkdownAnswer answer={m.content} citations={m.citations} onOpen={onOpenPage} /></div>
               )}
               {m.role === 'assistant' && m.status === 'streaming' && <span className="stream-cursor" />}
               {m.role === 'assistant' && m.status === 'done' && m.citations.length === 0 && m.content && (

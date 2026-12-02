@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Brain, Check, Link2, ListTree, Loader2, PanelRightClose, RefreshCw, Send, Tag as TagIcon, X } from 'lucide-react';
-import { api, post, streamRag, getAiProfile, getPageSuggestions, undoSuggestion, updatePageTags } from '../../api';
+import { Brain, Check, CornerUpLeft, Link2, ListTree, Loader2, PanelRightClose, RefreshCw, Send, Tag as TagIcon, X } from 'lucide-react';
+import { api, post, streamRag, getAiProfile, getPageSuggestions, undoSuggestion, updatePageTags, getBacklinks } from '../../api';
 import { setPendingScroll } from '../../editor/scrollTo';
 import type { AiProfile } from '@zhipane/shared';
 import { type PMNode } from '../../editor/prosemirror';
@@ -12,7 +12,7 @@ import { useToast } from '../../components/Toast';
 import { SuggestionCard, SuggestionAccepted, suggestionTitle, HighRiskModal } from '../wiki/SuggestionCard';
 import type { PageDetail, Space, Workspace, WikiSuggestion } from '../../types';
 
-type Tab = 'summary' | 'tags' | 'related' | 'outline';
+type Tab = 'summary' | 'tags' | 'related' | 'backlinks' | 'outline';
 
 function scrollToHeading(outline: OutlineItem[], index: number) {
   const id = outline[index]?.id;
@@ -82,10 +82,11 @@ export function RightPanel({ workspace, space, pageId, onOpenPage, onClose }: {
   }, [tab, outline, pageId]);
 
   const TABS: { key: Tab; label: string; icon: React.ReactNode }[] = [
+    { key: 'outline', label: '大纲', icon: <ListTree size={15} /> },
     { key: 'summary', label: 'AI 摘要', icon: <Brain size={15} /> },
     { key: 'tags', label: '标签', icon: <TagIcon size={15} /> },
     { key: 'related', label: '相关页面', icon: <Link2 size={15} /> },
-    { key: 'outline', label: '大纲', icon: <ListTree size={15} /> }
+    { key: 'backlinks', label: '反向链接', icon: <CornerUpLeft size={15} /> }
   ];
 
   return (
@@ -106,6 +107,7 @@ export function RightPanel({ workspace, space, pageId, onOpenPage, onClose }: {
         )}
         {tab === 'tags' && <TagsTab pageId={pageId} />}
         {tab === 'related' && <RelatedTab pageId={pageId} onOpenPage={onOpenPage} />}
+        {tab === 'backlinks' && <BacklinksTab pageId={pageId} onOpenPage={onOpenPage} />}
         {tab === 'outline' && (
           outline.length === 0
             ? <EmptyState icon={<ListTree size={28} />} title="暂无大纲" hint="在正文中添加标题，这里会自动生成目录。" />
@@ -176,12 +178,13 @@ function SummaryTab({ workspace, space, pageId, onOpenPage }: {
   // (previously a bare useEffect with no opt-out). Default on to preserve prior
   // behaviour; the explicit "批量接受低风险" button remains for manual control.
   const [autoApplyLow, setAutoApplyLow] = useState<boolean>(() => {
-    try { return localStorage.getItem('ml.autoApplyLowRiskTags') !== '0'; } catch { return true; }
+    try { return (localStorage.getItem('zhipane:auto-apply-low') ?? localStorage.getItem('ml.autoApplyLowRiskTags')) !== '0'; } catch { return true; }
   });
   const toggleAutoApply = () => {
     const next = !autoApplyLow;
     setAutoApplyLow(next);
-    try { localStorage.setItem('ml.autoApplyLowRiskTags', next ? '1' : '0'); } catch { /* ignore */ }
+    try { localStorage.setItem('zhipane:auto-apply-low', next ? '1' : '0'); } catch { /* ignore */ }
+    window.dispatchEvent(new CustomEvent('zhipane:auto-apply-low', { detail: next }));
   };
 
   const accept = useMutation({
@@ -395,6 +398,34 @@ function TagsTab({ pageId }: { pageId: string }) {
           <button className="ghost sm" onClick={addTag}><Check size={13} /> 添加</button>
         </div>
       </section>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------- backlinks tab ---- */
+function BacklinksTab({ pageId, onOpenPage }: { pageId: string; onOpenPage: (id: string) => void }) {
+  const { data, isLoading, isError } = useQuery<{ pages: { id: string; title: string; icon?: string | null }[] }>({
+    queryKey: ['backlinks', pageId],
+    queryFn: () => getBacklinks(pageId)
+  });
+  const pages = data?.pages ?? [];
+  if (isLoading) return <SkeletonList rows={4} />;
+  if (isError || pages.length === 0) {
+    return (
+      <EmptyState
+        icon={<CornerUpLeft size={28} />}
+        title="暂无反向链接"
+        hint="在其他笔记中输入 [[本页标题]]，引用会自动出现在这里。"
+      />
+    );
+  }
+  return (
+    <div className="rp-related">
+      {pages.map((p) => (
+        <button key={p.id} className="rp-related-item" onClick={() => onOpenPage(p.id)}>
+          <CornerUpLeft size={14} /> <span>{p.title || '未命名笔记'}</span>
+        </button>
+      ))}
     </div>
   );
 }

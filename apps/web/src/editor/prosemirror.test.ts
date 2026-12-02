@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { countWords, extractText } from './prosemirror';
+import { countWords, extractText, sanitizeProseMirrorDoc, type PMNode } from './prosemirror';
 
 describe('extractText', () => {
   it('extracts plain text from a ProseMirror doc', () => {
@@ -29,6 +29,34 @@ describe('extractText', () => {
       ]
     };
     expect(extractText(doc)).toBe('第一段\n第二段');
+  });
+});
+
+describe('sanitizeProseMirrorDoc', () => {
+  it('drops empty text nodes produced by imported Markdown tables', () => {
+    const doc: PMNode = {
+      type: 'doc',
+      content: [
+        { type: 'table', content: [
+          { type: 'tableRow', content: [
+            { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: '' }] }] },
+            { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: '推广目标' }] }] }
+          ] }
+        ] },
+        { type: 'paragraph', content: [{ type: 'text', text: '正文' }] }
+      ]
+    };
+    const clean = sanitizeProseMirrorDoc(doc);
+    const emptyCell = clean.content?.[0]?.content?.[0]?.content?.[0]?.content?.[0];
+    expect(emptyCell?.content).toEqual([]);
+    expect(extractText(clean)).toContain('推广目标');
+    expect(extractText(clean)).toContain('正文');
+    expect(clean).not.toBe(doc);
+  });
+
+  it('leaves a valid document unchanged', () => {
+    const doc = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: '你好' }] }] };
+    expect(sanitizeProseMirrorDoc(doc)).toEqual(doc);
   });
 });
 

@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
+import { MAX_CONTENT_JSON_BYTES, CONTENT_TOO_LARGE_MESSAGE, contentJsonTooLarge } from '../services/page-limits';
 import { zValidator } from '@hono/zod-validator';
 import { createPageSchema, updatePageSchema, restoreRevisionSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
-import { canEditPage, canEditSpace, canViewPage, canViewSpace } from '../services/permission.service';
+import { canEditPage, canEditSpace, canViewPage, canViewSpace, canViewWorkspace } from '../services/permission.service';
 import { db } from '../db/client';
 import { eq, sql } from 'drizzle-orm';
 import { pages, pageAiProfiles, llmSuggestions } from '@zhipane/db';
@@ -12,7 +13,10 @@ import {
   getPageDetail,
   getPageTree,
   listPagesLight,
+  listDeletedPages,
   listRevisions,
+  purgeDeletedPage,
+  restoreDeletedPage,
   restoreRevision,
   updatePage
 } from '../services/page.service';
@@ -50,6 +54,33 @@ pageRoutes.get('/archived', async (c) => {
   return c.json({ pages: rows.rows });
 });
 
+// Recycle bin. Must be registered before GET /:pageId.
+pageRoutes.get('/deleted', async (c) => {
+  const user = c.get('user');
+  const workspaceId = c.req.query('workspaceId');
+  if (!workspaceId || !/^[0-9a-f-]{36}$/i.test(workspaceId)) {
+    return c.json({ error: 'valid workspaceId is required' }, 400);
+  }
+  if (!(await canViewWorkspace(user.id, workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  return c.json({ pages: await listDeletedPages(workspaceId, user.id) });
+});
+
+pageRoutes.post('/deleted/:pageId/restore', async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
+  await restoreDeletedPage(pageId);
+  return c.json({ ok: true });
+});
+
+pageRoutes.post('/deleted/:pageId/purge', async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
+  await purgeDeletedPage(pageId);
+  return c.json({ ok: true });
+});
+
 // Reversible archiving. `page_status` already has 'archived', but no write
 // path existed — the Archive Center could only recover Topics and Spaces.
 pageRoutes.post('/:pageId/archive', async (c) => {
@@ -77,6 +108,9 @@ pageRoutes.post('/:pageId/unarchive', async (c) => {
 pageRoutes.post('/', zValidator('json', createPageSchema), async (c) => {
   const user = c.get('user');
   const input = c.req.valid('json');
+  if (contentJsonTooLarge(input.contentJson)) {
+    return c.json({ error: CONTENT_TOO_LARGE_MESSAGE, limit: MAX_CONTENT_JSON_BYTES }, 413);
+  }
 
   // Space write permission is checked up-front so we can return 403 (the
   // service throws a generic error for missing space / bad parent).
@@ -111,6 +145,30 @@ pageRoutes.get('/:pageId', async (c) => {
   const page = await getPageDetail(pageId);
   if (!page) return c.json({ error: 'Not found' }, 404);
   return c.json({ page });
+});
+
+// Backlinks: pages in the same workspace that reference this page via [[title]].
+pageRoutes.get('/:pageId/backlinks', async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  if (!(await canViewPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
+  const [target] = await db.select({ title: pages.title, workspaceId: pages.workspaceId })
+    .from(pages).where(eq(pages.id, pageId)).limit(1);
+  if (!target) return c.json({ error: 'Not found' }, 404);
+  const needle = `%[[${target.title}]]%`;
+  const rows = await db.execute(sql`
+    SELECT p.id, p.title, p.icon, p.space_id AS "spaceId", p.updated_at AS "updatedAt"
+    FROM pages p
+    JOIN spaces s ON s.id = p.space_id
+    JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ${user.id}
+    WHERE p.workspace_id = ${target.workspaceId}::uuid
+      AND p.id <> ${pageId}::uuid
+      AND p.status = 'normal'
+      AND p.text_content LIKE ${needle}
+    ORDER BY p.updated_at DESC
+    LIMIT 50
+  `);
+  return c.json({ pages: rows.rows });
 });
 
 // Per-page AI profile powering the right-panel summary / tags. Falls back to a
@@ -173,6 +231,10 @@ pageRoutes.put('/:pageId', zValidator('json', updatePageSchema), async (c) => {
   const user = c.get('user');
   const pageId = c.req.param('pageId');
   const input = c.req.valid('json');
+  // Guard the body size before the service call (413 instead of an opaque 500).
+  if (contentJsonTooLarge(input.contentJson)) {
+    return c.json({ error: CONTENT_TOO_LARGE_MESSAGE, limit: MAX_CONTENT_JSON_BYTES }, 413);
+  }
   if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
 
   const result = await updatePage(user, pageId, input);

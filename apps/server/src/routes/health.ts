@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { pool } from '../db/client';
 import { db } from '../db/client';
 import { getDbJobMetrics } from '../services/job-metrics-db';
+import { getToolsSelfTest } from '../services/tools-selftest';
 import { logger } from '../services/logger';
 
 const startedAt = Date.now();
@@ -12,14 +13,26 @@ export async function healthHandler(c: Context) {
     await pool.query('select 1');
     const { rows } = await db.execute<{ count: string }>(sql`SELECT count(*)::text FROM schema_migrations`);
     const migrationCount = rows[0]?.count ?? '0';
-    return c.json({
-      ok: true,
+    const st = getToolsSelfTest();
+    const toolsSelfTest = {
+      pass: st.pass,
+      fail: st.fail,
+      lastRun: st.lastRun,
+      ...(st.fail ? { failures: st.failures } : {}),
+      ...(st.skipped.length ? { skipped: st.skipped } : {})
+    };
+    const payload = {
+      ok: st.fail === 0,
       service: 'zhipane-server',
       version: process.env.npm_package_version ?? '0.1.0',
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       db: 'connected',
-      migrations: migrationCount
-    });
+      migrations: migrationCount,
+      toolsSelfTest
+    };
+    // A broken write tool must not be masked by a green DB check.
+    if (st.fail > 0) return c.json(payload, 503);
+    return c.json(payload);
   } catch {
     return c.json({ ok: false, service: 'zhipane-server', db: 'disconnected' }, 503);
   }

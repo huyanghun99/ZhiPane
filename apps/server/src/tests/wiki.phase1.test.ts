@@ -231,3 +231,24 @@ describe('Phase 1 — state model & Space semantics', () => {
     });
   });
 });
+
+describe('workspace deletion', () => {
+  beforeEach(async () => {
+    await cleanDb();
+  });
+
+  it('deletes a workspace that owns more than one space', async () => {
+    const user = await makeUser();
+    const ws = await makeWorkspace(user);
+    await makeSpace(ws, user, 'first');
+    await makeSpace(ws, user, 'second');
+    const app = createApp();
+    const cookie = await sessionCookie(user);
+
+    const res = await app.request(`/api/workspaces/${ws.id}`, { method: 'DELETE', headers: { cookie } });
+    expect(res.status).toBe(200);
+
+    const remaining = await db.execute(sql`SELECT count(*)::int AS count FROM workspaces WHERE id = ${ws.id}`);
+    expect((remaining.rows[0] as { count: number }).count).toBe(0);
+  });
+});

@@ -16,6 +16,20 @@ describe('server app smoke', () => {
   });
 });
 
+describe('R4 static route ordering (Hono matches by registration order)', () => {
+  it('registers /focus and /metrics before their /:id catch-alls', () => {
+    const app = createApp();
+    const getPaths = app.routes.filter((r) => r.method === 'GET').map((r) => r.path);
+    expect(getPaths.indexOf('/api/tasks/focus')).toBeGreaterThanOrEqual(0);
+    expect(getPaths.indexOf('/api/tasks/focus')).toBeLessThan(getPaths.indexOf('/api/tasks/:id'));
+    expect(getPaths.indexOf('/api/jobs/metrics')).toBeGreaterThanOrEqual(0);
+    expect(getPaths.indexOf('/api/jobs/metrics')).toBeLessThan(getPaths.indexOf('/api/jobs/:id'));
+    expect(getPaths.indexOf('/api/pages/archived')).toBeLessThan(getPaths.indexOf('/api/pages/:pageId'));
+    expect(getPaths.indexOf('/api/pages/deleted')).toBeGreaterThanOrEqual(0);
+    expect(getPaths.indexOf('/api/pages/deleted')).toBeLessThan(getPaths.indexOf('/api/pages/:pageId'));
+  });
+});
+
 describe('M1 workspace/space/page extension routes auth', () => {
   it('rejects workspace GET by id without auth', async () => {
     const app = createApp();

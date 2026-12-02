@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyUrl, isSingleUrl } from './url';
+import { classifyUrl, isSingleUrl, normalizeHref } from './url';
 
 describe('classifyUrl', () => {
   it('detects image extensions', () => {
@@ -34,5 +34,27 @@ describe('isSingleUrl', () => {
   });
   it('false for plain text', () => {
     expect(isSingleUrl('hello world')).toBe(false);
+  });
+});
+
+describe('normalizeHref', () => {
+  it('keeps explicit safe schemes and relative paths', () => {
+    expect(normalizeHref('https://example.com/a?b=1#c')).toBe('https://example.com/a?b=1#c');
+    expect(normalizeHref('mailto:a@example.com')).toBe('mailto:a@example.com');
+    expect(normalizeHref('tel:+8613800000000')).toBe('tel:+8613800000000');
+    expect(normalizeHref('/docs/intro')).toBe('/docs/intro');
+  });
+
+  it('fills in default schemes for common inputs', () => {
+    expect(normalizeHref('www.example.com')).toBe('https://www.example.com');
+    expect(normalizeHref('example.com/page')).toBe('https://example.com/page');
+    expect(normalizeHref('a@example.com')).toBe('mailto:a@example.com');
+  });
+
+  it('rejects unsafe or empty targets', () => {
+    expect(normalizeHref('javascript:alert(1)')).toBeNull();
+    expect(normalizeHref('data:text/html,<script>')).toBeNull();
+    expect(normalizeHref('//evil.example.com')).toBeNull();
+    expect(normalizeHref('   ')).toBeNull();
   });
 });

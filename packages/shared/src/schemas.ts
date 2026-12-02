@@ -370,9 +370,13 @@ export type DeriveTopicInput = z.infer<typeof deriveTopicSchema>;
 // returns the plaintext or ciphertext back (only a masked preview).
 export const saveAiConfigSchema = z.object({
   driver: z.enum(['mock', 'openai', 'openai-compatible', 'ollama', 'gemini']),
+  // Chat/completion endpoint
   baseUrl: z.string().max(500).optional().or(z.literal('')),
   apiKey: z.string().max(500).optional().or(z.literal('')),
   completionModel: z.string().min(1).max(200),
+  // Embedding endpoint — deliberately independent (different host / key).
+  embeddingBaseUrl: z.string().max(500).optional().or(z.literal('')),
+  embeddingApiKey: z.string().max(500).optional().or(z.literal('')),
   embeddingModel: z.string().min(1).max(200),
   embeddingDimension: z.number().int().positive().default(1536),
   personalOverrideEnabled: z.boolean().default(true)

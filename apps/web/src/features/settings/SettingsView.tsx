@@ -43,6 +43,8 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [completionModel, setCompletionModel] = useState('');
+  const [embeddingBaseUrl, setEmbeddingBaseUrl] = useState('');
+  const [embeddingApiKey, setEmbeddingApiKey] = useState('');
   const [embeddingModel, setEmbeddingModel] = useState('');
   const [embeddingDimension, setEmbeddingDimension] = useState(1536);
   const [personalOverrideEnabled, setPersonalOverrideEnabled] = useState(true);
@@ -50,6 +52,7 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
   // touched: sending '' would CLEAR the stored key, which is not the intent
   // of a generic Save that only changed other fields.
   const [touched, setTouched] = useState(false);
+  const [embeddingTouched, setEmbeddingTouched] = useState(false);
   const [organizeHour, setOrganizeHour] = useState(3);
 
   // Hydrate the form once the server config arrives.
@@ -59,6 +62,7 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
     setDriver(cfg.driver);
     setBaseUrl(cfg.baseUrl);
     setCompletionModel(cfg.completionModel);
+    setEmbeddingBaseUrl(cfg.embeddingBaseUrl ?? '');
     setEmbeddingModel(cfg.embeddingModel);
     setEmbeddingDimension(cfg.embeddingDimension);
     setPersonalOverrideEnabled(cfg.personalOverrideEnabled);
@@ -71,6 +75,8 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
         baseUrl,
         apiKey: touched ? apiKey : undefined,
         completionModel,
+        embeddingBaseUrl,
+        embeddingApiKey: embeddingTouched ? embeddingApiKey : undefined,
         embeddingModel,
         embeddingDimension,
         personalOverrideEnabled
@@ -79,6 +85,8 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
       qc.invalidateQueries({ queryKey: ['ai-config'] });
       setApiKey('');
       setTouched(false);
+      setEmbeddingApiKey('');
+      setEmbeddingTouched(false);
     }
   });
 
@@ -141,7 +149,9 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '4px 0' }}>
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-            配置你自己的 API Key 与模型。密钥加密存储，永不明文返回。留空 Key 字段表示保留已存密钥；输入内容则覆盖。
+            配置你自己的 API Key 与模型。<b>对话与向量化可以是两个不同的服务</b>，分别设置 Base URL 与密钥。密钥加密存储，永不明文返回；留空 Key 字段表示保留已存密钥。
+            <br />
+            <b>生效优先级：</b>个人覆盖 → 空间 → 知识库 → 实例默认。下方「实例级设置」由管理员维护，个人设置仅对你生效。当前驱动为 mock 时，问答与 AI 整理返回的是演示结果。
           </p>
 
           <label style={fieldStyle}>
@@ -154,12 +164,12 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
           </label>
 
           <label style={fieldStyle}>
-            <span>Base URL（可选）</span>
+            <span>对话接口 Base URL（可选）</span>
             <input style={inputStyle} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" />
           </label>
 
           <label style={fieldStyle}>
-            <span>API Key</span>
+            <span>对话接口 API Key</span>
             <input
               style={inputStyle}
               type="password"
@@ -175,7 +185,23 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
           </label>
 
           <label style={fieldStyle}>
-            <span>嵌入模型</span>
+            <span>向量化接口 Base URL（可选）</span>
+            <input style={inputStyle} value={embeddingBaseUrl} onChange={(e) => setEmbeddingBaseUrl(e.target.value)} placeholder="留空则回退到实例默认；可与对话接口不同" />
+          </label>
+
+          <label style={fieldStyle}>
+            <span>向量化接口 API Key</span>
+            <input
+              style={inputStyle}
+              type="password"
+              value={embeddingApiKey}
+              onChange={(e) => { setEmbeddingApiKey(e.target.value); setEmbeddingTouched(true); }}
+              placeholder={cfg?.embeddingHasApiKey ? `已配置（${cfg.embeddingApiKeyMasked}），留空保留` : '输入密钥（可与对话接口不同）'}
+            />
+          </label>
+
+          <label style={fieldStyle}>
+            <span>向量化模型</span>
             <input style={inputStyle} value={embeddingModel} onChange={(e) => setEmbeddingModel(e.target.value)} placeholder="text-embedding-3-small" />
           </label>
 
@@ -199,12 +225,12 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
           </label>
 
           {save.isError && (
-            <div className="muted" style={{ color: '#c0392b', fontSize: 12 }}>
+            <div className="muted" style={{ color: 'var(--danger)', fontSize: 12 }}>
               保存失败：{(save.error as Error).message}
             </div>
           )}
           {save.isSuccess && !touched && (
-            <div className="muted" style={{ color: '#2e7d32', fontSize: 12 }}>已保存。</div>
+            <div className="muted" style={{ color: 'var(--success)', fontSize: 12 }}>已保存。</div>
           )}
 
           <div>
@@ -224,7 +250,7 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
           <label style={fieldStyle}>
             <span>执行时间</span>
             <select style={inputStyle} value={organizeHour} onChange={(e) => setOrganizeHour(Number(e.target.value))}>
-              {[2, 3, 4, 5].map((h) => (
+              {Array.from({ length: 24 }, (_, h) => h).map((h) => (
                 <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>
               ))}
             </select>

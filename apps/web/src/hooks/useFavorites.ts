@@ -7,12 +7,12 @@ import { useCallback, useEffect, useState } from 'react';
  * "收藏" flag is persisted in localStorage and kept in sync across every
  * mounted component via a custom window event.
  */
-const KEY = 'zhipane.favorites.v1';
+const KEY = 'zhipane:favorites:v1';
 const EVENT = 'zhipane:favorites-changed';
 
 function read(): Set<string> {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(KEY) ?? localStorage.getItem('zhipane.favorites.v1');
     if (!raw) return new Set();
     const arr = JSON.parse(raw) as string[];
     return new Set(Array.isArray(arr) ? arr : []);

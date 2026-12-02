@@ -1,3 +1,92 @@
+/**
+ * Site mirrors / search-index imports repeat navigation chrome ("所属分组…",
+ * "所在目录…", "源站原文…", "原文链接…") many times inside the page body. Strip
+ * those fragments and collapse duplicate lines so the text can be used as
+ * readable evidence instead of drowning the real content.
+ */
+/**
+ * ProseMirror rejects `text` nodes with an empty string
+ * ("Empty text nodes are not allowed"), which makes `setContent()` throw and
+ * leaves the editor blank while the outline (plain JSON read) still renders.
+ * Import converters produce these from empty Markdown table cells.
+ */
+export function sanitizeProseMirrorDoc<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((child) => sanitizeProseMirrorDoc(child))
+      .filter((child) => {
+        const n = child as { type?: string; text?: string } | null;
+        return !(n && typeof n === 'object' && n.type === 'text' && !n.text);
+      }) as unknown as T;
+  }
+  const node = value as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...node };
+  if (Array.isArray(node.content)) out.content = sanitizeProseMirrorDoc(node.content);
+  return out as T;
+}
+
+const IMPORT_BOILERPLATE = [
+  /所属分组：[^｜|\n]*/g,
+  /所在目录：[^｜|\n]*/g,
+  /总目录：[^｜|\n]*/g,
+  /源站原文：?[^\n]*/g,
+  /原文链接：?[^\s｜|]*/g,
+  /（页面已下线[^）]*）/g,
+  /说明：该 URL[^\n]*/g,
+  /来源：[^\n]*/g
+];
+
+export function cleanImportedText(input: string): string {
+  let text = stripLoneSurrogates(input ?? '');
+  for (const pattern of IMPORT_BOILERPLATE) text = text.replace(pattern, ' ');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of text.split(/\n+/)) {
+    const line = raw.replace(/[｜|]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (line.length < 2) continue;
+    const key = line.replace(/\s+/g, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+/** True for navigation / index chrome that must never become a Wiki Topic. */
+export function isBoilerplateTitle(title: string): boolean {
+  const t = stripLoneSurrogates(title ?? '').trim();
+  if (!t) return true;
+  const chrome = /(目录|篇\s*·|所属分组|源站原文|原文链接|页面已下线|索引恢复|上一页|下一页|版权声明|站点导航)/;
+  const substantive = /(规范|标准|流程|方法|框架|模型|策略|体系|原则|架构|方案|结论|清单)/;
+  return chrome.test(t) && !substantive.test(t);
+}
+
+/**
+ * Remove unpaired UTF-16 surrogates. Imported pages (e.g. scraped site indexes
+ * with a truncated emoji) can contain a lone high/low surrogate; PostgreSQL
+ * rejects those with `invalid input syntax for type json` when the text is
+ * persisted into a jsonb column.
+ */
+export function stripLoneSurrogates(input: string): string {
+  return input.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    ''
+  );
+}
+
+/** Recursively sanitise every string in a JSON-serialisable value. */
+export function sanitizeJsonStrings<T>(value: T): T {
+  if (typeof value === 'string') return stripLoneSurrogates(value) as unknown as T;
+  if (Array.isArray(value)) return value.map(sanitizeJsonStrings) as unknown as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = sanitizeJsonStrings(v);
+    return out as T;
+  }
+  return value;
+}
+
 const asciiWord = /[a-zA-Z0-9_]+/g;
 
 export function tokenizeChineseFriendly(input: string): string {

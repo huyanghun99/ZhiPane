@@ -16,7 +16,7 @@ export function ImportModal({
   const [content, setContent] = useState('');
 
   const imp = useMutation({
-    mutationFn: () => post<{ page: { id: string } }>('/api/import/markdown', {
+    mutationFn: () => post<{ page: { id: string } }>('/api/io/import/markdown', {
       workspaceId, spaceId, title: title.trim() || '导入的笔记', content
     }),
     onSuccess: (res) => {

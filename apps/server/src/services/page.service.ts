@@ -5,6 +5,7 @@ import { extractTextFromProseMirrorJson, tokenizeChineseFriendly } from '../util
 import { enqueueJob } from './job-runner';
 import { getSpacePolicy } from './ai.service';
 import * as repo from '../repositories/page.repository';
+import { sanitizeProseMirrorDoc } from '../utils/text';
 
 export type { LightPageRow } from '../repositories/page.repository';
 export { listPagesLight } from '../repositories/page.repository';
@@ -62,7 +63,7 @@ export async function createPage(
     }
   }
 
-  const contentJson = input.contentJson ?? { type: 'doc', content: [] };
+  const contentJson = sanitizeProseMirrorDoc(input.contentJson ?? { type: 'doc', content: [] });
   const textContent = input.textContent || extractTextFromProseMirrorJson(contentJson as object);
   const page = await repo.insertPage({
     workspaceId: space.workspaceId,
@@ -147,27 +148,32 @@ export async function updatePage(
       .set({ parentPageId: newParent, updatedAt: sql`now()` })
       .where(eq(pages.id, pageId));
     if (input.position !== undefined) {
-      // Make room: shift every sibling at/after the target slot up by one.
-      await db
-        .update(pages)
-        .set({ position: sql`${pages.position} + 1` })
-        .where(
-          and(
-            eq(pages.spaceId, current.spaceId),
-            sql`parent_page_id IS NOT DISTINCT FROM ${newParent}`,
-            eq(pages.status, 'normal'),
-            sql`position >= ${input.position}`,
-            sql`id != ${pageId}`
-          )
-        );
-      await db.update(pages).set({ position: input.position }).where(eq(pages.id, pageId));
+      // `position` from the client is an insertion INDEX in the target's
+      // sibling list. Rebuild the whole sibling order and renumber 0..n-1 so
+      // duplicates (common in imported trees) can never make a drag a no-op.
+      const siblings = await db
+        .select({ id: pages.id })
+        .from(pages)
+        .where(and(
+          eq(pages.spaceId, current.spaceId),
+          sql`parent_page_id IS NOT DISTINCT FROM ${newParent}`,
+          eq(pages.status, 'normal'),
+          sql`id != ${pageId}`
+        ))
+        .orderBy(pages.position, pages.createdAt, pages.id);
+      const ids = siblings.map((s) => s.id);
+      const idx = Math.max(0, Math.min(input.position, ids.length));
+      ids.splice(idx, 0, pageId);
+      for (let i = 0; i < ids.length; i++) {
+        await db.update(pages).set({ position: i }).where(eq(pages.id, ids[i]));
+      }
     }
     const updated = await repo.getPageDetail(pageId);
     return { ok: true, page: updated };
   }
 
   const policy = await getSpacePolicy(current.spaceId);
-  const nextContentJson = input.contentJson ?? current.contentJson;
+  const nextContentJson = sanitizeProseMirrorDoc(input.contentJson ?? current.contentJson);
   const nextText = input.textContent ?? extractTextFromProseMirrorJson(nextContentJson as object);
   const nextVersion = current.contentVersion + 1;
 
@@ -258,7 +264,30 @@ export async function getPageDetail(pageId: string) {
 }
 
 export async function deletePage(pageId: string): Promise<void> {
-  await repo.softDelete(pageId);
+  // Soft-delete the whole subtree so children do not disappear from the tree
+  // while remaining invisible in the Archive Center.
+  await db.transaction(async (tx) => {
+    const ids = await repo.collectTreeIds(pageId, tx);
+    await repo.setPageStatus(ids, 'deleted', tx);
+  });
+}
+
+export async function restoreDeletedPage(pageId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const ids = new Set([...await repo.collectTreeIds(pageId, tx), ...await repo.collectAncestorIds(pageId, tx)]);
+    await repo.setPageStatus([...ids], 'normal', tx);
+  });
+}
+
+export async function purgeDeletedPage(pageId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const ids = await repo.collectTreeIds(pageId, tx);
+    await repo.purgePages(ids, tx);
+  });
+}
+
+export async function listDeletedPages(workspaceId: string, userId: string) {
+  return repo.listDeletedPages(workspaceId, userId);
 }
 
 export async function listRevisions(pageId: string) {
@@ -305,5 +334,9 @@ export async function restoreRevision(
     type: 'page.process_llm',
     runAfterSeconds: 30
   });
-  return { page: current };
+  // Return the *restored* row, not the pre-restore snapshot: the REST and MCP
+  // callers must see the same entity that is now persisted (title/contentJson/
+  // contentVersion all changed above).
+  const restored = await repo.getPageDetail(pageId);
+  return { page: restored ?? current };
 }

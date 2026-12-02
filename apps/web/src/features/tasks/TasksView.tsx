@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Calendar as CalendarIcon, BarChart2 as GanttIcon, Columns as KanbanIcon,
   ChevronLeft, ChevronRight, CalendarDays, Plus
 } from 'lucide-react';
 import type { Workspace } from '../../types';
+import { api } from '../../api';
 import { useToast } from '../../components/Toast';
 import {
   GTD_COLUMNS,
@@ -21,7 +22,7 @@ import { GanttView } from './components/GanttView';
 import { PomodoroTimer } from './components/PomodoroTimer';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ProjectModal } from './components/ProjectModal';
-import { addDays, format, startOfDay, endOfDay, generateRecurrenceSeries } from './dateUtils';
+import { addDays, format, startOfDay, endOfDay } from './dateUtils';
 
 // Static, render-independent constants — hoisted so they are built once
 // instead of on every render.
@@ -44,6 +45,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   const setSelectedTask = onSelectTask;
 
   const [view, setView] = useState<ViewMode>('kanban');
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [calendarMode, setCalendarMode] = useState<CalendarMode>('week');
   const [filterStart, setFilterStart] = useState<string>(format(startOfDay(new Date()), 'yyyy-MM-dd'));
@@ -62,6 +64,30 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
     queryFn: () => listTasks({})
   });
   const allTasks = allTasksQ.data?.tasks ?? [];
+
+  const { data: spacesData } = useQuery<{ spaces: { id: string }[] }>({
+    queryKey: ['spaces', workspaceId],
+    queryFn: () => api(`/api/spaces?workspaceId=${workspaceId}`)
+  });
+  const linkedSpaceId = selectedTask?.spaceId ?? spacesData?.spaces?.[0]?.id;
+  const { data: pagesData } = useQuery<{ pages: { id: string; title: string }[] }>({
+    queryKey: ['pages-light', linkedSpaceId],
+    enabled: !!linkedSpaceId,
+    queryFn: () => api(`/api/pages?spaceId=${linkedSpaceId}`)
+  });
+
+  const review = useMemo(() => {
+    const now = Date.now();
+    const weekMs = 7 * 24 * 60 * 60 * 1000;
+    const active = allTasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled');
+    const plannedProjectIds = new Set(active.filter((t) => ['next', 'today', 'scheduled'].includes(t.status)).map((t) => t.projectId));
+    return {
+      done: allTasks.filter((t) => t.status === 'done' && t.completedAt && now - new Date(t.completedAt).getTime() < weekMs).length,
+      overdue: active.filter((t) => t.dueDate && new Date(t.dueDate).getTime() < now).length,
+      waiting: active.filter((t) => t.status === 'waiting' && now - new Date(t.updatedAt).getTime() > weekMs).length,
+      stalledProjects: projects.filter((p) => !p.archived && !plannedProjectIds.has(p.id)).length
+    };
+  }, [allTasks, projects]);
 
   const invalidate = useCallback(() => {
     // Only ['tasks-all', workspaceId] exists as a query; invalidating a
@@ -101,53 +127,11 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   });
   // --- task handlers ------------------------------------------------------
 
+  // Recurrence is derived server-side on completion; editing the parent must
+  // never delete/recreate its instances (that used to erase completion history).
   const updateTaskHandler = useCallback((id: string, updates: Partial<Task>) => {
-    const original = allTasks.find((t) => t.id === id);
-    if (!original) { updateTaskMut.mutate({ id, input: updates }); return; }
-
-    const merged = { ...original, ...updates } as Task;
-    const isParent = !merged.parentTaskId;
-
-    // Keep the original trigger set: title/notes/tags are copied onto every
-    // generated child, so those edits must rebuild the series too. Narrowing
-    // it would silently drop the child-field sync behaviour.
-    const recurrenceChanged = isParent && (
-      updates.recurrenceUnit !== undefined || updates.startDate !== undefined ||
-      updates.endDate !== undefined || updates.recurrenceEndDate !== undefined ||
-      updates.title !== undefined || updates.notes !== undefined ||
-      updates.projectId !== undefined || updates.context !== undefined ||
-      updates.estimatedDuration !== undefined || updates.tags !== undefined
-    );
-
-    if (recurrenceChanged &&
-        merged.recurrenceUnit != null && merged.startDate && merged.recurrenceEndDate) {
-      const unit = merged.recurrenceUnit;
-      const start = new Date(merged.startDate);
-      const end = new Date(merged.recurrenceEndDate);
-      const childIds = allTasks.filter((t) => t.parentTaskId === id).map((t) => t.id);
-      const series = generateRecurrenceSeries(merged, unit, start, end);
-
-      // Persist the parent first, then replace the child series sequentially.
-      // Raw API calls (instead of the mutations) avoid one cache invalidation
-      // per child — a 100-instance series used to fire ~200 refetches. One
-      // invalidate() at the end keeps the UI aligned with the server, and any
-      // failure is surfaced instead of leaving silent orphan data.
-      void (async () => {
-        try {
-          await updateTask(id, updates);
-          for (const cid of childIds) await deleteTask(cid);
-          for (const s of series) await createTask({ workspaceId, ...s });
-        } catch (e) {
-          toast.error(`循环任务序列更新失败：${(e as Error).message}`);
-        } finally {
-          invalidate();
-        }
-      })();
-      return;
-    }
-
     updateTaskMut.mutate({ id, input: updates });
-  }, [allTasks, updateTaskMut, workspaceId, invalidate, toast]);
+  }, [updateTaskMut]);
 
   const addTask = useCallback((title: string, overrides: Partial<Task> = {}) => {
     const status: TaskStatus = GTD_STATUS_KEYS.has(filter) ? (filter as TaskStatus) : 'inbox';
@@ -222,7 +206,12 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   if (projectsQ.isLoading || allTasksQ.isLoading) {
     return (
       <div className="tasks-view">
-        <div className="tasks-loading">加载任务中…</div>
+        <div className="tasks-main">
+          <div className="tasks-skeleton-bar" />
+          <div className="tasks-skeleton-grid">
+            {Array.from({ length: 6 }, (_, i) => <div key={i} className="tasks-skeleton-card" />)}
+          </div>
+        </div>
       </div>
     );
   }
@@ -241,6 +230,15 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   return (
     <div className="tasks-view">
       <div className="tasks-main">
+        {reviewOpen && (
+          <div className="tasks-review">
+            <b>过去 7 天回顾</b>
+            <span>完成 {review.done}</span>
+            <span>逾期 {review.overdue}</span>
+            <span>等待超 7 天 {review.waiting}</span>
+            <span>无下一步的项目 {review.stalledProjects}</span>
+          </div>
+        )}
         <div className="tasks-toolbar">
           <div className="tasks-viewswitch">
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
@@ -251,6 +249,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
           </div>
 
           <div className="tasks-toolbar-right">
+            <button className={`ghost sm${reviewOpen ? ' is-active' : ''}`} onClick={() => setReviewOpen((v) => !v)}>周回顾</button>
             {view === 'calendar' ? (
               <div className="tasks-calnav">
                 <button className="icon-btn" onClick={() => setCurrentDate((d) => addDays(d, calendarMode === 'month' ? -30 : calendarMode === 'week' ? -7 : -1))}>
@@ -330,6 +329,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
         task={selectedTask}
         tasks={allTasks}
         projects={projects}
+        pages={pagesData?.pages ?? []}
         onUpdateTask={updateTaskHandler}
         onAddTask={addTask}
         onDeleteTask={deleteTaskHandler}

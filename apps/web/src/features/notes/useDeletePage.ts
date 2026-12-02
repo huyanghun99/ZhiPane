@@ -52,7 +52,7 @@ export function useDeletePage(space: Space | null, onAfterDelete?: (id: string) 
     const timer = setTimeout(commit, 5000);
     timers.current.set(page.id, timer);
 
-    toast.info(`已删除「${page.title || '未命名笔记'}」`, {
+    toast.info(`已删除「${page.title || '未命名笔记'}」，可在归档中心的回收站恢复`, {
       action: {
         label: '撤销',
         onClick: () => {

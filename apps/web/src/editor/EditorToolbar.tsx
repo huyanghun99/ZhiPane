@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useState, useRef, useEffect } from 'react';
 import { useDialog } from '../components/Dialog';
+import { normalizeHref } from './url';
 
 const TEXT_COLORS = [
   { label: '默认', value: '' },
@@ -42,7 +43,7 @@ export function EditorToolbar({ editor }: { editor: Editor }) {
   const [showHighlights, setShowHighlights] = useState(false);
   const colorRef = useRef<HTMLDivElement>(null);
   const hlRef = useRef<HTMLDivElement>(null);
-  const { prompt } = useDialog();
+  const { prompt, alert } = useDialog();
 
   // Narrow subscription: only re-renders this toolbar (not the editor tree)
   // when the active marks/nodes actually change.
@@ -95,10 +96,15 @@ export function EditorToolbar({ editor }: { editor: Editor }) {
 
   const setLink = async () => {
     const prev = editor.getAttributes('link').href as string | undefined;
-    const url = await prompt({ title: '链接地址', defaultValue: prev ?? 'https://', placeholder: 'https://…' });
-    if (url === null) return;
-    if (url === '') { editor.chain().focus().extendMarkRange('link').unsetLink().run(); return; }
-    editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run();
+    const input = await prompt({ title: '链接地址', defaultValue: prev ?? 'https://', placeholder: 'https://…' });
+    if (input === null) return;
+    if (!input.trim()) { editor.chain().focus().extendMarkRange('link').unsetLink().run(); return; }
+    const href = normalizeHref(input);
+    if (!href) {
+      await alert({ title: '链接地址无效', message: '请使用 http(s)、mailto、tel 或站内路径。' });
+      return;
+    }
+    editor.chain().focus().extendMarkRange('link').setLink({ href }).run();
   };
 
   const insertImage = async () => {

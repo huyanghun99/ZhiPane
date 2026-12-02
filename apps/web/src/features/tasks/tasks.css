@@ -186,3 +186,13 @@
   gap: var(--space-4); min-height: 240px; color: var(--text-2); font-size: var(--text-base);
 }
 .tasks-error p { margin: 0; color: var(--danger); }
+.tasks-empty-hint { padding: var(--space-5); text-align: center; color: var(--muted); font-size: var(--text-sm); }
+.tasks-review { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); font-size: var(--text-sm); color: var(--text-2); }
+.tasks-review b { color: var(--text); }
+.tasks-skeleton-bar { height: 34px; border-radius: var(--radius-md); background: var(--surface-2); opacity: .7; }
+.tasks-skeleton-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--space-3); }
+.tasks-skeleton-card { height: 108px; border-radius: var(--radius-md); background: var(--surface-2); opacity: .55; }
+@media (prefers-reduced-motion: no-preference) {
+  .tasks-skeleton-bar, .tasks-skeleton-card { animation: tasks-pulse 1.4s ease-in-out infinite; }
+  @keyframes tasks-pulse { 0%, 100% { opacity: .45; } 50% { opacity: .8; } }
+}

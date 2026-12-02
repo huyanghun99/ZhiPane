@@ -13,6 +13,7 @@ import { undoSuggestion, promoteCandidate, dismissCandidate, generateRefreshDiff
 import { recordActivity, getActivityStats, listActivityEvents } from '../services/activity.service';
 import { evaluateLifecycle, LIFECYCLE_SUGGESTION_TYPES } from '../services/lifecycle.service';
 import { getKnowledgeMetrics } from '../services/knowledge-metrics';
+import { rebuildWikiDomains, listWikiDomains } from '../services/wiki-domains.service';
 import { generateClosurePackage, storeClosurePackage, getClosurePackage, deriveTopicToSpace } from '../services/closure.service';
 import type { ActivityEventType } from '@zhipane/shared';
 
@@ -121,7 +122,22 @@ llmWikiRoutes.get('/topics', async (c) => {
     clauses.push(sql`(${wikiTopics.status} IS NULL OR ${wikiTopics.status} <> 'archived')`);
   }
   const rows = await db.select().from(wikiTopics).where(and(...clauses)).limit(100);
-  return c.json({ topics: rows });
+  // Domain layer (领域 -> 主题). Best-effort: an empty/failed domain lookup must
+  // never hide the Topics themselves.
+  let domains: unknown[] = [];
+  try { domains = await listWikiDomains(spaceId); } catch { /* non-fatal */ }
+  return c.json({ topics: rows, domains });
+});
+
+// Rebuild the domain layer from current Topics. Uses WorkBuddy's group hints in
+// ai_summary — no chat completion, safe in external mode.
+llmWikiRoutes.post('/domains/rebuild', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => ({})) as { spaceId?: string };
+  const spaceId = body.spaceId ?? c.req.query('spaceId');
+  if (!spaceId) return c.json({ error: 'spaceId is required' }, 400);
+  if (!(await canEditSpace(user.id, spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  return c.json(await rebuildWikiDomains(spaceId));
 });
 
 llmWikiRoutes.post('/topics', zValidator('json', createTopicSchema), async (c) => {

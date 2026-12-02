@@ -6,7 +6,7 @@ import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
 import { pages, wikiTopics } from '@zhipane/db';
 import { canViewSpace } from '../services/permission.service';
-import { getGraphAroundEntity, getSpaceGraph, getEvidenceCard, acceptEdge, rejectEdge, patchEdge } from '../services/graph.service';
+import { getGraphAroundEntity, getSpaceGraph, getEvidenceCard, acceptEdge, rejectEdge, patchEdge, rebuildTopicGraphEdges } from '../services/graph.service';
 
 export const graphRoutes = new Hono<AppEnv>();
 graphRoutes.use('*', authMiddleware);
@@ -53,6 +53,16 @@ graphRoutes.get('/space/:spaceId', async (c) => {
   const result = await db.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM spaces WHERE id = ${spaceId} LIMIT 1`);
   if (!result.rows[0]) return c.json({ error: 'Not found' }, 404);
   return c.json(await getSpaceGraph(result.rows[0].workspace_id, spaceId));
+});
+
+// Rebuild AI-generated Topic edges from the current active Topics. User-made
+// page<->page links (including confirmed ones) are preserved.
+graphRoutes.post('/rebuild', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => ({})) as { spaceId?: string };
+  if (!body.spaceId) return c.json({ error: 'spaceId is required' }, 400);
+  if (!(await canViewSpace(user.id, body.spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  return c.json(await rebuildTopicGraphEdges(body.spaceId));
 });
 
 graphRoutes.get('/edges/:edgeId/evidence', async (c) => {

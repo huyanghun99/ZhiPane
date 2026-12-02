@@ -32,13 +32,26 @@ settingsRoutes.get('/ai-config', async (c) => {
       apiKeyMasked = '';
     }
   }
+  let embeddingApiKeyMasked = '';
+  if (cfg.embeddingEncryptedApiKey) {
+    try {
+      embeddingApiKeyMasked = maskSecret(decryptSecret(cfg.embeddingEncryptedApiKey));
+    } catch {
+      embeddingApiKeyMasked = '';
+    }
+  }
   return c.json({
     config: {
       driver: cfg.driver,
+      // Chat / completion endpoint
       baseUrl: cfg.baseUrl ?? '',
       apiKeyMasked,
       hasApiKey: !!cfg.encryptedApiKey,
       completionModel: cfg.completionModel,
+      // Embedding endpoint (independent host + credentials)
+      embeddingBaseUrl: cfg.embeddingBaseUrl ?? '',
+      embeddingApiKeyMasked,
+      embeddingHasApiKey: !!cfg.embeddingEncryptedApiKey,
       embeddingModel: cfg.embeddingModel,
       embeddingDimension: cfg.embeddingDimension,
       personalOverrideEnabled: cfg.personalOverrideEnabled
@@ -76,16 +89,30 @@ settingsRoutes.put('/ai-config', async (c) => {
   else if (body.apiKey === '') encryptedApiKey = null;
   else encryptedApiKey = existing?.encryptedApiKey ?? null;
 
+  // Same three-state handling for the embedding key, kept completely separate
+  // from the chat key above.
+  let embeddingEncryptedApiKey: string | null;
+  if (body.embeddingApiKey && body.embeddingApiKey.length > 0) {
+    embeddingEncryptedApiKey = encryptSecret(body.embeddingApiKey);
+  } else if (body.embeddingApiKey === '') {
+    embeddingEncryptedApiKey = null;
+  } else {
+    embeddingEncryptedApiKey = existing?.embeddingEncryptedApiKey ?? null;
+  }
+
   const values = {
     scope: 'user' as const,
     userId: user.id,
     workspaceId: null,
     driver: body.driver,
-    baseUrl: body.baseUrl || null,
+    baseUrl: body.baseUrl !== undefined ? (body.baseUrl || null) : (existing?.baseUrl ?? null),
     completionModel: body.completionModel,
+    embeddingBaseUrl: body.embeddingBaseUrl !== undefined
+      ? (body.embeddingBaseUrl || null) : (existing?.embeddingBaseUrl ?? null),
     embeddingModel: body.embeddingModel,
     embeddingDimension: body.embeddingDimension,
     encryptedApiKey,
+    embeddingEncryptedApiKey,
     personalOverrideEnabled: body.personalOverrideEnabled
   };
 

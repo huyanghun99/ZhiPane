@@ -128,102 +128,104 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
 
   return (
     <div className="kb-toolbar">
-      <div className="crumbs">
-        {space && (
-          <div className="crumb-dropdown" ref={spDropRef}>
-            <button className="crumb-link" onClick={() => setSpaceDropdown((v) => !v)}>
-              {space.name} <ChevronDown size={11} />
-            </button>
-            {spaceDropdown && (
-              <div className="crumb-pop">
-                <div className="crumb-pop-head">切换空间</div>
-                {spaces.length ? spaces.map((sp) => (
-                  <button key={sp.id} className={`crumb-pop-item${sp.id === space.id ? ' active' : ''}`}
-                    onClick={() => { setSpaceDropdown(false); onSwitchSpace?.(sp.id); }}>
-                    {sp.name}
-                  </button>
-                )) : <div className="crumb-pop-empty">这个知识库还没有空间</div>}
-                <div className="crumb-pop-sep" />
-                <button className="crumb-pop-item" onClick={() => { setSpaceDropdown(false); onCreateSpace?.(); }}>
-                  <Plus size={13} /> 新建空间
-                </button>
-                <button className="crumb-pop-item" onClick={() => { setSpaceDropdown(false); onOpenKbSettings?.(); }}>
-                  <Settings2 size={13} /> 知识库设置
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-        {route === 'page' && pageId && crumbChain.length > 0 ? (
-          renderChain(crumbChain)
-        ) : route !== 'home' && crumbTail ? (
-          <>
-            <ChevronRight size={12} className="crumb-sep" />
-            <span className="crumb-current">{crumbTail}</span>
-          </>
-        ) : null}
-      </div>
-
-      <div className="kb-toolbar-actions">
-        {status.hasPage && (
-          <>
-            <span className="kb-meta">
-              {status.contentVersion !== undefined ? `v${status.contentVersion}` : ''}
-              {status.llmStatus ? ` · ${LLM_STATUS_LABEL[status.llmStatus] ?? status.llmStatus}` : ''}
-            </span>
-            <SaveIndicator state={status.saveState} />
-            <span className="kb-tool-sep" />
-            {/* Labels stay fixed-width (always "收藏", never "取消收藏") so
-                toggling favourite cannot make the row jump. */}
-            <button className={`kb-tool${status.favorite ? ' on' : ''}`} title={status.favorite ? '取消收藏' : '收藏'}
-              aria-label={status.favorite ? '取消收藏' : '收藏'} onClick={() => status.onToggleFavorite?.()}>
-              <Star size={14} fill={status.favorite ? 'currentColor' : 'none'} />
-              <span className="kb-tool-label">收藏</span>
-            </button>
-            <button className="kb-tool" title="分享" aria-label="分享" onClick={() => status.onShare?.()}>
-              <Share2 size={14} /><span className="kb-tool-label">分享</span>
-            </button>
-
-            <div className="more-menu" ref={moreRef}>
-              <button className="kb-tool kb-more" title="更多操作" aria-label="更多操作"
-                aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
-                <MoreHorizontal size={16} />
-                <span className="kb-tool-label">更多</span>
-                {fullWidth && <i className="kb-more-dot" aria-hidden="true" />}
+      <div className="kb-toolbar-inner">
+        <div className="crumbs">
+          {space && (
+            <div className="crumb-dropdown" ref={spDropRef}>
+              <button className="crumb-link" onClick={() => setSpaceDropdown((v) => !v)}>
+                {space.name} <ChevronDown size={11} />
               </button>
-              {moreOpen && (
-                <div className="more-pop kb-more-menu">
-                  {/* Full width is a MODE, so expose it as a switch rather than
-                      a one-shot action button. Keeps the menu open so the state
-                      change is visible; click outside to dismiss. */}
-                  <button className="more-item kb-switch-row" role="switch" aria-checked={fullWidth}
-                    title="去掉正文 820px 宽度上限" onClick={onToggleFullWidth}>
-                    <Maximize2 size={14} />
-                    <span className="kb-switch-label">全宽模式</span>
-                    <span className={`kb-switch${fullWidth ? ' on' : ''}`} aria-hidden="true"><i /></span>
+              {spaceDropdown && (
+                <div className="crumb-pop">
+                  <div className="crumb-pop-head">切换空间</div>
+                  {spaces.length ? spaces.map((sp) => (
+                    <button key={sp.id} className={`crumb-pop-item${sp.id === space.id ? ' active' : ''}`}
+                      onClick={() => { setSpaceDropdown(false); onSwitchSpace?.(sp.id); }}>
+                      {sp.name}
+                    </button>
+                  )) : <div className="crumb-pop-empty">这个知识库还没有空间</div>}
+                  <div className="crumb-pop-sep" />
+                  <button className="crumb-pop-item" onClick={() => { setSpaceDropdown(false); onCreateSpace?.(); }}>
+                    <Plus size={13} /> 新建空间
                   </button>
-                  <div className="more-sep" />
-                  <button className="more-item" onClick={() => { setMoreOpen(false); status.onExport?.(); }}>
-                    <Download size={14} /> 导出 Markdown
-                  </button>
-                  <button className="more-item" onClick={() => { setMoreOpen(false); status.onImport?.(); }}>
-                    <Upload size={14} /> 导入 Markdown
-                  </button>
-                  <button className="more-item" onClick={() => { setMoreOpen(false); status.onPrint?.(); }}>
-                    <Printer size={14} /> 打印 / 导出 PDF
-                  </button>
-                  <button className="more-item" onClick={() => { setMoreOpen(false); status.onArchive?.(); }}>
-                    <Archive size={14} /> 归档笔记
-                  </button>
-                  <div className="more-sep" />
-                  <button className="more-item danger" onClick={() => { setMoreOpen(false); status.onDelete?.(); }}>
-                    <Trash2 size={14} /> 删除笔记
+                  <button className="crumb-pop-item" onClick={() => { setSpaceDropdown(false); onOpenKbSettings?.(); }}>
+                    <Settings2 size={13} /> 知识库设置
                   </button>
                 </div>
               )}
             </div>
-          </>
-        )}
+          )}
+          {route === 'page' && pageId && crumbChain.length > 0 ? (
+            renderChain(crumbChain)
+          ) : route !== 'home' && crumbTail ? (
+            <>
+              <ChevronRight size={12} className="crumb-sep" />
+              <span className="crumb-current">{crumbTail}</span>
+            </>
+          ) : null}
+        </div>
+
+        <div className="kb-toolbar-actions">
+          {status.hasPage && (
+            <>
+              <span className="kb-meta">
+                {status.contentVersion !== undefined ? `v${status.contentVersion}` : ''}
+                {status.llmStatus ? ` · ${LLM_STATUS_LABEL[status.llmStatus] ?? status.llmStatus}` : ''}
+              </span>
+              <SaveIndicator state={status.saveState} />
+              <span className="kb-tool-sep" />
+              {/* Labels stay fixed-width (always "收藏", never "取消收藏") so
+                  toggling favourite cannot make the row jump. */}
+              <button className={`kb-tool${status.favorite ? ' on' : ''}`} title={status.favorite ? '取消收藏' : '收藏'}
+                aria-label={status.favorite ? '取消收藏' : '收藏'} onClick={() => status.onToggleFavorite?.()}>
+                <Star size={14} fill={status.favorite ? 'currentColor' : 'none'} />
+                <span className="kb-tool-label">收藏</span>
+              </button>
+              <button className="kb-tool" title="分享" aria-label="分享" onClick={() => status.onShare?.()}>
+                <Share2 size={14} /><span className="kb-tool-label">分享</span>
+              </button>
+
+              <div className="more-menu" ref={moreRef}>
+                <button className="kb-tool kb-more" title="更多操作" aria-label="更多操作"
+                  aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
+                  <MoreHorizontal size={16} />
+                  <span className="kb-tool-label">更多</span>
+                  {fullWidth && <i className="kb-more-dot" aria-hidden="true" />}
+                </button>
+                {moreOpen && (
+                  <div className="more-pop kb-more-menu">
+                    {/* Full width is a MODE, so expose it as a switch rather than
+                        a one-shot action button. Keeps the menu open so the state
+                        change is visible; click outside to dismiss. */}
+                    <button className="more-item kb-switch-row" role="switch" aria-checked={fullWidth}
+                      title="去掉正文 820px 宽度上限" onClick={onToggleFullWidth}>
+                      <Maximize2 size={14} />
+                      <span className="kb-switch-label">全宽模式</span>
+                      <span className={`kb-switch${fullWidth ? ' on' : ''}`} aria-hidden="true"><i /></span>
+                    </button>
+                    <div className="more-sep" />
+                    <button className="more-item" onClick={() => { setMoreOpen(false); status.onExport?.(); }}>
+                      <Download size={14} /> 导出 Markdown
+                    </button>
+                    <button className="more-item" onClick={() => { setMoreOpen(false); status.onImport?.(); }}>
+                      <Upload size={14} /> 导入 Markdown
+                    </button>
+                    <button className="more-item" onClick={() => { setMoreOpen(false); status.onPrint?.(); }}>
+                      <Printer size={14} /> 打印 / 导出 PDF
+                    </button>
+                    <button className="more-item" onClick={() => { setMoreOpen(false); status.onArchive?.(); }}>
+                      <Archive size={14} /> 归档笔记
+                    </button>
+                    <div className="more-sep" />
+                    <button className="more-item danger" onClick={() => { setMoreOpen(false); status.onDelete?.(); }}>
+                      <Trash2 size={14} /> 删除笔记
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

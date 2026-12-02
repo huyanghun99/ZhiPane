@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { TaskCard } from './TaskCard';
-import type { Task, TaskStatus, Project } from '../api';
+import { GTD_COLUMNS, type Task, type TaskStatus, type Project } from '../api';
 
 interface KanbanViewProps {
   tasks: Task[];
@@ -13,17 +13,11 @@ interface KanbanViewProps {
 }
 
 // `today` is a ZhiPane addition to ZenithFlow's column set.
-const COLUMNS: { id: TaskStatus; label: string }[] = [
-  { id: 'inbox', label: '收件箱' },
-  { id: 'today', label: '今日' },
-  { id: 'next', label: '下一步行动' },
-  { id: 'scheduled', label: '日程' },
-  { id: 'waiting', label: '等待' },
-  { id: 'someday', label: '将来/也许' },
-  { id: 'done', label: '已完成' }
-];
+const COLUMNS: { id: TaskStatus; label: string }[] = GTD_COLUMNS
+  .filter((c) => c.key !== 'cancelled')
+  .map((c) => ({ id: c.key, label: c.label }));
 
-const STORAGE_KEY = 'zhipane_kanban_collapsed';
+const STORAGE_KEY = 'zhipane:kanban:collapsed';
 
 export function KanbanView({
   tasks, projects, onTaskUpdate, onSelectTask, onToggleStatus, selectedTaskId

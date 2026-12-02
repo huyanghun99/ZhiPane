@@ -6,13 +6,23 @@ import { encryptSecret, decryptSecret, maskSecret } from '../utils/crypto';
 /**
  * Instance-level preferences exposed in 全局设置:
  *  - which engine performs LLM Wiki reasoning (server API vs WorkBuddy agent)
- *  - the embedding interface (defaults to the env-configured OpenAI-compatible endpoint)
+ *  - the chat/completion interface (LLM dialogue + Wiki reasoning)
+ *  - the embedding interface (vectorisation)
  *  - whether the cloud MCP / CalDAV endpoints are enabled
  *
- * Embedding always stays on the server-side interface (user decision D2); the
- * external mode only offloads text reasoning / structured extraction.
+ * Chat and embedding are two independent endpoint groups: different providers
+ * often need a different base URL, API key and model. Embedding always stays on
+ * the server-side interface (user decision D2); external mode only offloads
+ * text reasoning / structured extraction.
  */
 export type AiExecutionMode = 'internal' | 'external';
+
+/** Chat / completion endpoint (no dimension — that belongs to embeddings). */
+export interface CompletionOverride {
+  baseUrl: string;
+  apiKeyEncrypted: string | null;
+  model: string;
+}
 
 export interface EmbeddingOverride {
   baseUrl: string;
@@ -23,6 +33,7 @@ export interface EmbeddingOverride {
 
 interface StoredPreferences {
   aiExecutionMode: AiExecutionMode;
+  completion: CompletionOverride;
   embedding: EmbeddingOverride;
   mcpEnabled: boolean;
   caldavEnabled: boolean;
@@ -33,7 +44,14 @@ const KEY = 'agent_preferences';
 function defaults(): StoredPreferences {
   return {
     aiExecutionMode: 'internal',
+    completion: {
+      baseUrl: env.OPENAI_API_URL,
+      apiKeyEncrypted: null,
+      model: env.AI_COMPLETION_MODEL
+    },
     embedding: {
+      // Only fall back to the chat URL when no dedicated embedding endpoint is
+      // configured; once saved via 全局设置 this is a fully independent value.
       baseUrl: env.EMBEDDING_BASE_URL || env.OPENAI_API_URL,
       apiKeyEncrypted: null,
       model: env.AI_EMBEDDING_MODEL,
@@ -54,6 +72,8 @@ async function read(): Promise<StoredPreferences> {
     if (!v || typeof v !== 'object') return d;
     return {
       aiExecutionMode: v.aiExecutionMode === 'external' ? 'external' : 'internal',
+      // Backwards compatible with rows written before completion existed.
+      completion: { ...d.completion, ...(v.completion ?? {}) },
       embedding: { ...d.embedding, ...(v.embedding ?? {}) },
       mcpEnabled: typeof v.mcpEnabled === 'boolean' ? v.mcpEnabled : d.mcpEnabled,
       caldavEnabled: typeof v.caldavEnabled === 'boolean' ? v.caldavEnabled : d.caldavEnabled
@@ -63,25 +83,49 @@ async function read(): Promise<StoredPreferences> {
   }
 }
 
-/** Public DTO — never exposes the API key, only a masked preview. */
+function maskedKey(encrypted: string | null, fallback: string): string {
+  if (encrypted) {
+    try { return maskSecret(decryptSecret(encrypted)); } catch { /* fall through */ }
+  }
+  return fallback ? maskSecret(fallback) : '';
+}
+
+/** Public DTO — never exposes either API key, only masked previews. */
 export async function getAppPreferences() {
   const p = await read();
-  let apiKeyMasked = '';
-  if (p.embedding.apiKeyEncrypted) {
-    try { apiKeyMasked = maskSecret(decryptSecret(p.embedding.apiKeyEncrypted)); } catch { apiKeyMasked = ''; }
-  }
-  const fallbackKey = env.EMBEDDING_API_KEY || env.OPENAI_API_KEY || '';
+  const chatFallback = env.OPENAI_API_KEY || '';
+  const embFallback = env.EMBEDDING_API_KEY || env.OPENAI_API_KEY || '';
   return {
     aiExecutionMode: p.aiExecutionMode,
     mcpEnabled: p.mcpEnabled,
     caldavEnabled: p.caldavEnabled,
+    completion: {
+      baseUrl: p.completion.baseUrl,
+      model: p.completion.model,
+      apiKeyMasked: maskedKey(p.completion.apiKeyEncrypted, chatFallback),
+      hasApiKey: !!p.completion.apiKeyEncrypted || !!chatFallback
+    },
     embedding: {
       baseUrl: p.embedding.baseUrl,
       model: p.embedding.model,
       dimension: p.embedding.dimension,
-      apiKeyMasked: apiKeyMasked || (fallbackKey ? maskSecret(fallbackKey) : ''),
-      hasApiKey: !!p.embedding.apiKeyEncrypted || !!fallbackKey
+      apiKeyMasked: maskedKey(p.embedding.apiKeyEncrypted, embFallback),
+      hasApiKey: !!p.embedding.apiKeyEncrypted || !!embFallback
     }
+  };
+}
+
+/** Effective chat/completion settings for the AI provider (decrypted key). */
+export async function getEffectiveCompletion() {
+  const p = await read();
+  let apiKey = env.OPENAI_API_KEY || '';
+  if (p.completion.apiKeyEncrypted) {
+    try { apiKey = decryptSecret(p.completion.apiKeyEncrypted); } catch { /* keep env */ }
+  }
+  return {
+    baseUrl: p.completion.baseUrl || env.OPENAI_API_URL,
+    apiKey,
+    model: p.completion.model || env.AI_COMPLETION_MODEL
   };
 }
 
@@ -111,15 +155,30 @@ export async function saveAppPreferences(input: {
   aiExecutionMode?: AiExecutionMode;
   mcpEnabled?: boolean;
   caldavEnabled?: boolean;
+  completion?: { baseUrl?: string; model?: string; apiKey?: string };
   embedding?: { baseUrl?: string; model?: string; dimension?: number; apiKey?: string };
 }) {
   const current = await read();
-  const next: StoredPreferences = { ...current };
+  // Deep-copy the two nested groups: a shallow spread would mutate `current`
+  // in place and make the "unchanged" comparison meaningless.
+  const next: StoredPreferences = {
+    ...current,
+    completion: { ...current.completion },
+    embedding: { ...current.embedding }
+  };
   if (input.aiExecutionMode === 'internal' || input.aiExecutionMode === 'external') {
     next.aiExecutionMode = input.aiExecutionMode;
   }
   if (typeof input.mcpEnabled === 'boolean') next.mcpEnabled = input.mcpEnabled;
   if (typeof input.caldavEnabled === 'boolean') next.caldavEnabled = input.caldavEnabled;
+  if (input.completion) {
+    const c = input.completion;
+    if (typeof c.baseUrl === 'string') next.completion.baseUrl = c.baseUrl.trim();
+    if (typeof c.model === 'string' && c.model.trim()) next.completion.model = c.model.trim();
+    if (c.apiKey !== undefined) {
+      next.completion.apiKeyEncrypted = c.apiKey === '' ? null : encryptSecret(c.apiKey);
+    }
+  }
   if (input.embedding) {
     const e = input.embedding;
     if (typeof e.baseUrl === 'string') next.embedding.baseUrl = e.baseUrl.trim();

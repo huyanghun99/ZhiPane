@@ -4,12 +4,13 @@ import { Archive, ArchiveRestore, FileText, Layers, RefreshCw, Trash2 } from 'lu
 import {
   getArchivedSpaces, getArchivedTopics, getLifecycleSuggestions, listSpaces,
   archiveTopic, reactivateTopic, updateTopic, ignoreSuggestion, updateSpace,
-  getArchivedPages, unarchivePage
+  getArchivedPages, unarchivePage, getDeletedPages, restoreDeletedPage, purgeDeletedPage
 } from '../../api';
 import { useToast } from '../../components/Toast';
+import { useDialog } from '../../components/Dialog';
 import type { ArchivedPage, LifecycleSuggestion, MainRoute, Space, Workspace } from '../../types';
 
-type Tab = 'notes' | 'spaces' | 'topics' | 'suggestions';
+type Tab = 'notes' | 'trash' | 'spaces' | 'topics' | 'suggestions';
 
 const SUGGESTION_LABEL: Record<string, string> = {
   lifecycle_archive: '建议归档',
@@ -36,6 +37,7 @@ export function ArchiveCenter({
 }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const dialog = useDialog();
   const [tab, setTab] = useState<Tab>('notes');
   const [scopeWsId, setScopeWsId] = useState<string | null>(workspace?.id ?? null);
 
@@ -61,6 +63,11 @@ export function ArchiveCenter({
     queryKey: ['archived-pages', scope],
     enabled: !!scope,
     queryFn: () => getArchivedPages(scope!)
+  });
+  const deletedPagesQ = useQuery({
+    queryKey: ['deleted-pages', scope],
+    enabled: !!scope,
+    queryFn: () => getDeletedPages(scope!)
   });
   // Topics / AI suggestions are space-scoped in the backend, so they stay
   // bound to the current space and are labelled as such in the UI.
@@ -120,6 +127,24 @@ export function ArchiveCenter({
     },
     onError: (e) => toast.error(`操作失败：${(e as Error).message}`)
   });
+  const restoreTrash = useMutation({
+    mutationFn: (id: string) => restoreDeletedPage(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['deleted-pages'] });
+      qc.invalidateQueries({ queryKey: ['page-tree'] });
+      toast.success('笔记已恢复，子页面也已一并恢复');
+    },
+    onError: (e) => toast.error(`恢复失败：${(e as Error).message}`)
+  });
+  const purgeTrash = useMutation({
+    mutationFn: (id: string) => purgeDeletedPage(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['deleted-pages'] });
+      toast.success('已永久删除');
+    },
+    onError: (e) => toast.error(`永久删除失败：${(e as Error).message}`)
+  });
+
   const restoreNote = useMutation({
     mutationFn: (id: string) => unarchivePage(id),
     onSuccess: () => {
@@ -140,6 +165,7 @@ export function ArchiveCenter({
   const archivedSpaces = archivedSpacesQ.data?.spaces ?? [];
   const activeSpaces = (activeSpacesQ.data?.spaces ?? []).filter((s) => s.lifecycleStatus !== 'archived');
   const archivedPages: ArchivedPage[] = archivedPagesQ.data?.pages ?? [];
+  const deletedPages: ArchivedPage[] = deletedPagesQ.data?.pages ?? [];
 
   return (
     <div className="archive-page">
@@ -160,6 +186,7 @@ export function ArchiveCenter({
 
       <div className="archive-tabs">
         <TabButton active={tab === 'notes'} onClick={() => setTab('notes')}>已归档笔记 ({archivedPages.length})</TabButton>
+        <TabButton active={tab === 'trash'} onClick={() => setTab('trash')}>回收站 ({deletedPages.length})</TabButton>
         <TabButton active={tab === 'spaces'} onClick={() => setTab('spaces')}>空间归档 ({activeSpaces.length + archivedSpaces.length})</TabButton>
         <TabButton active={tab === 'topics'} onClick={() => setTab('topics')}>已归档主题 ({archivedTopics.length})</TabButton>
         <TabButton active={tab === 'suggestions'} onClick={() => setTab('suggestions')}>归档建议 ({suggestions.length})</TabButton>
@@ -181,6 +208,38 @@ export function ArchiveCenter({
               <button className="primary sm" disabled={restoreNote.isPending} onClick={() => restoreNote.mutate(p.id)}>
                 <ArchiveRestore size={14} /> 恢复
               </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'trash' && (
+        <div>
+          <p className="archive-subhead">属于「{scopeName}」的已删除笔记（含其全部子页面）。恢复会连同子页面一起回到目录树；永久删除不可撤销。</p>
+          {deletedPagesQ.isLoading && <div className="muted small">加载中…</div>}
+          {!deletedPagesQ.isLoading && deletedPages.length === 0 && (
+            <div className="muted small">回收站是空的。</div>
+          )}
+          {deletedPages.map((p) => (
+            <div key={p.id} className="archive-row">
+              <div className="archive-item-main">
+                <div><Trash2 size={14} /> <b>{p.title || '未命名笔记'}</b></div>
+                <div className="muted small">所属空间：{p.spaceName}</div>
+              </div>
+              <div className="archive-item-actions">
+                <button className="primary sm" disabled={restoreTrash.isPending} onClick={() => restoreTrash.mutate(p.id)}>
+                  <ArchiveRestore size={14} /> 恢复
+                </button>
+                <button className="ghost sm" disabled={purgeTrash.isPending} onClick={async () => {
+                  const ok = await dialog.confirm({
+                    title: `永久删除「${p.title || '未命名笔记'}」？`,
+                    message: '该笔记及其子页面将从数据库中彻底移除，无法恢复。',
+                    confirmText: '永久删除',
+                    danger: true
+                  });
+                  if (ok) purgeTrash.mutate(p.id);
+                }}>永久删除</button>
+              </div>
             </div>
           ))}
         </div>

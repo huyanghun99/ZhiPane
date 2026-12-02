@@ -48,6 +48,11 @@ describe('generateRecurrenceSeries', () => {
     expect(yearly.map((s) => new Date(s.startDate!).getFullYear())).toEqual([2027, 2028]);
   });
 
+  it('respects recurrenceInterval (e.g. every 2 weeks)', () => {
+    const series = generateRecurrenceSeries(makeParent({ recurrenceInterval: 2 }), 'week', start, new Date(2026, 0, 31));
+    expect(series.map((s) => new Date(s.startDate!).getDate())).toEqual([15, 29]);
+  });
+
   it('caps the series at 100 instances even for a distant end date', () => {
     const series = generateRecurrenceSeries(makeParent(), 'day', start, new Date(2030, 0, 1));
     expect(series).toHaveLength(100);

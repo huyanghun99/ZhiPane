@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { cors } from 'hono/cors';
 import { existsSync } from 'node:fs';
 import { env } from './env';
@@ -47,6 +48,41 @@ export function createApp() {
   }));
   app.use('*', csrfGuard);
   app.use('*', requestIdMiddleware());
+  // X3 service discovery: a plain list so clients never have to guess paths.
+  // No PII, no secrets — intentionally public (like /health).
+  const ROUTE_MANIFEST = [
+    { path: '/health', methods: ['GET'], description: 'DB + MCP write-tool self-test status' },
+    { path: '/api/routes', methods: ['GET'], description: 'This manifest' },
+    { path: '/mcp', methods: ['POST', 'GET'], description: 'MCP Streamable HTTP (JSON-RPC 2.0), Bearer Agent Token' },
+    { path: '/api/auth', methods: ['*'], description: 'Login / signup / session' },
+    { path: '/api/workspaces', methods: ['*'], description: 'Knowledge bases' },
+    { path: '/api/spaces', methods: ['*'], description: 'Spaces inside a knowledge base' },
+    { path: '/api/pages', methods: ['*'], description: 'Notes (create needs spaceId + title)' },
+    { path: '/api/groups', methods: ['*'], description: 'Page groups' },
+    { path: '/api/search', methods: ['*'], description: 'Full-text search' },
+    { path: '/api/rag', methods: ['*'], description: 'RAG / knowledge Q&A' },
+    { path: '/api/llm-wiki', methods: ['*'], description: 'LLM Wiki jobs' },
+    { path: '/api/capture', methods: ['*'], description: 'Quick capture' },
+    { path: '/api/attachments', methods: ['*'], description: 'Upload/list/download assets (POST /upload is multipart)' },
+    { path: '/api/io', methods: ['*'], description: 'Markdown import/export' },
+    { path: '/api/backups', methods: ['*'], description: 'Backups' },
+    { path: '/api/jobs', methods: ['*'], description: 'Background jobs' },
+    { path: '/api/settings', methods: ['*'], description: 'Instance settings' },
+    { path: '/api/public', methods: ['*'], description: 'Public share links' },
+    { path: '/api/tasks', methods: ['*'], description: 'Tasks (events are tasks with dates; there is no /api/events)' },
+    { path: '/api/nav', methods: ['*'], description: 'Navigation bookmarks' },
+    { path: '/api/agent', methods: ['*'], description: 'Agent tokens, preferences, external AI jobs, config' },
+    { path: '/caldav', methods: ['*'], description: 'CalDAV / .ics feed (no /api/calendar)' },
+    { path: '/api/graph', methods: ['*'], description: 'Knowledge graph' },
+    { path: '/api/shares', methods: ['*'], description: 'Page shares' }
+  ];
+  app.get('/api/routes', (c) => c.json({
+    service: 'zhipane-server',
+    version: '0.1.0',
+    routes: ROUTE_MANIFEST,
+    mcp: { endpoint: 'POST /mcp', protocolVersion: '2024-11-05', discovery: 'tools/list' },
+    caldav: { base: '/caldav/<userId>/calendars/<workspaceId>/', hint: 'Use calendar_get_feed_url' }
+  }));
   app.get('/health', healthHandler);
   app.get('/health/', healthHandler);
   app.get('/health/diagnostics', diagnosticsHandler);
@@ -83,6 +119,7 @@ export function createApp() {
   }
   app.notFound((c) => c.json({ error: 'Not found' }, 404));
   app.onError((err, c) => {
+    if (err instanceof HTTPException) return err.getResponse();
     logger.error('unhandled error', { err: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined });
     return c.json({ error: 'Internal server error', message: err.message }, 500);
   });

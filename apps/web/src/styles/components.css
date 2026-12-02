@@ -24,6 +24,16 @@ input, textarea { border: 1px solid var(--border-strong); border-radius: 10px; p
   transition: border-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out); }
 input:focus, textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
 
+/* Checkboxes / radios are controls, not text fields: keep them at their native
+   16px so a label sits right next to them on one line. */
+input[type=checkbox], input[type=radio] {
+  width: 16px; height: 16px; flex: 0 0 16px; padding: 0; margin: 0;
+  border-radius: 4px; box-shadow: none; accent-color: var(--primary);
+  cursor: pointer;
+}
+input[type=radio] { border-radius: 50%; }
+input[type=checkbox]:focus, input[type=radio]:focus { box-shadow: 0 0 0 3px var(--primary-soft); }
+
 .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); border: 1px solid var(--border); white-space: nowrap; }
 .badge { font-size: 11px; min-width: 20px; text-align: center; padding: 1px 7px; border-radius: 999px; background: var(--primary-soft); color: var(--primary); }
 
@@ -46,16 +56,19 @@ input:focus, textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3p
 .empty-icon { width: 72px; height: 72px; border-radius: 20px; display: grid; place-items: center; background: var(--surface-2); color: var(--border-strong); }
 .empty-title { font-size: 16px; font-weight: 600; color: var(--text-2); margin: 4px 0 0; }
 .empty-hint { font-size: 13px; max-width: 360px; margin: 0; }
+.empty-action { display: flex; justify-content: center; margin-top: 8px; }
 
 /* ------- Modal ------- */
 .modal-backdrop { position: fixed; inset: 0; z-index: 200; background: rgba(15, 23, 42, .55); display: grid; place-items: center; padding: 24px; }
+.modal-backdrop.drawio-backdrop { padding: 0; }
 .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-pop); width: min(1100px, 96vw); height: min(760px, 92vh); display: flex; flex-direction: column; overflow: hidden; }
-.drawio-modal { width: 100vw; height: 100vh; height: 100dvh; max-width: none; border-radius: 0; }
-.drawio-head-actions { display: flex; align-items: center; gap: 8px; }
+.drawio-modal { position: relative; width: 100%; height: 100%; max-width: none; border-radius: 0; }
+.drawio-head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2); font-weight: 600; }
 .modal-close { border: 0; background: transparent; font-size: 22px; line-height: 1; color: var(--text-2); cursor: pointer; border-radius: 8px; width: 32px; height: 32px; }
 .modal-close:hover { background: var(--surface-3); }
-.drawio-modal .drawio-frame { flex: 1; border: 0; width: 100%; background: #fff; }
+.drawio-modal .drawio-frame { flex: 1; min-height: 0; border: 0; width: 100%; background: #fff; }
+.drawio-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .35); color: #fff; font-size: 14px; }
 
 /* ------- Editor loading skeleton ------- */
 .editor-loading-skeleton { display: flex; flex-direction: column; gap: 12px; padding: 20px 24px; animation: skel-pulse 1.5s ease-in-out infinite; }
@@ -118,17 +131,17 @@ input:focus, textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3p
 
 /* ------- Unified toast ------- */
 .toast-stack { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 400; display: flex; flex-direction: column; gap: 10px; align-items: center; pointer-events: none; }
-.toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; background: #1a2233; color: #fff; border-radius: 12px; padding: 11px 14px; box-shadow: var(--shadow-pop); max-width: 92vw; animation: toast-in .2s ease; }
+.toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; background: var(--surface-3); color: var(--text); border: 1px solid var(--border); border-radius: 12px; padding: 11px 14px; box-shadow: var(--shadow-pop); max-width: 92vw; animation: toast-in .2s ease; }
 .toast-icon { display: inline-flex; flex-shrink: 0; }
-.toast-success .toast-icon { color: #4ade80; }
-.toast-error .toast-icon { color: #f87171; }
-.toast-info .toast-icon { color: #93c5fd; }
+.toast-success .toast-icon { color: var(--success); }
+.toast-error .toast-icon { color: var(--danger); }
+.toast-info .toast-icon { color: var(--info); }
 .toast-msg { font-size: 14px; }
-.toast-action { border: 1px solid rgba(255,255,255,.4); background: transparent; color: #fff; padding: 5px 11px; border-radius: 8px; font-size: 13px; flex-shrink: 0; }
-.toast-action:hover { background: rgba(255,255,255,.12); }
-.toast-close { border: 0; background: transparent; color: rgba(255,255,255,.7); padding: 3px; border-radius: 6px; flex-shrink: 0; }
-.toast-close:hover { background: rgba(255,255,255,.12); color: #fff; }
-.toast-warning .toast-icon { color: #fbbf24; }
+.toast-action { border: 1px solid var(--border-strong); background: transparent; color: var(--text); padding: 5px 11px; border-radius: 8px; font-size: 13px; flex-shrink: 0; }
+.toast-action:hover { background: var(--surface-2); }
+.toast-close { border: 0; background: transparent; color: var(--muted); padding: 3px; border-radius: 6px; flex-shrink: 0; }
+.toast-close:hover { background: var(--surface-2); color: var(--text); }
+.toast-warning .toast-icon { color: var(--warn); }
 
 /* ------- New page (template picker) — Phase 6 ------- */
 .new-page-modal { width: min(620px, 96vw); height: auto; }

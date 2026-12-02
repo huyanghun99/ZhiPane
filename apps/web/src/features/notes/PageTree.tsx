@@ -4,6 +4,16 @@ import { ChevronRight, FileText, MoreHorizontal } from 'lucide-react';
 import type { TreeNode } from '../../types';
 
 const ROW_H = 30;
+const EXPANDED_KEY = 'zhipane:page-tree-expanded';
+
+function readStoredExpanded(): string[] | null {
+  try {
+    const raw = localStorage.getItem(EXPANDED_KEY);
+    if (!raw) return null;
+    const arr = JSON.parse(raw) as unknown;
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : null;
+  } catch { return null; }
+}
 
 interface FlatRow { node: TreeNode; depth: number; parentPageId: string | null }
 
@@ -46,7 +56,13 @@ export function PageTree({
   onReorder?: (dragId: string, targetId: string | null, position: number, mode: 'child' | 'sibling') => void;
   onPickIcon?: (node: TreeNode, x: number, y: number) => void;
 }) {
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(tree.map((n) => n.id)));
+  // Persist expansion so a sidebar remount (page switch, space switch, reload)
+  // restores the user's open branches instead of collapsing back to root-only.
+  const [expanded, setExpanded] = useState<Set<string>>(() => {
+    const stored = readStoredExpanded();
+    return new Set(stored ?? tree.map((n) => n.id));
+  });
+  const seenRoots = useRef<Set<string>>(new Set(tree.map((n) => n.id)));
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState(400);
   const [dragId, setDragId] = useState<string | null>(null);
@@ -54,9 +70,18 @@ export function PageTree({
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    try { localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expanded])); } catch { /* ignore */ }
+  }, [expanded]);
+
+  useEffect(() => {
+    // Only auto-expand *newly created* root pages. The old behaviour re-added
+    // every root on each refetch, silently re-opening branches the user closed.
+    const fresh = tree.filter((n) => !seenRoots.current.has(n.id)).map((n) => n.id);
+    tree.forEach((n) => seenRoots.current.add(n.id));
+    if (fresh.length === 0) return;
     setExpanded((prev) => {
       const next = new Set(prev);
-      for (const n of tree) if (!next.has(n.id)) next.add(n.id);
+      fresh.forEach((id) => next.add(id));
       return next;
     });
   }, [tree]);
@@ -142,14 +167,28 @@ export function PageTree({
     setOver((prev) => (prev && prev.id === id ? null : prev));
   };
 
+  // Drop position is an INDEX within the target's sibling list, not the raw
+  // `position` column. Imported notes share the same position (mostly 0), so
+  // using the raw value jumped the dragged page to the head/tail of the group.
+  const findSiblings = (id: string): TreeNode[] => {
+    const walk = (nodes: TreeNode[]): TreeNode[] | null => {
+      if (nodes.some((n) => n.id === id)) return nodes;
+      for (const n of nodes) { const found = walk(n.children); if (found) return found; }
+      return null;
+    };
+    return walk(tree) ?? [];
+  };
+
   const handleDrop = (e: DragEvent<HTMLDivElement>, node: TreeNode) => {
     e.preventDefault();
     if (!dragId || dragId === node.id || blockedIds?.has(node.id)) return;
     const zone = zoneOf(e);
     if (zone === 'child') doReorder(node.id, 1e9, 'child');
     else {
-      const pos = zone === 'before' ? (node.position ?? 0) : (node.position ?? 0) + 1;
-      doReorder(node.id, pos, 'sibling');
+      const siblings = findSiblings(node.id).filter((n) => n.id !== dragId);
+      const targetIdx = siblings.findIndex((n) => n.id === node.id);
+      const idx = targetIdx < 0 ? siblings.length : targetIdx;
+      doReorder(node.id, zone === 'before' ? idx : idx + 1, 'sibling');
     }
   };
 

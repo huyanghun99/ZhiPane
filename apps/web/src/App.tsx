@@ -23,10 +23,9 @@ function AuthedApp() {
       </div>
     );
   }
-  if (!me?.user) return <AuthPanel />;
-
   // Public share pages are reachable without the authenticated shell.
   if (shareMatch?.params.token) return <ShareView token={shareMatch.params.token} />;
+  if (!me?.user) return <AuthPanel />;
 
   return <ShellLayout me={me.user} />;
 }

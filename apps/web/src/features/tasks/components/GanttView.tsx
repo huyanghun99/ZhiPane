@@ -163,6 +163,9 @@ export function GanttView({
         </div>
 
         <div className="gantt-body">
+          {tasks.every((t) => t.status === 'done' || t.status === 'cancelled') && (
+            <div className="tasks-empty-hint">当前没有安排到时间线的任务。在任务详情中设置开始/结束日期，或用右侧日历拖放排期。</div>
+          )}
           {Object.entries(projectGroups).map(([pid, rows]) => {
             if (rows.length === 0 && pid === 'none') return null;
             const project = projects.find((p) => p.id === pid);

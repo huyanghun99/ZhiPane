@@ -87,15 +87,30 @@ workspaceRoutes.delete('/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
   if (!(await canManageWorkspace(user.id, id))) return c.json({ error: 'Forbidden' }, 403);
-  // Soft-delete all pages under this workspace's spaces first (preserves data),
-  // then hard-delete spaces + members + workspace.
-  await db.execute(sql`
-    UPDATE pages SET status = 'deleted', updated_at = now()
-    WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
-  `);
-  await db.delete(spaceMembers).where(eq(spaceMembers.spaceId, sql`(SELECT id FROM spaces WHERE workspace_id = ${id})`));
-  await db.delete(spaces).where(eq(spaces.workspaceId, id));
-  await db.delete(workspaceMembers).where(eq(workspaceMembers.workspaceId, id));
-  await db.delete(workspaces).where(eq(workspaces.id, id));
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`
+      UPDATE pages SET status = 'deleted', updated_at = now()
+      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+    `);
+    await tx.execute(sql`
+      UPDATE projects SET space_id = NULL
+      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+    `);
+    await tx.execute(sql`
+      UPDATE tasks SET space_id = NULL
+      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+    `);
+    await tx.execute(sql`
+      UPDATE wiki_topics SET origin_space_id = NULL
+      WHERE origin_space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+    `);
+    await tx.execute(sql`
+      DELETE FROM space_members
+      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+    `);
+    await tx.execute(sql`DELETE FROM spaces WHERE workspace_id = ${id}`);
+    await tx.execute(sql`DELETE FROM workspace_members WHERE workspace_id = ${id}`);
+    await tx.execute(sql`DELETE FROM workspaces WHERE id = ${id}`);
+  });
   return c.json({ ok: true });
 });

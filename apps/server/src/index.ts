@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server';
 import { createApp } from './app';
 import { env } from './env';
 import { startJobRunner, stopJobRunner } from './services/job-runner';
+import { runToolsSelfTest } from './services/tools-selftest';
 import { logger } from './services/logger';
 
 const app = createApp();
@@ -10,6 +11,16 @@ startJobRunner();
 
 const server = serve({ fetch: app.fetch, port: env.PORT }, (info) => {
   logger.info('ZhiPane API listening', { port: info.port, host: `http://127.0.0.1:${info.port}` });
+});
+
+// Exercise the MCP write paths at boot. Failures are surfaced through
+// /health (503 + toolsSelfTest.failures) and logged, so CI/monitoring sees a
+// broken tool instead of a misleading all-green health check.
+void runToolsSelfTest().then((r) => {
+  if (r.fail > 0) logger.error('MCP write tools self-test FAILED', { failures: r.failures });
+  else logger.info('MCP write tools self-test ok', { pass: r.pass, skipped: r.skipped });
+}).catch((err) => {
+  logger.error('MCP write tools self-test could not run', { err: String(err) });
 });
 
 // Graceful shutdown: stop the poll loop, let an in-flight job finish, then close

@@ -49,11 +49,7 @@
 }
 /* Edit mode: group header becomes a clearly editable surface, with a compact
    action group pinned to its right edge (no solid red blobs). */
-.nav-group-actions {
-  margin-left: auto; display: none; gap: 3px; padding: 3px;
-  background: var(--surface); border: 1px solid var(--border-strong);
-  border-radius: 9px; box-shadow: var(--shadow-sm);
-}
+.nav-group-actions { margin-left: auto; display: none; gap: 6px; }
 .nav-view.edit .nav-group-actions { display: flex; }
 .nav-view .nav-group-head { cursor: default; padding: 4px 8px; border-radius: 10px; }
 .nav-view.edit .nav-group-head {
@@ -63,10 +59,19 @@
 }
 .nav-view.edit .nav-group-title { color: var(--text); font-size: 0.9rem; }
 
-.nav-mini { border: 0; width: 26px; height: 26px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; transition: background .15s, color .15s; }
-.nav-mini:hover { background: var(--primary-soft); color: var(--primary); }
-.nav-mini.danger { background: transparent; color: var(--muted); }
-.nav-mini.danger:hover { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); color: var(--danger); }
+/* Labelled capsules: two bare 12px icons were indistinguishable. Explicit
+   padding:0 is essential — the global button padding would crush the icons. */
+.nav-mini {
+  padding: 0 9px; height: 26px; gap: 5px; font-size: 12px; font-weight: 500;
+  border: 1px solid var(--border); border-radius: 7px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--text-2); background: var(--surface); white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.nav-mini svg { flex-shrink: 0; }
+.nav-mini:hover { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
+.nav-mini.danger { background: var(--surface); color: var(--text-2); }
+.nav-mini.danger:hover { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); border-color: var(--danger); color: var(--danger); }
 
 .nav-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 16px; min-height: 100px; padding: 4px; }
 
@@ -96,6 +101,14 @@
   transition: background 0.15s;
 }
 .nav-card:hover .nav-text-icon { background: color-mix(in srgb, var(--primary) 28%, var(--surface)); }
+.nav-text-icon img { width: 32px; height: 32px; object-fit: contain; }
+.nav-text-icon img + span { display: none; }
+.nav-text-icon img[src=""] { display: none; }
+.nav-text-icon img[src=""] + span { display: inline; }
+.nav-engine-btn.is-active { color: var(--primary); background: var(--primary-soft); }
+.nav-engine-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 160px; overflow-y: auto; }
+.nav-engine-row { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); }
+.nav-engine-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-card span { font-size: 0.85rem; color: var(--text); font-weight: 500; width: 100%; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nav-card:hover span { color: var(--primary); }
 
@@ -105,11 +118,12 @@
 .nav-card-del {
   position: absolute; top: -7px; right: -7px; width: 24px; height: 24px;
   background: var(--surface); border: 1px solid var(--border-strong);
-  border-radius: 8px; color: var(--muted); display: none;
+  border-radius: 8px; color: var(--muted); display: none; padding: 0;
   align-items: center; justify-content: center; z-index: 5; cursor: pointer;
   box-shadow: var(--shadow-sm); transition: background .15s, color .15s, border-color .15s;
 }
 .nav-view.edit .nav-card-del { display: flex; }
+.nav-card-del svg { display: block; flex-shrink: 0; }
 .nav-card-del:hover { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); border-color: var(--danger); color: var(--danger); }
 .nav-card.nav-add { border: 1px dashed var(--border-strong); background: transparent; box-shadow: none; }
 .nav-card.nav-add:hover { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent); box-shadow: var(--shadow-sm); }

@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowRight, Brain, Clock, FileText, Loader2, PenLine, Sparkles, Star, Upload, Wand2
+  ArrowRight, Brain, CheckSquare, Clock, FileText, Loader2, PenLine, Sparkles, Star, Upload, Wand2
 } from 'lucide-react';
 import { api, post } from '../../api';
 import { ImportModal } from '../../ImportModal';
@@ -9,6 +10,8 @@ import { useToast } from '../../components/Toast';
 import { useFavorites } from '../../hooks/useFavorites';
 import { SkeletonList } from '../../components/Skeleton';
 import { EmptyState } from '../../components/EmptyState';
+import { urls } from '../../nav';
+import { listTasks, type Task } from '../tasks/api';
 import type { MainRoute, PageDetail, RagSession, Space, TreeNode, Workspace } from '../../types';
 
 function flatten(tree: TreeNode[]): TreeNode[] {
@@ -46,6 +49,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   onNewNote: () => void;
 }) {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const toast = useToast();
   const { favorites } = useFavorites();
   const [capture, setCapture] = useState('');
@@ -56,15 +60,29 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   });
   const flat = useMemo(() => flatten(treeData?.tree ?? []), [treeData]);
   const recent = useMemo(() => [...flat].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 5), [flat]);
-  const favPages = useMemo(() => flat.filter((n) => favorites.has(n.id)).slice(0, 6), [flat, favorites]);
+  const favPages = useMemo(() => flat.filter((n) => favorites.has(n.id)), [flat, favorites]);
 
   const { data: inboxData } = useQuery<{ inbox: unknown[] }>({
     queryKey: ['inbox', space.id], queryFn: () => api(`/api/llm-wiki/inbox?spaceId=${space.id}`)
   });
   const inboxCount = inboxData?.inbox?.length ?? 0;
 
+  const { data: taskData } = useQuery<{ tasks: Task[] }>({
+    queryKey: ['tasks-today', workspace.id],
+    queryFn: () => listTasks({})
+  });
+  const todayTasks = useMemo(() => {
+    const now = Date.now();
+    const active = (taskData?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'cancelled');
+    return active.filter((t) => t.status === 'today'
+      || (t.dueDate && new Date(t.dueDate).getTime() < now)
+      || (t.startDate && new Date(t.startDate).toDateString() === new Date(now).toDateString()));
+  }, [taskData]);
+  const overdueCount = todayTasks.filter((t) => t.dueDate && new Date(t.dueDate).getTime() < Date.now()).length;
+
   const { data: sessData, isLoading: sessLoading } = useQuery<{ sessions: RagSession[] }>({
-    queryKey: ['rag-sessions'], queryFn: () => api('/api/rag/sessions')
+    queryKey: ['rag-sessions', space.id],
+    queryFn: () => api(`/api/rag/sessions?spaceId=${space.id}`)
   });
   const sessions = (sessData?.sessions ?? []).slice(0, 5);
 
@@ -124,6 +142,11 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
           <div className="stat-num">{inboxCount}</div>
           <div className="stat-label">待整理</div>
         </button>
+        <button className="stat-card" onClick={() => onNavigate('tasks')}>
+          <div className="stat-icon ask"><CheckSquare size={18} /></div>
+          <div className="stat-num">{todayTasks.length}</div>
+          <div className="stat-label">今日任务{overdueCount > 0 ? ` · 逾期 ${overdueCount}` : ''}</div>
+        </button>
         <button className="stat-card" onClick={() => onNavigate('ask')}>
           <div className="stat-icon ask"><Brain size={18} /></div>
           <div className="stat-num">{sessions.length}</div>
@@ -137,6 +160,26 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
       </div>
 
       <div className="home-cols">
+        {/* Today's work */}
+        <section className="home-card">
+          <div className="home-card-head">
+            <CheckSquare size={15} /> 今日任务
+            <button className="link-btn" onClick={() => onNavigate('tasks')}>去处理 <ArrowRight size={13} /></button>
+          </div>
+          {todayTasks.length === 0 && (
+            <EmptyState icon={<CheckSquare size={26} />} title="今天没有待办" hint="收件箱清零后，在这里安排下一步行动。" />
+          )}
+          {todayTasks.slice(0, 6).map((t) => (
+            <button key={t.id} className="home-row" onClick={() => onNavigate('tasks')}>
+              <CheckSquare size={15} />
+              <span className="home-row-title">{t.title}</span>
+              <span className="muted small">
+                {t.dueDate && new Date(t.dueDate).getTime() < Date.now() ? '逾期' : t.status === 'today' ? '今日' : '已排期'}
+              </span>
+            </button>
+          ))}
+        </section>
+
         {/* Recent */}
         <section className="home-card">
           <div className="home-card-head"><Clock size={15} /> 最近编辑</div>
@@ -165,7 +208,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
           {favPages.length === 0 && (
             <EmptyState icon={<Star size={26} />} title="暂无收藏" hint="在笔记中点击星标即可收藏，方便随时回看。" />
           )}
-          {favPages.map((n) => (
+          {favPages.slice(0, 6).map((n) => (
             <button key={n.id} className="home-row" onClick={() => onSelectPage(n.id)}>
               <Star size={14} fill="currentColor" className="home-row-star" />
               <span className="home-row-title">{n.title || '未命名笔记'}</span>
@@ -184,7 +227,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
             <EmptyState icon={<Brain size={26} />} title="还没有问答记录" hint="向知识库提问，答案会附带可点击的来源。" />
           )}
           {sessions.map((s) => (
-            <button key={s.id} className="home-qa" onClick={() => onNavigate('ask')}>
+            <button key={s.id} className="home-qa" onClick={() => navigate(`${urls.ask(space.id)}?sessionId=${s.id}`)}>
               <div className="home-qa-q">{s.query}</div>
               <div className="home-qa-a muted small">{s.answer.slice(0, 120)}</div>
             </button>

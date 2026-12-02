@@ -1,6 +1,6 @@
-import { CheckCircle, Circle, Clock, Tag, Layers } from 'lucide-react';
+import { CheckCircle, Circle, Clock, Tag, Layers, CalendarDays } from 'lucide-react';
 import type { Task } from '../api';
-import { RECURRENCE_LABELS } from '../api';
+import { PRIORITY_META, RECURRENCE_LABELS } from '../api';
 
 interface TaskCardProps {
   task: Task;
@@ -15,7 +15,11 @@ interface TaskCardProps {
 export function TaskCard({
   task, projectColor, projectName, onSelect, onToggleStatus, compact = false, selected = false
 }: TaskCardProps) {
-  const isDone = task.status === 'done';
+  const isDone = task.status === 'done' || task.status === 'cancelled';
+  const overdue = !!task.dueDate && !isDone && new Date(task.dueDate).getTime() < Date.now();
+  const dueLabel = task.dueDate
+    ? new Date(task.dueDate).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+    : '';
 
   return (
     <div
@@ -74,6 +78,16 @@ export function TaskCard({
           )}
 
           <div className="task-card-tags">
+            {task.priority !== 'none' && (
+              <span className="task-chip" style={{ color: PRIORITY_META[task.priority].color }}>
+                {PRIORITY_META[task.priority].label}优先
+              </span>
+            )}
+            {dueLabel && (
+              <span className={`task-chip${overdue ? ' is-danger' : ''}`} title={overdue ? '已逾期' : '截止日期'}>
+                <CalendarDays size={10} /> {dueLabel}
+              </span>
+            )}
             {task.estimatedDuration > 0 && (
               <span className="task-chip">
                 <Clock size={10} /> {task.estimatedDuration}m

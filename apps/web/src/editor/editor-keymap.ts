@@ -3,7 +3,7 @@ import { Extension } from '@tiptap/core';
 export interface EditorKeymapOptions {
   /** Cmd/Ctrl+S — manual save. */
   onSave: () => void;
-  /** Cmd/Ctrl+K with a non-empty selection — edit link. */
+  /** Cmd/Ctrl+K with a selection or cursor inside a link — edit link. */
   onLink: () => void;
 }
 
@@ -12,8 +12,8 @@ export interface EditorKeymapOptions {
  *
  *  - Mod-s          → manual save (prevents the browser Save dialog)
  *  - Mod-Shift-k    → code block
- *  - Mod-k          → link editor when text is selected (otherwise falls
- *                     through so the global Command Palette can open)
+ *  - Mod-k          → link editor when text is selected or cursor is inside a
+ *                     link (otherwise falls through to the Command Palette)
  *  - Mod-/          → open the slash menu at the cursor
  *  - Tab / Shift-Tab→ indent / outdent list items
  */
@@ -32,7 +32,8 @@ export const EditorKeymap = Extension.create<EditorKeymapOptions>({
       },
       'Mod-Shift-k': () => this.editor.chain().focus().toggleCodeBlock().run(),
       'Mod-k': () => {
-        if (this.editor.state.selection.empty) return false; // let the palette open
+        const empty = this.editor.state.selection.empty;
+        if (empty && !this.editor.isActive('link')) return false; // let the palette open
         this.options.onLink();
         return true;
       },

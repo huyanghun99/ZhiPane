@@ -46,3 +46,15 @@ export function isSingleUrl(text: string): boolean {
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
   return lines.length === 1 && /^https?:\/\/\S+$/i.test(lines[0].trim());
 }
+
+/** Normalise user-entered link targets; reject non-http(s)/mailto/tel schemes. */
+export function normalizeHref(raw: string): string | null {
+  const url = (raw ?? '').trim();
+  if (!url) return null;
+  if (/^(https?:|mailto:|tel:)/i.test(url)) return url;
+  if (/^\/(?!\/)/.test(url)) return url;
+  if (/^www\./i.test(url)) return `https://${url}`;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(url)) return `mailto:${url}`;
+  if (/^([\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$/i.test(url)) return `https://${url}`;
+  return null;
+}
