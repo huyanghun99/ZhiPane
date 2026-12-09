@@ -39,8 +39,33 @@
 .editor-content li p { margin: 0; }
 .editor-content blockquote { border-left: 3px solid var(--primary); margin: 0; padding-left: 16px; color: var(--text-2); }
 .editor-content code { background: var(--surface-2); padding: 2px 6px; border-radius: 6px; font-size: 14px; font-family: var(--font-mono); }
-.editor-content pre { background: #1a2233; color: #e6e9f0; padding: 14px 16px; border-radius: 12px; overflow: auto; }
-.editor-content pre code { background: transparent; padding: 0; color: inherit; }
+.editor-content pre {
+  background: var(--code-bg); color: var(--code-text);
+  border: 1px solid var(--code-border); border-radius: 12px;
+  padding: 12px 14px; overflow: auto; line-height: 1.6;
+}
+.editor-content pre code { background: transparent; padding: 0; color: inherit; font-size: 13px; }
+
+/* CodeBlock node view: one cohesive panel with a language/copy strip. */
+.code-block-frame {
+  display: block; margin: 12px 0; overflow: hidden;
+  background: var(--code-bg); border: 1px solid var(--code-border); border-radius: 12px;
+}
+.code-block-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 10px; background: var(--code-header-bg);
+  border-bottom: 1px solid var(--code-border);
+  color: var(--muted); font-size: 12px;
+}
+.code-lang, .code-copy {
+  background: transparent; border: 0; color: inherit;
+  font-size: 12px; cursor: pointer; padding: 0;
+}
+.code-lang:hover, .code-copy:hover { color: var(--primary); }
+.code-block-frame pre {
+  margin: 0; padding: 12px 14px; border: 0; border-radius: 0;
+  background: transparent; color: var(--code-text);
+}
 .editor-content mark { background: #fde68a; border-radius: 3px; padding: 0 2px; }
 .editor-content a { color: var(--primary); text-decoration: underline; cursor: pointer; }
 .editor-content img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); display: block; margin: 4px 0; }
@@ -50,7 +75,10 @@
 .editor-content table { border-collapse: collapse; width: 100%; margin: 8px 0; border-radius: 8px; }
 /* Compact by default: the old 8px padding + 1.75 line-height made single-line
    cells ~44px tall. Density is user-adjustable via the table toolbar. */
-.editor-content table td, .editor-content table th { border: 1px solid var(--border-strong); padding: 4px 8px; line-height: 1.5; vertical-align: top; position: relative; }
+.editor-content table td, .editor-content table th {
+  border: 1px solid color-mix(in srgb, var(--border-strong) 52%, transparent);
+  padding: 5px 9px; line-height: 1.5; vertical-align: top; position: relative;
+}
 .editor-content table td > p, .editor-content table th > p { margin: 0; }
 .editor-content[data-table-density="compact"] table td,
 .editor-content[data-table-density="compact"] table th { padding: 2px 6px; line-height: 1.35; }
@@ -59,7 +87,11 @@
 /* Pinned header: sticks to the editor scroll container (.center). The
    .tableWrapper must NOT be a scroll container (no overflow) or the sticky
    context would be clipped to it and never engage on page scroll. */
-.editor-content table th { background: var(--surface-2); font-weight: 600; text-align: left; position: sticky; top: 0; z-index: 2; box-shadow: inset 0 -1px 0 var(--border-strong); }
+.editor-content table th {
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
+  font-weight: 600; text-align: left; position: sticky; top: 0; z-index: 2;
+  border-bottom-color: color-mix(in srgb, var(--border-strong) 72%, transparent);
+}
 .editor-content table .selectedCell { background: var(--primary-soft); }
 .editor-content table .column-resize-handle { position: absolute; right: -2px; top: 0; bottom: 0; width: 4px; background: var(--primary); pointer-events: none; }
 
@@ -148,8 +180,26 @@
 .mermaid-badge { font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--primary); text-transform: uppercase; }
 .mermaid-act { margin-left: auto; border: 0; background: transparent; color: var(--text-2); font-size: 12px; padding: 4px 10px; border-radius: 7px; }
 .mermaid-act:hover { background: var(--surface-3); }
-.mermaid-render { padding: 16px; display: grid; place-items: center; min-height: 60px; }
+.mermaid-size-shell { position: relative; max-width: 100%; margin: 0 auto; }
+.mermaid-render { padding: 16px; display: grid; place-items: center; min-height: 60px; overflow-x: auto; }
+.mermaid-title { grid-column: 1 / -1; width: 100%; font-size: var(--text-sm); font-weight: 600; color: var(--text-2); padding: 0 0 10px; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
 .mermaid-render svg { max-width: 100%; height: auto; }
+.mermaid-svg-wrap { margin: 0 auto; }
+.mermaid-svg-wrap svg { width: 100% !important; height: auto !important; max-width: none !important; }
+.mermaid-zoom {
+  position: absolute; top: 6px; right: 8px; z-index: 2;
+  display: flex; align-items: center; gap: 2px;
+  padding: 2px 4px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2); color: var(--text-2);
+}
+.mermaid-zoom button {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 20px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: inherit; cursor: pointer;
+}
+.mermaid-zoom button:hover { background: var(--primary-soft); color: var(--primary); }
+.mermaid-zoom span { min-width: 38px; text-align: center; font-size: 11px; color: var(--muted); }
+.mermaid-size-shell:hover .ml-resize-handle, .mermaid-size-shell:focus-within .ml-resize-handle { opacity: 1; }
 .mermaid-placeholder { color: var(--muted); font-size: 13px; }
 .mermaid-error { color: var(--danger); font-size: 12px; white-space: pre-wrap; margin: 0; max-height: 200px; overflow: auto; font-family: var(--font-mono); }
 .mermaid-editor { border: 0; border-radius: 0; font-family: var(--font-mono); font-size: 13px; min-height: 140px; resize: vertical; box-shadow: none; }
@@ -172,8 +222,7 @@ button.primary.sm { padding: 6px 9px; font-size: 12px; }
 .tb-menu-divider { height: 1px; background: var(--border); margin: 5px 2px; }
 .tb-menu-label { font-size: 11px; color: var(--muted); padding: 4px 8px 0; text-transform: uppercase; letter-spacing: .04em; }
 .editor-content table { table-layout: fixed; }
-.editor-content table th { background: var(--surface-2); }
-.editor-content table td:hover, .editor-content table th:hover { background: var(--surface-2); }
+.editor-content table td:hover, .editor-content table th:hover { background: color-mix(in srgb, var(--surface-2) 85%, var(--surface)); }
 /* Keep this visible (not a scroll container) so table-header sticky can
    reach the real editor scroller (.center). Wide tables overflow into the
    editor's own horizontal scroll instead. */
@@ -287,12 +336,16 @@ button.primary.sm { padding: 6px 9px; font-size: 12px; }
 .prose ul, .prose ol { padding-left: 1.5em; margin: .8em 0; }
 .prose li { margin: .3em 0; }
 .prose blockquote { border-left: 3px solid var(--border-strong); padding-left: 14px; color: var(--text-2); margin: .8em 0; }
-.prose pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow-x: auto; }
+.prose pre { background: var(--code-bg); color: var(--code-text); border: 1px solid var(--code-border); border-radius: 10px; padding: 12px 14px; overflow-x: auto; }
 .prose code { font-family: var(--font-mono); font-size: .9em; background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
 .prose pre code { background: transparent; padding: 0; }
 .prose img { max-width: 100%; border-radius: 10px; }
 .prose table { border-collapse: collapse; width: 100%; margin: .8em 0; }
-.prose th, .prose td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+.prose th, .prose td {
+  border: 1px solid color-mix(in srgb, var(--border-strong) 52%, transparent);
+  padding: 8px 10px; text-align: left;
+}
+.prose th { background: color-mix(in srgb, var(--surface-2) 72%, var(--surface)); border-bottom-color: color-mix(in srgb, var(--border-strong) 72%, transparent); }
 .prose .callout { border: 1px solid var(--border); border-left: 4px solid var(--primary); border-radius: 10px; padding: 12px 14px; margin: .8em 0; background: var(--surface-2); }
 .prose details { border: 1px solid var(--border); border-radius: 10px; padding: 8px 14px; margin: .8em 0; }
 .prose details summary { cursor: pointer; font-weight: 600; }

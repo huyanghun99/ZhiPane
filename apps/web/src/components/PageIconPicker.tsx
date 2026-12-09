@@ -13,8 +13,8 @@ const POP_H = 236;
 /**
  * Page icon picker anchored to the pointer. Rendered with `position: fixed`
  * (not `top: 100%` inside a static parent) so it always opens next to the
- * click instead of falling to the bottom of the page. Used by both
- * PageEditor (title icon) and PageTree (directory icon).
+ * click instead of falling to the bottom of the page. Used by PageTree
+ * (directory icon).
  */
 export function PageIconPicker({ anchor, current, onPick, onClose }: {
   anchor: { x: number; y: number };

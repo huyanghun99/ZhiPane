@@ -1,7 +1,7 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Archive, ChevronDown, ChevronRight, Download, Maximize2, MoreHorizontal, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
+  Archive, ChevronRight, Download, Maximize2, MoreHorizontal, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
 } from 'lucide-react';
 import { LLM_STATUS_LABEL, useEditorStatus } from './editorStatus';
 import { SaveIndicator } from './SaveIndicator';
@@ -31,13 +31,39 @@ function buildCrumbChain(tree: TreeNode[] | undefined, pageId: string | null): T
   return chain;
 }
 
+/** All nodes under the same parent as `id` (including `id` itself). */
+function siblingsOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
+  const byId = new Map<string, TreeNode>();
+  const walk = (nodes: TreeNode[]) => { for (const n of nodes) { byId.set(n.id, n); walk(n.children); } };
+  walk(tree ?? []);
+  const parentId = byId.get(id)?.parentPageId ?? null;
+  const out: TreeNode[] = [];
+  const collect = (nodes: TreeNode[]) => {
+    for (const n of nodes) {
+      if ((n.parentPageId ?? null) === parentId) out.push(n);
+      collect(n.children);
+    }
+  };
+  collect(tree ?? []);
+  return out;
+}
+
+/** Direct children of a page (the next level down). */
+function childrenOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
+  const walk = (nodes: TreeNode[]): TreeNode | undefined => {
+    for (const n of nodes) { if (n.id === id) return n; const hit = walk(n.children); if (hit) return hit; }
+    return undefined;
+  };
+  return walk(tree ?? [])?.children ?? [];
+}
+
 /**
  * Always-mounted second row for the knowledge-base module. Keeping it out of
  * the header means the row never appears/disappears as pages change — the
  * "unstable buttons" the user reported. Left = breadcrumbs, right = the two
  * everyday actions (favourite / share) plus a "more" menu for everything else.
  */
-export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onOpenKbSettings, fullWidth, onToggleFullWidth }: {
+export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth }: {
   space: Space | null;
   spaces: Space[];
   route: MainRoute;
@@ -46,29 +72,34 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
   tree?: TreeNode[];
   onSwitchSpace?: (spId: string) => void;
   onCreateSpace?: () => void;
+  onCreateNote?: (parentPageId?: string | null) => void;
   onOpenKbSettings?: () => void;
   fullWidth: boolean;
   onToggleFullWidth: () => void;
 }) {
   const navigate = useNavigate();
   const { status } = useEditorStatus();
-  const [spaceDropdown, setSpaceDropdown] = useState(false);
-  const [midOpen, setMidOpen] = useState(false);
+  const [openCrumb, setOpenCrumb] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
-  const spDropRef = useRef<HTMLDivElement | null>(null);
+  // .crumbs scrolls horizontally, so an absolutely positioned popover would be
+  // clipped. Position the popover against the viewport instead.
+  const [popPos, setPopPos] = useState({ top: 0, left: 0 });
+  const placePop = (e: ReactMouseEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setPopPos({ top: rect.bottom + 4, left: Math.min(rect.left, window.innerWidth - 196) });
+  };
   const moreRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!spaceDropdown && !midOpen && !moreOpen) return;
+    if (!openCrumb && !moreOpen) return;
     const onClick = (e: MouseEvent) => {
       const t = e.target as HTMLElement;
-      if (spDropRef.current && !spDropRef.current.contains(t)) setSpaceDropdown(false);
-      if (!t.closest('.crumb-dropdown')) setMidOpen(false);
+      if (!t.closest('.crumb-host')) setOpenCrumb(null);
       if (moreRef.current && !moreRef.current.contains(t)) setMoreOpen(false);
     };
     window.addEventListener('mousedown', onClick);
     return () => window.removeEventListener('mousedown', onClick);
-  }, [spaceDropdown, midOpen, moreOpen]);
+  }, [openCrumb, moreOpen]);
 
   const crumbTail = route === 'page' ? (pageTitle || status.pageTitle || '未命名笔记') : ROUTE_LABEL[route];
   const crumbChain = useMemo(
@@ -76,54 +107,95 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
     [route, pageId, tree]
   );
 
-  // P0-2: collapse the middle of deep hierarchies into an expandable "…".
-  const renderChain = (chain: TreeNode[]) => {
-    type Part = { id: string; label: string; onClick: () => void };
-    const parts: Part[] = chain.map((node) => ({
-      id: node.id,
-      label: node.title || '未命名笔记',
-      onClick: () => navigate(urls.page(node.id))
-    }));
-    const visible: Array<Part | '…'> = parts.length <= 3
-      ? parts
-      : [parts[0], '…', parts[parts.length - 1]];
+  // Windows-Explorer style: text navigates, the chevron opens the level to its
+  // RIGHT. The trailing chevron opens the current page's children.
+  type Peer = { id: string; label: string; onSelect: () => void };
+  type Crumb = {
+    key: string;
+    label: string;
+    onNavigate: () => void;
+    peers: Peer[];
+    peerTitle: string;
+    activePeerId?: string;
+    extra?: ReactNode;
+    current?: boolean;
+    canNewNote?: boolean;
+    newNoteParentId?: string | null;
+  };
+  const renderCrumb = (crumb: Crumb) => {
+    const isOpen = openCrumb === crumb.key;
     return (
-      <>
-        {visible.map((p, i) => {
-          const sep = <ChevronRight size={12} className="crumb-sep" />;
-          if (p === '…') {
-            return (
-              <Fragment key="ellipsis">
-                {sep}
-                <div className="crumb-dropdown">
-                  <button className="crumb-link" onClick={() => setMidOpen((v) => !v)}>…</button>
-                  {midOpen && (
-                    <div className="crumb-pop">
-                      {parts.slice(1, parts.length - 1).map((m) => (
-                        <button key={m.id} className="crumb-pop-item" onClick={() => { setMidOpen(false); m.onClick(); }}>
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </Fragment>
-            );
-          }
-          const isLast = i === visible.length - 1;
-          return (
-            <Fragment key={p.id}>
-              {sep}
-              {isLast ? (
-                <span className="crumb-current" title={p.label}>{p.label}</span>
-              ) : (
-                <button className="crumb-link" title={p.label} onClick={() => p.onClick()}>{p.label}</button>
-              )}
-            </Fragment>
-          );
-        })}
-      </>
+      <span className={`crumb-host${isOpen ? ' open' : ''}`}>
+        <button
+          className={crumb.current ? 'crumb-current' : 'crumb-link'}
+          title={crumb.current ? crumb.label : `打开 ${crumb.label}`}
+          onClick={crumb.onNavigate}
+        >{crumb.label}</button>
+        <button
+          className={`crumb-arrow${isOpen ? ' open' : ''}`}
+          title="展开下一级 / 同级"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => { placePop(e); setOpenCrumb(isOpen ? null : crumb.key); }}
+        ><ChevronRight size={12} /></button>
+        {isOpen && (
+          <div className="crumb-pop" style={popPos}>
+            <div className="crumb-pop-head">{crumb.peerTitle}</div>
+            {crumb.peers.length ? crumb.peers.map((peer) => (
+              <button
+                key={peer.id}
+                className={`crumb-pop-item${peer.id === crumb.activePeerId ? ' active' : ''}`}
+                onClick={() => { setOpenCrumb(null); peer.onSelect(); }}
+              >{peer.label}</button>
+            )) : <div className="crumb-pop-empty">暂无可切换项</div>}
+            {crumb.extra && <><div className="crumb-pop-sep" />{crumb.extra}</>}
+            {onCreateNote && (crumb.canNewNote || crumb.extra) && (
+              <>
+                <div className="crumb-pop-sep" />
+                <button className="crumb-pop-item" onClick={() => { setOpenCrumb(null); onCreateNote(crumb.newNoteParentId); }}>
+                  <Plus size={13} /> 新建笔记
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </span>
     );
+  };
+
+  const peerPage = (node: TreeNode): Peer => ({
+    id: node.id,
+    label: node.title || '未命名笔记',
+    onSelect: () => navigate(urls.page(node.id))
+  });
+  const levelFor = (node: TreeNode, next?: TreeNode) => next
+    ? { peers: siblingsOf(tree, next.id).map(peerPage), peerTitle: '同级笔记', activePeerId: next.id }
+    : { peers: childrenOf(tree, node.id).map(peerPage), peerTitle: '子页面' };
+  const toCrumb = (node: TreeNode, next?: TreeNode, current = false): Crumb => ({
+    key: node.id,
+    label: node.title || '未命名笔记',
+    current,
+    onNavigate: () => navigate(urls.page(node.id)),
+    canNewNote: true,
+    newNoteParentId: node.id,
+    ...levelFor(node, next)
+  });
+
+  const renderChain = (chain: TreeNode[]) => {
+    if (chain.length <= 3) {
+      return <>{chain.map((node, idx) => toCrumb(node, chain[idx + 1], idx === chain.length - 1)).map((c) => renderCrumb(c))}</>;
+    }
+    const last = chain[chain.length - 1];
+    const hidden = chain.slice(1, -1);
+    const ellipsis: Crumb = {
+      key: 'ellipsis',
+      label: '…',
+      onNavigate: () => navigate(urls.page(last.id)),
+      peerTitle: '上级路径',
+      peers: hidden.map(peerPage),
+      canNewNote: true,
+      newNoteParentId: hidden[0]?.parentPageId
+    };
+    return <>{[toCrumb(chain[0], hidden[0]), ellipsis, toCrumb(last, undefined, true)].map((c) => renderCrumb(c))}</>;
   };
 
   return (
@@ -131,37 +203,49 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
       <div className="kb-toolbar-inner">
         <div className="crumbs">
           {space && (
-            <div className="crumb-dropdown" ref={spDropRef}>
-              <button className="crumb-link" onClick={() => setSpaceDropdown((v) => !v)}>
-                {space.name} <ChevronDown size={11} />
-              </button>
-              {spaceDropdown && (
-                <div className="crumb-pop">
-                  <div className="crumb-pop-head">切换空间</div>
-                  {spaces.length ? spaces.map((sp) => (
-                    <button key={sp.id} className={`crumb-pop-item${sp.id === space.id ? ' active' : ''}`}
-                      onClick={() => { setSpaceDropdown(false); onSwitchSpace?.(sp.id); }}>
-                      {sp.name}
+            <>
+              <span className={`crumb-host crumb-root${openCrumb === 'spaces' ? ' open' : ''}`}>
+                <button
+                  className={`crumb-arrow${openCrumb === 'spaces' ? ' open' : ''}`}
+                  title="切换空间"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => { placePop(e); setOpenCrumb(openCrumb === 'spaces' ? null : 'spaces'); }}
+                ><ChevronRight size={12} /></button>
+                {openCrumb === 'spaces' && (
+                  <div className="crumb-pop" style={popPos}>
+                    <div className="crumb-pop-head">切换空间</div>
+                    {spaces.map((sp) => (
+                      <button
+                        key={sp.id}
+                        className={`crumb-pop-item${sp.id === space.id ? ' active' : ''}`}
+                        onClick={() => { setOpenCrumb(null); onSwitchSpace?.(sp.id); }}
+                      >{sp.name}</button>
+                    ))}
+                    <div className="crumb-pop-sep" />
+                    <button className="crumb-pop-item" onClick={() => { setOpenCrumb(null); onCreateSpace?.(); }}>
+                      <Plus size={13} /> 新建空间
                     </button>
-                  )) : <div className="crumb-pop-empty">这个知识库还没有空间</div>}
-                  <div className="crumb-pop-sep" />
-                  <button className="crumb-pop-item" onClick={() => { setSpaceDropdown(false); onCreateSpace?.(); }}>
-                    <Plus size={13} /> 新建空间
-                  </button>
-                  <button className="crumb-pop-item" onClick={() => { setSpaceDropdown(false); onOpenKbSettings?.(); }}>
-                    <Settings2 size={13} /> 知识库设置
-                  </button>
-                </div>
-              )}
-            </div>
+                    <button className="crumb-pop-item" onClick={() => { setOpenCrumb(null); onOpenKbSettings?.(); }}>
+                      <Settings2 size={13} /> 知识库设置
+                    </button>
+                  </div>
+                )}
+              </span>
+              {renderCrumb({
+                key: `space:${space.id}`,
+                label: space.name,
+                onNavigate: () => navigate(urls.spaceHome(space.workspaceId, space.id)),
+                peerTitle: '顶层笔记',
+                peers: crumbChain.length ? siblingsOf(tree, crumbChain[0].id).map(peerPage) : [],
+                activePeerId: crumbChain[0]?.id,
+                canNewNote: true
+              })}
+            </>
           )}
           {route === 'page' && pageId && crumbChain.length > 0 ? (
             renderChain(crumbChain)
           ) : route !== 'home' && crumbTail ? (
-            <>
-              <ChevronRight size={12} className="crumb-sep" />
-              <span className="crumb-current">{crumbTail}</span>
-            </>
+            <span className="crumb-current">{crumbTail}</span>
           ) : null}
         </div>
 

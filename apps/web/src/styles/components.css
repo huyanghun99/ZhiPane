@@ -103,6 +103,8 @@ input[type=checkbox]:focus, input[type=radio]:focus { box-shadow: 0 0 0 3px var(
 
 /* Public share page */
 .share-page { min-height: 100vh; background: var(--surface); color: var(--text); padding: 40px 16px; }
+.share-page pre { background: var(--code-bg); color: var(--code-text); border: 1px solid var(--code-border); border-radius: 10px; padding: 12px 14px; overflow-x: auto; }
+.share-page pre code { background: transparent; padding: 0; color: inherit; }
 .share-loading, .share-error { max-width: 720px; margin: 80px auto; text-align: center; color: var(--muted); }
 .share-error h2 { color: var(--text); margin-bottom: 10px; }
 .share-error a, .share-home { color: var(--primary); }

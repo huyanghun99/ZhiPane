@@ -99,6 +99,7 @@ export function ShellLayout({ me }: { me: User }) {
     });
   }, []);
   const [newPageOpen, setNewPageOpen] = useState(false);
+  const [newNoteParentId, setNewNoteParentId] = useState<string | null>(null);
   const [kbSettingsOpen, setKbSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
@@ -155,6 +156,7 @@ export function ShellLayout({ me }: { me: User }) {
       const t = getTemplate(templateId);
       return post<{ page: PageDetail }>('/api/pages', {
         spaceId: space.id,
+        parentPageId: newNoteParentId ?? undefined,
         title: t.title,
         contentJson: t.contentJson,
         textContent: extractText(t.contentJson)
@@ -203,7 +205,10 @@ export function ShellLayout({ me }: { me: User }) {
 
   const togglePalette = useCallback(() => setPaletteOpen((o) => !o), []);
   const toggleShortcuts = useCallback(() => setShortcutsOpen((o) => !o), []);
-  const openNewNote = useCallback(() => setNewPageOpen(true), []);
+  const openNewNote = useCallback((parentPageId?: string | null) => {
+    setNewNoteParentId(parentPageId ?? null);
+    setNewPageOpen(true);
+  }, []);
   useGlobalShortcuts({
     onPalette: togglePalette,
     onNewNote: openNewNote,
@@ -229,7 +234,7 @@ export function ShellLayout({ me }: { me: User }) {
   // P2-2: remember the last position (URL) per module — the state is declared
   // here; the recording effect + wrapped navigator are defined after `moduleKey`.
   const [modulePositions, setModulePositions] = useState<Record<string, string>>(() => loadModulePositions());
-  const onNewNote = useCallback(() => { if (space) setNewPageOpen(true); }, [space]);
+  const onNewNote = useCallback(() => { if (space) openNewNote(); }, [space, openNewNote]);
   const onRunSearch = useCallback((q: string) => navigate(urls.search(q, space?.id)), [navigate, space]);
   const onPickWorkspace = useCallback(
     async (w: Workspace) => {
@@ -570,6 +575,7 @@ export function ShellLayout({ me }: { me: User }) {
                 tree={treeData?.tree ?? []}
                 onSwitchSpace={(spId) => { const sp = spaces?.find((s) => s.id === spId); if (sp) onPickSpace(sp); }}
                 onCreateSpace={onCreateSpace}
+                onCreateNote={openNewNote}
                 onOpenKbSettings={() => setKbSettingsOpen(true)}
                 fullWidth={fullWidth}
                 onToggleFullWidth={toggleFullWidth}

@@ -24,13 +24,12 @@ const CodeBlockView = memo(function CodeBlockView({ node, updateAttributes }: No
 
   return (
     <NodeViewWrapper className="code-block-frame" data-drag-handle>
-      <div className="code-block-bar" contentEditable={false} style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between', padding: '4px 8px', borderBottom: '1px solid var(--border, #2a2f3a)' }}>
+      <div className="code-block-bar" contentEditable={false}>
         <select
           className="code-lang"
           value={lang}
           onMouseDown={(e) => e.preventDefault()}
           onChange={(e) => updateAttributes({ language: e.target.value })}
-          style={{ background: 'transparent', border: 'none', color: 'inherit', fontSize: 12, cursor: 'pointer' }}
         >
           {LANGS.map((l) => <option key={l} value={l}>{l}</option>)}
         </select>
@@ -39,12 +38,11 @@ const CodeBlockView = memo(function CodeBlockView({ node, updateAttributes }: No
           className="code-copy"
           onMouseDown={(e) => e.preventDefault()}
           onClick={copy}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: 12 }}
         >
           {copied ? <><Check size={13} /> 已复制</> : <><Copy size={13} /> 复制</>}
         </button>
       </div>
-      <pre style={{ margin: 0, padding: '10px 12px', overflow: 'auto' }}>
+      <pre>
         <NodeViewContent as="code" className={`language-${lang}`} />
       </pre>
     </NodeViewWrapper>

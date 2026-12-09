@@ -3,7 +3,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { env } from '../env';
-import { markdownToProseMirror } from '../utils/markdown';
+import { docToPlainText, markdownToProseMirror } from '../utils/markdown';
 import { ragSessions } from '@zhipane/db';
 import { writeBackAnswer, lintWiki } from '../services/wiki-curation.service';
 import { hybridSearch } from '../services/search.service';
@@ -389,7 +389,7 @@ export const TOOLS: ToolDef[] = [
       const { page } = await createPage(user(c), {
         spaceId: v.spaceId, title: v.title,
         contentJson,
-        textContent: v.blocks ? blocksText(v.blocks) : v.markdown ? v.markdown : undefined,
+        textContent: v.blocks ? blocksText(v.blocks) : v.markdown ? docToPlainText(contentJson as { content: Record<string, unknown>[] }) : undefined,
         parentPageId: v.parentPageId ?? null
       } as never);
       return { page };

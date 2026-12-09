@@ -34,6 +34,11 @@
 
   /* Dark-aware tints for theme-independent accents */
   --mark-bg: color-mix(in srgb, var(--warn) 45%, var(--surface-2));
+  /* Code blocks: lighter than the canvas so they read as panels, not holes. */
+  --code-bg: #1c2839;
+  --code-header-bg: #223047;
+  --code-text: #dce6f2;
+  --code-border: #2f4056;
   /* Chat user bubble needs a softer green tint than --primary-soft in dark. */
   --chat-user-bg: color-mix(in srgb, var(--primary) 16%, var(--surface));
 
@@ -71,6 +76,10 @@
     --warn: #fbbf24;
     --info: #60a5fa;
     --mark-bg: color-mix(in srgb, var(--warn) 45%, var(--surface-2));
+    --code-bg: #1c2839;
+    --code-header-bg: #223047;
+    --code-text: #dce6f2;
+    --code-border: #2f4056;
     /* Keep in sync with the [data-theme="dark"] block above. */
     --chat-user-bg: color-mix(in srgb, var(--primary) 16%, var(--surface));
 

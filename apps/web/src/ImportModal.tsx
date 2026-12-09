@@ -20,7 +20,7 @@ export function ImportModal({
       workspaceId, spaceId, title: title.trim() || '导入的笔记', content
     }),
     onSuccess: (res) => {
-      qc.invalidateQueries({ queryKey: ['pages', spaceId] });
+      qc.invalidateQueries({ queryKey: ['page-tree', spaceId] });
       onImported(res.page.id);
       onClose();
     }

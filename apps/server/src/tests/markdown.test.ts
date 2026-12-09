@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { markdownToProseMirror } from '../utils/markdown';
+import { docToPlainText, markdownToProseMirror } from '../utils/markdown';
 
 describe('markdownToProseMirror', () => {
   it('converts GFM tables into editor table nodes', () => {
@@ -33,5 +33,39 @@ describe('markdownToProseMirror', () => {
     const doc = markdownToProseMirror('第一段\n继续\n\n> 引用内容');
     expect(doc.content.map((n: any) => n.type)).toEqual(['paragraph', 'blockquote']);
     expect((doc.content[0] as any).content[0].text).toBe('第一段\n继续');
+  });
+
+  it('parses inline bold / italic / code / link into ProseMirror marks', () => {
+    const doc = markdownToProseMirror('这是 **加粗** 与 *斜体* 和 `代码`，见 [文档](https://example.com)。');
+    const p = doc.content[0] as any;
+    expect(p.content.map((n: any) => n.text).join('')).toBe('这是 加粗 与 斜体 和 代码，见 文档。');
+    expect(p.content.find((n: any) => n.marks?.some((m: any) => m.type === 'bold'))?.text).toBe('加粗');
+    expect(p.content.find((n: any) => n.marks?.some((m: any) => m.type === 'italic'))?.text).toBe('斜体');
+    expect(p.content.find((n: any) => n.marks?.some((m: any) => m.type === 'code'))?.text).toBe('代码');
+    expect(p.content.find((n: any) => n.marks?.some((m: any) => m.type === 'link'))?.marks[0].attrs.href).toBe('https://example.com');
+  });
+
+  it('parses inline marks inside headings, list items and table cells', () => {
+    const doc = markdownToProseMirror([
+      '## 标题 **加粗**',
+      '',
+      '- 项目 **加粗**',
+      '',
+      '| 列A | 列B |',
+      '| --- | --- |',
+      '| *斜体* | 普通 |'
+    ].join('\n'));
+    const heading = doc.content[0] as any;
+    expect(heading.content.find((n: any) => n.marks?.some((m: any) => m.type === 'bold'))?.text).toBe('加粗');
+    const item = (doc.content[1] as any).content[0].content[0];
+    expect(item.content.find((n: any) => n.marks?.some((m: any) => m.type === 'bold'))?.text).toBe('加粗');
+    const cellText = (doc.content[2] as any).content[1].content[0].content[0].content[0];
+    expect(cellText.marks[0].type).toBe('italic');
+    expect(cellText.text).toBe('斜体');
+  });
+
+  it('extracts plain text without Markdown markers', () => {
+    const doc = markdownToProseMirror('# 标题\n\n**加粗** 文本');
+    expect(docToPlainText(doc)).toBe('标题\n\n加粗 文本');
   });
 });

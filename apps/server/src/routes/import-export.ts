@@ -8,19 +8,27 @@ import { pages } from '@zhipane/db';
 import { canViewPage, canViewSpace, canEditSpace } from '../services/permission.service';
 import { enqueueJob } from '../services/job-runner';
 import { tokenizeChineseFriendly } from '../utils/text';
-import { markdownToProseMirror } from '../utils/markdown';
+import { docToPlainText, markdownToProseMirror } from '../utils/markdown';
 
 export const importExportRoutes = new Hono<AppEnv>();
 importExportRoutes.use('*', authMiddleware);
 
-function nodeText(node: any): string {
-  if (!node) return '';
-  if (typeof node.text === 'string') return node.text;
-  return (node.content ?? []).map(nodeText).join('');
+/** Serialize a ProseMirror inline node back to Markdown, preserving marks. */
+function nodeToMarkdown(node: any): string {
+  let text = typeof node?.text === 'string'
+    ? node.text
+    : ((node?.content ?? []) as unknown[]).map(nodeToMarkdown).join('');
+  for (const mark of ((node?.marks ?? []) as Array<{ type: string; attrs?: { href?: string } }>)) {
+    if (mark.type === 'bold') text = `**${text}**`;
+    else if (mark.type === 'italic') text = `*${text}*`;
+    else if (mark.type === 'code') text = `\`${text}\``;
+    else if (mark.type === 'link') text = `[${text}](${mark.attrs?.href ?? ''})`;
+  }
+  return text;
 }
 
 function tableRowMarkdown(row: any): string {
-  return `| ${(row?.content ?? []).map((cell: unknown) => nodeText(cell).replace(/\|/g, '\\|')).join(' | ')} |`;
+  return `| ${(row?.content ?? []).map((cell: unknown) => nodeToMarkdown(cell).replace(/\|/g, '\\|')).join(' | ')} |`;
 }
 
 function docToMarkdown(title: string, contentJson: unknown, textContent: string): string {
@@ -29,7 +37,7 @@ function docToMarkdown(title: string, contentJson: unknown, textContent: string)
     const doc = contentJson as { content?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }> };
     for (const block of doc.content ?? []) {
       if (block.type === 'heading') {
-        lines.push(`## ${(block.content ?? []).map((n) => n.text ?? '').join('')}`, '');
+        lines.push(`## ${(block.content ?? []).map(nodeToMarkdown).join('')}`, '');
       } else if (block.type === 'codeBlock') {
         lines.push('```', (block.content ?? []).map((n) => n.text ?? '').join(''), '```', '');
       } else if (block.type === 'table') {
@@ -42,7 +50,7 @@ function docToMarkdown(title: string, contentJson: unknown, textContent: string)
           lines.push('');
         }
       } else {
-        const text = (block.content ?? []).map((n) => n.text ?? '').join('');
+        const text = (block.content ?? []).map(nodeToMarkdown).join('');
         if (text) lines.push(text, '');
       }
     }
@@ -78,10 +86,12 @@ importExportRoutes.post('/import/markdown', zValidator('json', importMarkdownSch
   const user = c.get('user');
   const input = c.req.valid('json');
   if (!(await canEditSpace(user.id, input.spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  const contentJson = markdownToProseMirror(input.content);
+  const textContent = docToPlainText(contentJson);
   const [page] = await db.insert(pages).values({
     workspaceId: input.workspaceId, spaceId: input.spaceId, title: input.title,
-    contentJson: markdownToProseMirror(input.content),
-    textContent: input.content, ftsTokens: tokenizeChineseFriendly(`${input.title}\n${input.content}`),
+    contentJson,
+    textContent, ftsTokens: tokenizeChineseFriendly(`${input.title}\n${textContent}`),
     createdById: user.id, updatedById: user.id, llmDirtyReason: 'import'
   }).returning();
   await enqueueJob({ workspaceId: page.workspaceId, spaceId: page.spaceId, entityType: 'page', entityId: page.id, type: 'page.process_llm', runAfterSeconds: 30 });

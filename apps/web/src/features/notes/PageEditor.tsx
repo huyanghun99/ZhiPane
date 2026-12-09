@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RotateCw } from 'lucide-react';
-import { api, post, put, updatePageIcon, archivePage } from '../../api';
+import { api, post, put, archivePage } from '../../api';
 import { ApiError } from '../../api';
 import { ImportModal } from '../../ImportModal';
 import { ShareModal } from '../../ShareModal';
@@ -13,7 +13,6 @@ import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import { useFavorites } from '../../hooks/useFavorites';
 import { useEditorStatus, type SaveState } from '../shell/editorStatus';
-import { PageIconPicker } from '../../components/PageIconPicker';
 import { useDeletePage } from './useDeletePage';
 import { loadDraft, saveDraft, clearDraft, draftEquals, type LocalDraft } from '../../editor/draft';
 import { consumePendingScroll, scrollEditorToText } from '../../editor/scrollTo';
@@ -55,11 +54,6 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   });
   const page = data?.page ?? null;
 
-  const [pageIcon, setPageIcon] = useState<string>(page?.icon ?? '');
-  const [iconAnchor, setIconAnchor] = useState<{ x: number; y: number } | null>(null);
-
-  // Keep the local icon in sync with server data (e.g. changed from the tree).
-  useEffect(() => { setPageIcon(page?.icon ?? ''); }, [page?.id, page?.icon]);
   const [title, setTitle] = useState('');
   const [doc, setDoc] = useState<PMNode>(emptyDoc);
   const [seed, setSeed] = useState<PMNode>(emptyDoc);
@@ -471,38 +465,6 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
       {/* Version / LLM status / save / favourite now live in the always-mounted
           KbToolbar, so switching pages no longer makes these controls jump. */}
       <div className="page-title-row">
-        <button
-          className="page-icon-btn"
-          title="选择页面图标"
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setIconAnchor((prev) => prev ? null : { x: r.left, y: r.bottom + 4 });
-          }}
-        >
-          {pageIcon || '📄'}
-        </button>
-        {iconAnchor && (
-          <PageIconPicker
-            anchor={iconAnchor}
-            current={pageIcon}
-            onClose={() => setIconAnchor(null)}
-            onPick={(icon) => {
-              const next = icon ?? '';
-              setIconAnchor(null);
-              // Persist the icon on its own lightweight path. Do NOT mark the
-              // document dirty: a full content save would bump contentVersion
-              // and updatedAt, which reorders the page tree.
-              updatePageIcon(page.id, next || null)
-                .then(async () => {
-                  setPageIcon(next);
-                  await qc.invalidateQueries({ queryKey: ['page-tree', space.id] });
-                  qc.setQueryData(['page-detail', page.id], (old: { page: PageDetail } | undefined) =>
-                    old ? { ...old, page: { ...old.page, icon: next || null } } : old);
-                })
-                .catch((e: Error) => toast.error(`图标保存失败：${e.message}`));
-            }}
-          />
-        )}
         <input
           className="title-input"
           value={title}

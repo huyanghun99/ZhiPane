@@ -4,8 +4,49 @@ function textNode(text: string): PMNode {
   return { type: 'text', text };
 }
 
+/**
+ * Inline Markdown → ProseMirror text nodes with marks. Block-level syntax is
+ * handled by markdownToProseMirror; this keeps markers out of stored text.
+ */
+const INLINE_RE = /(\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_|`[^`\n]+`|\[[^\]\n]+\]\([^)\n]+\))/g;
+
+export function inlineNodes(text: string): PMNode[] {
+  const out: PMNode[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  INLINE_RE.lastIndex = 0;
+  while ((match = INLINE_RE.exec(text)) !== null) {
+    if (match.index > last) out.push(textNode(text.slice(last, match.index)));
+    const token = match[0];
+    if (token.startsWith('**') || token.startsWith('__')) {
+      out.push({ type: 'text', text: token.slice(2, -2), marks: [{ type: 'bold' }] });
+    } else if (token.startsWith('`')) {
+      out.push({ type: 'text', text: token.slice(1, -1), marks: [{ type: 'code' }] });
+    } else if (token.startsWith('[')) {
+      const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+      if (link) out.push({ type: 'text', text: link[1], marks: [{ type: 'link', attrs: { href: link[2] } }] });
+      else out.push(textNode(token));
+    } else {
+      out.push({ type: 'text', text: token.slice(1, -1), marks: [{ type: 'italic' }] });
+    }
+    last = match.index + token.length;
+  }
+  if (last < text.length) out.push(textNode(text.slice(last)));
+  return out;
+}
+
+/** Plain text extracted from a ProseMirror doc, free of Markdown markers. */
+export function docToPlainText(doc: { content: PMNode[] }): string {
+  const collect = (node: PMNode): string => {
+    if (typeof node.text === 'string') return node.text;
+    return ((node.content as PMNode[] | undefined) ?? []).map(collect).join('');
+  };
+  return doc.content.map(collect).filter(Boolean).join('\n\n');
+}
+
 function paragraph(text = ''): PMNode {
-  return text ? { type: 'paragraph', content: [textNode(text)] } : { type: 'paragraph' };
+  const content = inlineNodes(text);
+  return content.length ? { type: 'paragraph', content } : { type: 'paragraph' };
 }
 
 function cell(text: string, header: boolean): PMNode {
@@ -69,7 +110,7 @@ export function markdownToProseMirror(markdown: string): { type: 'doc'; content:
       content.push({
         type: 'heading',
         attrs: { level: heading[1].length },
-        content: [textNode(heading[2].trim())]
+        content: inlineNodes(heading[2].trim())
       });
       i++;
       continue;

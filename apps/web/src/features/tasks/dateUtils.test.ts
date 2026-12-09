@@ -127,7 +127,7 @@ describe('date helpers used by the recurrence / calendar views', () => {
 
 describe('task status / priority contracts', () => {
   it('GTD_COLUMNS covers every TaskStatus exactly once', () => {
-    const all: TaskStatus[] = ['inbox', 'today', 'next', 'waiting', 'someday', 'done', 'scheduled'];
+    const all: TaskStatus[] = ['inbox', 'today', 'next', 'waiting', 'someday', 'done', 'scheduled', 'cancelled'];
     const keys = GTD_COLUMNS.map((c) => c.key);
     expect(new Set(keys).size).toBe(keys.length);
     expect([...keys].sort()).toEqual([...all].sort());

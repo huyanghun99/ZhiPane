@@ -13,11 +13,6 @@ import {
 
 const DEFAULT_ENGINE: SearchEngine = { id: '', workspaceId: '', name: 'Bing', urlTemplate: 'https://cn.bing.com/search?q=%s', isDefault: true };
 
-function faviconUrl(url: string): string {
-  try { return `https://icons.duckduckgo.com/ip3/${new URL(url).hostname}.ico`; }
-  catch { return ''; }
-}
-
 /** Isolated clock — owns its own 1s tick so the whole nav tree doesn't
  *  re-render every second just to refresh the time display. */
 function NavClock() {
@@ -320,10 +315,7 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
                     {editMode && (
                       <button className="nav-card-del" title="删除网址" onClick={(e) => { e.stopPropagation(); dialog.confirm({ title: '删除链接', message: '删除该链接？', danger: true }).then((ok) => { if (ok) deleteLinkMut.mutate(link.id); }); }}><X size={13} /></button>
                     )}
-                    <div className="nav-text-icon">
-                      <img src={faviconUrl(link.url)} alt="" onError={(e) => e.currentTarget.remove()} />
-                      <span>{link.iconChar || firstChar(link.name)}</span>
-                    </div>
+                    <div className="nav-text-icon">{link.iconChar || firstChar(link.name)}</div>
                     <span>{link.name}</span>
                   </div>
                 ))}

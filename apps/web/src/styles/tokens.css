@@ -33,6 +33,12 @@
   --graph-topic: #b07cff;  /* knowledge-graph topic nodes */
   --mark-bg: #fde68a;      /* search-result <mark> highlight */
 
+  /* ------- Code blocks (theme-aware) ------- */
+  --code-bg: #f1f5f9;        /* slate-100 — soft, readable on light canvas */
+  --code-header-bg: #e7edf5; /* slightly deeper strip for language / copy row */
+  --code-text: #1e293b;      /* slate-800 */
+  --code-border: #d7e0ea;
+
   /* ------- Spacing (4px steps) ------- */
   --space-1: 4px;
   --space-2: 8px;

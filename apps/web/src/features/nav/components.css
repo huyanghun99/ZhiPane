@@ -101,10 +101,7 @@
   transition: background 0.15s;
 }
 .nav-card:hover .nav-text-icon { background: color-mix(in srgb, var(--primary) 28%, var(--surface)); }
-.nav-text-icon img { width: 32px; height: 32px; object-fit: contain; }
-.nav-text-icon img + span { display: none; }
-.nav-text-icon img[src=""] { display: none; }
-.nav-text-icon img[src=""] + span { display: inline; }
+
 .nav-engine-btn.is-active { color: var(--primary); background: var(--primary-soft); }
 .nav-engine-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 160px; overflow-y: auto; }
 .nav-engine-row { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); }

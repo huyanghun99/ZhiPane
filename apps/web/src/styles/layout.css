@@ -778,17 +778,6 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: 9px; }
 /* ===== F6: page icon picker ===== */
 .page-title-row { display: flex; align-items: center; gap: 8px; padding: 4px 40px 14px; }
 .page-title-row .title-input { padding: 0; }
-.page-icon-btn {
-  width: 40px; height: 40px; flex-shrink: 0;
-  border: 1px solid var(--border); border-radius: 8px;
-  background: var(--surface); cursor: pointer;
-  font-size: 22px; display: flex; align-items: center; justify-content: center;
-  transition: border-color var(--duration-fast) var(--ease-out);
-}
-.page-icon-btn:hover { border-color: var(--primary); }
-/* Phase 2: page header emoji is hidden by default and fades in on hover. */
-.page-title-row .page-icon-btn { opacity: 0; transition: opacity var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out); }
-.page-title-row:hover .page-icon-btn { opacity: 1; }
 /* Pointer-anchored picker: position:fixed is set inline from the click coords,
    so it never depends on a positioned ancestor (the old top:100% fell to the
    bottom of the viewport because .page-editor / .center are static). */
@@ -824,7 +813,7 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: 9px; }
 /* ===== F9: breadcrumb dropdown ===== */
 .crumb-dropdown { position: relative; display: inline-flex; align-items: center; }
 .crumb-pop {
-  position: absolute; top: 100%; left: 0; margin-top: 4px;
+  position: fixed;
   background: var(--surface); border: 1px solid var(--border);
   border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.15);
   padding: 4px; z-index: 100; min-width: 180px; max-height: 320px; overflow-y: auto;
@@ -840,6 +829,27 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: 9px; }
 .crumb-pop-sep { height: 1px; background: var(--border); margin: 4px 0; }
 .crumb-pop-head { font-size: 11px; font-weight: 600; color: var(--muted); padding: 4px 10px 6px; letter-spacing: .04em; }
 .crumb-pop-empty { font-size: 12px; color: var(--muted); padding: 8px 10px; }
+
+/* Windows-Explorer style crumbs: label navigates, chevron opens peers. */
+.crumb-host { display: inline-flex; align-items: center; flex-shrink: 0; }
+.crumb-host > .crumb-link,
+.crumb-host > .crumb-current {
+  border: 0; background: transparent; cursor: pointer;
+  padding: 3px 2px; border-radius: 6px;
+  font-family: inherit;
+}
+.crumb-host > .crumb-link:hover,
+.crumb-host > .crumb-current:hover { background: var(--surface-2); color: var(--text); }
+.crumb-host.open > .crumb-link,
+.crumb-host.open > .crumb-current { color: var(--primary); }
+.crumb-arrow {
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; padding: 2px 3px; border-radius: 5px;
+  color: color-mix(in srgb, var(--muted) 70%, transparent); cursor: pointer;
+}
+.crumb-arrow:hover { background: var(--surface-2); color: var(--text-2); }
+.crumb-arrow svg { transition: transform var(--duration-fast) var(--ease-out); }
+.crumb-arrow.open svg { transform: rotate(90deg); color: var(--primary); }
 .ws-settings-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 10px; flex-shrink: 0; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 500; white-space: nowrap; }
 .ws-settings-btn:hover { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
 
