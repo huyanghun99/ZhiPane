@@ -34,7 +34,7 @@ type Item =
  * to a page from its body text.
  */
 export function CommandPalette({
-  open, onClose, tree, onSelectPage, onNavigate, onNewNote, onRunSearch, workspaceId, spaceId, onOpenTask
+  open, onClose, tree, onSelectPage, onNavigate, onNewNote, onRunSearch, workspaceId, spaceId, onOpenTask, initialQuery = ''
 }: {
   open: boolean;
   onClose: () => void;
@@ -46,6 +46,8 @@ export function CommandPalette({
   workspaceId: string;
   spaceId?: string | null;
   onOpenTask?: (id: string) => void;
+  /** Pre-fill from another surface (e.g. the nav page's ⌘K button). */
+  initialQuery?: string;
 }) {
   const [q, setQ] = useState('');
   const [active, setActive] = useState(0);
@@ -54,8 +56,8 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (open) { setQ(''); setActive(0); setContentHits([]); setCrossHits([]); setTimeout(() => inputRef.current?.focus(), 20); }
-  }, [open]);
+    if (open) { setQ(initialQuery); setActive(0); setContentHits([]); setCrossHits([]); setTimeout(() => inputRef.current?.focus(), 20); }
+  }, [open, initialQuery]);
 
   const flat = useMemo(() => flatten(tree), [tree]);
 

@@ -1,200 +1,239 @@
-/* Navigation view — token-driven glassmorphism.
-   All colors derive from theme tokens so the view looks native in BOTH
-   light and dark modes (previously hardcoded dark glass values made the
-   whole page render as a dark island inside the light theme). */
+/* Navigation view — same quiet surface language as the rest of the workbench.
+   No neon glass, no green wash: cards differ from the canvas by a hairline
+   border and a very small surface step, exactly like HomeView cards. */
+
 .nav-view {
   height: 100%;
   overflow-y: auto;
-  padding: var(--space-6) var(--space-4) 100px;
+  padding: var(--space-6) var(--space-5) 96px;
   display: flex;
   flex-direction: column;
   align-items: center;
   background: var(--bg);
 }
 
-.nav-header { text-align: center; margin-bottom: var(--space-2); width: 100%; }
-.nav-clock {
-  font-size: var(--text-2xl); font-weight: 700; color: var(--text);
-  letter-spacing: -0.5px; line-height: 1.2;
+.nav-header { width: 100%; max-width: 1200px; margin-bottom: var(--space-5); }
+.nav-title {
+  font-size: var(--text-xl); line-height: var(--leading-xl);
+  letter-spacing: var(--tracking-xl); font-weight: 700; color: var(--text);
 }
-.nav-date { color: var(--muted); font-size: 0.95rem; opacity: 0.85; margin-bottom: var(--space-3); }
+.nav-subtitle { margin-top: 3px; color: var(--muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
 
 .nav-searchwrap {
   width: 100%; max-width: 600px; position: relative; margin: 0 auto var(--space-6);
-  display: flex; align-items: center;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
 }
-.nav-search-icon { position: absolute; left: 20px; color: var(--muted); width: 20px; pointer-events: none; }
+.nav-search-icon { position: absolute; left: 14px; color: var(--muted); width: 18px; pointer-events: none; }
 .nav-search {
-  flex: 1; padding: 12px 52px 12px 50px; border-radius: 12px;
-  border: 1px solid var(--border); background: var(--surface);
-  font-size: 1rem; outline: none; color: var(--text);
+  flex: 1 1 320px; min-width: 0;
+  padding: 11px 14px 11px 42px; border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong); background: var(--surface);
+  font-size: var(--text-base); outline: none; color: var(--text);
+  transition: border-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
 }
-.nav-search:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
+.nav-search::placeholder { color: var(--muted); }
+.nav-search:focus { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); box-shadow: var(--focus-ring); }
+.nav-global-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  height: 36px; padding: 0 9px; border-radius: var(--radius-md);
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  font-size: var(--text-sm); cursor: pointer;
+}
+.nav-global-btn:hover { background: var(--surface-2); color: var(--text); }
+.nav-global-btn kbd {
+  font-family: var(--font-mono); font-size: 10px; color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 1px 5px;
+}
 .nav-engine-btn {
-  position: absolute; right: 10px; width: 34px; height: 34px; border-radius: 8px;
-  border: none; background: transparent; color: var(--muted); cursor: pointer; display: flex; align-items: center; justify-content: center;
+  position: absolute; right: 8px; top: 5px; width: 26px; height: 26px; border-radius: var(--radius-sm);
+  border: none; background: transparent; color: var(--muted); cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
 }
-.nav-engine-btn:hover { color: var(--primary); background: var(--surface-2); }
+.nav-engine-btn:first-of-type { right: 36px; }
+.nav-engine-btn:hover { color: var(--text); background: var(--surface-2); }
+.nav-engine-btn.is-active { color: var(--primary); background: var(--primary-soft); }
 
-.nav-container { width: 100%; max-width: 1200px; }
+.nav-container { width: 100%; max-width: 1200px; display: flex; flex-direction: column; gap: var(--space-6); }
 .nav-empty { text-align: center; color: var(--muted); padding: var(--space-8); display: flex; flex-direction: column; gap: var(--space-3); align-items: center; }
 .nav-loading { color: var(--muted); text-align: center; padding: var(--space-8); }
 
-.nav-group { margin-bottom: var(--space-6); border-radius: 16px; transition: transform 0.2s; }
-.nav-group.drag-over { background: color-mix(in srgb, var(--primary) 6%, transparent); border: 2px dashed var(--primary); }
-.nav-group-head { display: flex; align-items: center; margin-bottom: var(--space-3); padding-left: 5px; }
+.nav-group { border-radius: var(--radius-lg); transition: background var(--duration-fast) var(--ease-out); }
+.nav-group.drag-over { background: color-mix(in srgb, var(--primary) 5%, transparent); }
+.nav-group.dragging { opacity: .55; }
+.nav-group-head { display: flex; align-items: center; gap: 4px; margin-bottom: var(--space-3); padding: 3px 4px; border-radius: var(--radius-md); }
+.nav-group-head:hover { background: var(--surface-2); }
+.nav-grip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; flex-shrink: 0; padding: 0;
+  border: 0; background: transparent; color: var(--muted);
+  opacity: 0; cursor: grab; border-radius: var(--radius-sm);
+  transition: opacity var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.nav-group-head:hover .nav-grip, .nav-group-head:focus-within .nav-grip { opacity: 1; }
+.nav-grip:active { cursor: grabbing; }
+.nav-grip:hover { color: var(--text); background: var(--surface-3); }
 .nav-group-title {
-  font-size: 0.85rem; font-weight: 600; color: var(--muted);
+  font-size: var(--text-sm); font-weight: 600; color: var(--muted);
   padding: 0; border: none; background: none;
 }
-/* Edit mode: group header becomes a clearly editable surface, with a compact
-   action group pinned to its right edge (no solid red blobs). */
-.nav-group-actions { margin-left: auto; display: none; gap: 6px; }
-.nav-view.edit .nav-group-actions { display: flex; }
-.nav-view .nav-group-head { cursor: default; padding: 4px 8px; border-radius: 10px; }
-.nav-view.edit .nav-group-head {
-  cursor: grab; padding: 5px 8px 5px 10px;
-  background: color-mix(in srgb, var(--primary) 5%, var(--surface));
-  border: 1px dashed color-mix(in srgb, var(--primary) 35%, var(--border));
+.nav-group-actions {
+  margin-left: auto; display: flex; gap: 2px;
+  opacity: 0; transition: opacity var(--duration-fast) var(--ease-out);
 }
-.nav-view.edit .nav-group-title { color: var(--text); font-size: 0.9rem; }
-
-/* Labelled capsules: two bare 12px icons were indistinguishable. Explicit
-   padding:0 is essential — the global button padding would crush the icons. */
-.nav-mini {
-  padding: 0 9px; height: 26px; gap: 5px; font-size: 12px; font-weight: 500;
-  border: 1px solid var(--border); border-radius: 7px; cursor: pointer;
-  display: inline-flex; align-items: center; justify-content: center;
-  color: var(--text-2); background: var(--surface); white-space: nowrap;
-  transition: background .15s, color .15s, border-color .15s;
+.nav-group-head:hover .nav-group-actions,
+.nav-group-head:focus-within .nav-group-actions { opacity: 1; }
+.nav-icon-btn {
+  width: 24px; height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--muted); border-radius: var(--radius-sm); cursor: pointer;
 }
-.nav-mini svg { flex-shrink: 0; }
-.nav-mini:hover { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
-.nav-mini.danger { background: var(--surface); color: var(--text-2); }
-.nav-mini.danger:hover { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); border-color: var(--danger); color: var(--danger); }
+.nav-icon-btn:hover { background: var(--surface-3); color: var(--text); }
+.nav-icon-btn.danger:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
 
-.nav-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 16px; min-height: 100px; padding: 4px; }
-
-/* Bookmark tiles get a soft brand tint by default instead of flat grey;
-   hover deepens the tint. color-mix() keeps light/dark parity automatic. */
+/* dnd-kit handles the visual displacement; CSS only supplies the resting
+   material so the lifted card reads as a real object, not a screenshot. */
+.nav-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; min-height: 100px; padding: 4px; align-items: stretch; }
 .nav-card {
-  aspect-ratio: 1/1;
-  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--primary) 18%, var(--border)); border-radius: 16px;
+  aspect-ratio: 1 / 1;
+  background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  text-decoration: none; cursor: pointer;
-  transition: background 0.15s, transform 0.15s, border-color 0.15s, box-shadow 0.15s;
-  position: relative; padding: 10px; user-select: none;
+  text-decoration: none; color: var(--text);
+  transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+  position: relative; padding: 10px 12px; user-select: none; cursor: pointer;
 }
 .nav-card:hover {
-  background: color-mix(in srgb, var(--primary) 20%, var(--surface));
-  border-color: var(--primary);
+  background: var(--surface);
+  border-color: var(--border-strong);
   box-shadow: var(--shadow-md);
   transform: translateY(-2px);
 }
-.nav-text-icon {
-  width: 48px; height: 48px;
-  background: color-mix(in srgb, var(--primary) 14%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--primary) 22%, var(--border));
-  border-radius: 12px; display: flex; align-items: center; justify-content: center;
-  font-size: 1.6rem; font-weight: 700; color: var(--primary); margin-bottom: 10px;
-  transition: background 0.15s;
+.nav-card.dragging { opacity: .35; }
+.nav-card-overlay {
+  width: 104px; aspect-ratio: 1 / 1; cursor: grabbing;
+  box-shadow: var(--shadow-pop); border-color: var(--primary);
+  transform: rotate(-1.5deg);
 }
-.nav-card:hover .nav-text-icon { background: color-mix(in srgb, var(--primary) 28%, var(--surface)); }
+.nav-group-overlay {
+  padding: 8px 14px; border-radius: var(--radius-md); background: var(--surface);
+  border: 1px solid var(--primary); box-shadow: var(--shadow-pop);
+  font-size: var(--text-sm); font-weight: 600; color: var(--text); cursor: grabbing;
+}
+.nav-card-grip {
+  position: absolute; top: 6px; left: 6px; width: 20px; height: 20px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted);
+  opacity: 0; cursor: grab; z-index: 2;
+  transition: opacity var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.nav-card:hover .nav-card-grip, .nav-card:focus-within .nav-card-grip { opacity: .8; }
+.nav-card-grip:hover { color: var(--text); background: var(--surface-2); }
+.nav-card-grip:active { cursor: grabbing; }
+.nav-card-menu-btn {
+  position: absolute; top: 6px; right: 6px; width: 22px; height: 20px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted);
+  opacity: 0; z-index: 2; cursor: pointer;
+  transition: opacity var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.nav-card:hover .nav-card-menu-btn, .nav-card:focus-within .nav-card-menu-btn { opacity: .85; }
+.nav-card-menu-btn:hover { color: var(--text); background: var(--surface-2); }
+.nav-card-menu {
+  position: absolute; top: 28px; right: 4px; z-index: 10;
+  min-width: 112px; padding: 4px;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-pop), var(--surface-inset);
+  display: flex; flex-direction: column; gap: 1px;
+  animation: overlayIn var(--duration-enter) var(--ease-out); transform-origin: top right;
+}
+.nav-card-menu button {
+  justify-content: flex-start; gap: 7px; border: 0; background: transparent;
+  color: var(--text-2); padding: 6px 8px; border-radius: var(--radius-sm);
+  font-size: var(--text-sm); text-align: left; white-space: nowrap;
+}
+.nav-card-menu button:hover { background: var(--surface-2); color: var(--text); }
+.nav-card-menu button.danger { color: var(--danger); }
+.nav-card-menu button.danger:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.nav-text-icon {
+  width: 44px; height: 44px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center;
+  font-size: var(--text-xl); font-weight: 600; color: var(--text-2); margin-bottom: 9px;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.nav-card:hover .nav-text-icon { background: var(--surface-3); color: var(--text); }
+.nav-card span.nav-card-name { font-size: var(--text-sm); color: var(--text-2); font-weight: 500; width: 100%; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav-card:hover span.nav-card-name { color: var(--text); }
 
-.nav-engine-btn.is-active { color: var(--primary); background: var(--primary-soft); }
+.nav-card.nav-add {
+  border: 1px dashed var(--border-strong); background: transparent; box-shadow: none; color: var(--muted);
+}
+.nav-card.nav-add:hover { border-color: var(--primary); color: var(--primary); background: transparent; }
+.nav-card.nav-add .nav-text-icon { background: transparent; border-color: transparent; color: var(--muted); }
+.nav-card.nav-add:hover .nav-text-icon { color: var(--primary); background: transparent; }
+
 .nav-engine-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 160px; overflow-y: auto; }
 .nav-engine-row { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); }
 .nav-engine-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-card span { font-size: 0.85rem; color: var(--text); font-weight: 500; width: 100%; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nav-card:hover span { color: var(--primary); }
 
-.nav-view.edit .nav-card { cursor: grab; }
-.nav-view.edit .nav-card:active { cursor: grabbing; }
-.nav-card.dragging { opacity: 0.4; transform: scale(0.9); border: 1px dashed var(--primary); }
-.nav-card-del {
-  position: absolute; top: -7px; right: -7px; width: 24px; height: 24px;
-  background: var(--surface); border: 1px solid var(--border-strong);
-  border-radius: 8px; color: var(--muted); display: none; padding: 0;
-  align-items: center; justify-content: center; z-index: 5; cursor: pointer;
-  box-shadow: var(--shadow-sm); transition: background .15s, color .15s, border-color .15s;
-}
-.nav-view.edit .nav-card-del { display: flex; }
-.nav-card-del svg { display: block; flex-shrink: 0; }
-.nav-card-del:hover { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); border-color: var(--danger); color: var(--danger); }
-.nav-card.nav-add { border: 1px dashed var(--border-strong); background: transparent; box-shadow: none; }
-.nav-card.nav-add:hover { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent); box-shadow: var(--shadow-sm); }
-.nav-card.nav-add .nav-text-icon { background: transparent; border-color: var(--border-strong); color: var(--muted); }
-.nav-card.nav-add:hover .nav-text-icon { background: transparent; color: var(--primary); }
-.nav-card.nav-add svg { color: var(--muted); }
-.nav-card.nav-add:hover svg { color: var(--primary); }
-
-/* Bottom floating dock — the only chrome in the resting state. Replaces the
-   old top-right 6-button row. Token-driven so light/dark both look native. */
+/* Bottom control bar: plain surface, no neon glass. */
 .nav-controlbar {
   position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
   z-index: 30; width: auto; max-width: calc(100vw - 32px);
   display: flex; align-items: center; gap: 2px;
-  padding: 6px; border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 10px 30px rgba(0,0,0,.18), 0 2px 8px rgba(0,0,0,.08);
+  padding: 5px; border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-pop), var(--surface-inset);
 }
 .nav-ctrl {
   border: 0; background: transparent; color: var(--text-2);
-  padding: 8px 14px; border-radius: 999px; cursor: pointer;
-  font-weight: 500; font-size: 0.85rem;
+  padding: 7px 12px; border-radius: var(--radius-md); cursor: pointer;
+  font-weight: 500; font-size: var(--text-sm);
   display: inline-flex; align-items: center; gap: 6px;
-  white-space: nowrap; transition: background .15s, color .15s;
+  white-space: nowrap; transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
 }
-.nav-ctrl:hover { color: var(--primary); background: var(--surface-2); }
-.nav-ctrl.primary { background: var(--primary); color: #fff; font-weight: 600; padding: 8px 18px; }
-.nav-ctrl.primary:hover { background: var(--primary-hover); color: #fff; }
-.nav-ctrl:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.nav-ctrl-sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 4px; flex-shrink: 0; }
+.nav-ctrl:hover { color: var(--text); background: var(--surface-2); }
+.nav-ctrl.primary { background: var(--accent-ink); color: var(--accent-ink-fg); font-weight: 600; }
+.nav-ctrl.primary:hover { background: var(--accent-ink-hover); color: var(--accent-ink-fg); }
+.nav-ctrl-sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; flex-shrink: 0; }
 @media (max-width: 520px) {
   .nav-controlbar { bottom: 14px; gap: 0; padding: 4px; }
-  .nav-ctrl { padding: 8px 10px; font-size: 0.8rem; }
-  .nav-ctrl.primary { padding: 8px 12px; }
+  .nav-ctrl { padding: 7px 9px; font-size: var(--text-xs); }
   .nav-ctrl-sep { margin: 0 2px; }
 }
 
-/* Reuse the shared modal styling already present in base.css / components.css
-   (.modal-overlay, .modal, .form-group, .btn-confirm, .btn-cancel). */
-
-/* Small nav modals — must NOT reuse the large global .modal (1100x760 fixed
-   size + .modal-overlay has no positioning), otherwise the dialog renders in
-   the document flow and appears unclickable / invisible. */
+/* Small nav modals — independent of the large global .modal */
 .nav-modal-overlay {
   position: fixed; inset: 0; z-index: 1000;
-  background: rgba(0, 0, 0, 0.45); backdrop-filter: blur(4px);
+  background: rgba(9, 9, 11, .45); backdrop-filter: blur(3px);
   display: flex; align-items: center; justify-content: center; padding: 24px;
+  animation: backdropIn var(--duration-fast) var(--ease-out);
 }
 .nav-modal {
   width: min(420px, 94vw); background: var(--surface);
-  border: 1px solid var(--border); border-radius: 16px;
-  box-shadow: var(--shadow-pop); padding: 22px 22px 18px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-pop), var(--surface-inset); padding: 22px 22px 18px;
   display: flex; flex-direction: column; gap: 14px;
-  animation: nav-modal-in 0.16s ease-out;
+  animation: overlayIn var(--duration-enter) var(--ease-out);
 }
-@keyframes nav-modal-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
-.nav-modal h3 { margin: 0; font-size: 1.05rem; color: var(--text); font-weight: 600; }
+.nav-modal h3 { margin: 0; font-size: var(--text-lg); line-height: var(--leading-lg); letter-spacing: var(--tracking-lg); color: var(--text); font-weight: 600; }
 .nav-form-group { display: flex; flex-direction: column; gap: 6px; }
-.nav-form-group label { font-size: 12.5px; color: var(--muted); }
+.nav-form-group label { font-size: var(--text-sm); color: var(--muted); }
 .nav-form-group input {
-  border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 12px;
-  width: 100%; background: var(--surface); outline: none; color: var(--text); font-size: 14px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 10px 12px;
+  width: 100%; background: var(--surface); outline: none; color: var(--text); font-size: var(--text-base);
 }
-.nav-form-group input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.nav-form-group input:focus { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); box-shadow: var(--focus-ring); }
 .nav-modal-btns { display: flex; justify-content: flex-end; gap: 10px; margin-top: 2px; }
 .nav-btn-cancel {
   background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2);
-  border-radius: 10px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+  border-radius: var(--radius-md); padding: 9px 16px; font-size: var(--text-sm); cursor: pointer;
 }
 .nav-btn-cancel:hover { background: var(--surface-3); }
 .nav-btn-confirm {
-  background: var(--primary); border: 1px solid var(--primary); color: #fff;
-  border-radius: 10px; padding: 9px 18px; font-size: 14px; font-weight: 600; cursor: pointer;
+  background: var(--accent-ink); border: 1px solid var(--accent-ink); color: var(--accent-ink-fg);
+  border-radius: var(--radius-md); padding: 9px 18px; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
 }
-.nav-btn-confirm:hover { background: var(--primary-hover); }
+.nav-btn-confirm:hover { background: var(--accent-ink-hover); }

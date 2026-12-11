@@ -8,6 +8,7 @@ import {
 import { del, patch, post } from '../../api';
 import { useDialog } from '../../components/Dialog';
 import { useToast } from '../../components/Toast';
+import { useSlidingPill } from '../../hooks/useSlidingPill';
 import { urls } from '../../nav';
 import type { ModuleKey, MainRoute, User, Workspace } from '../../types';
 import type { ThemeMode } from '../../theme';
@@ -35,6 +36,8 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
   const qc = useQueryClient();
   const toast = useToast();
   const dialog = useDialog();
+
+  const modulePill = useSlidingPill(module ?? '');
 
   const [wsOpen, setWsOpen] = useState(false);
   const [wsName, setWsName] = useState('');
@@ -159,7 +162,8 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
       </button>
 
       <div className="topbar-right">
-        <div className="topbar-mods" role="tablist" aria-label="模块切换">
+        <div className="topbar-mods segmented active-pill" role="tablist" aria-label="模块切换" ref={modulePill.containerRef}>
+          <span className="segmented-pill" style={modulePill.pillStyle} aria-hidden="true" />
           <button className={`mod-tab${module === 'kb' ? ' active' : ''}`} title="知识库" aria-label="知识库" onClick={() => onNavigate('home')}>
             <BookOpen size={18} />
           </button>

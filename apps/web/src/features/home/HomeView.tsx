@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowRight, Brain, CheckSquare, Clock, FileText, Loader2, PenLine, Sparkles, Star, Upload, Wand2
+  ArrowRight, Brain, CheckSquare, Clock, FileText, Loader2, PenLine, Star, Upload, Wand2
 } from 'lucide-react';
 import { api, post } from '../../api';
 import { ImportModal } from '../../ImportModal';
@@ -35,11 +35,8 @@ function timeAgo(iso?: string): string {
 }
 
 /**
- * Home dashboard (Phase 3).
- *
- * The first thing a user sees after picking a space: where their recent work
- * is, what's waiting to be organised, and a one-line quick-capture so they can
- * start writing immediately.
+ * Home is a single focused column. The first screen belongs to quick capture,
+ * today's work and recent pages — not a wall of low-density metric cards.
  */
 export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote }: {
   workspace: Workspace;
@@ -87,83 +84,95 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const sessions = (sessData?.sessions ?? []).slice(0, 5);
 
   const quickCapture = useMutation({
-    mutationFn: () => {
+    mutationFn: ({ openEditor }: { openEditor: boolean }) => {
       const text = capture.trim();
       const title = text.split('\n')[0].slice(0, 60) || '快速记录';
       return post<{ page: PageDetail }>('/api/capture', {
         workspaceId: workspace.id, spaceId: space.id, title, content: text, tags: []
-      });
+      }).then((res) => ({ res, openEditor }));
     },
-    onSuccess: async (res) => {
+    onSuccess: async ({ res, openEditor }) => {
       setCapture('');
       await qc.invalidateQueries({ queryKey: ['page-tree', space.id] });
-      toast.success('已记录，可在页面列表中继续编辑');
-      onSelectPage(res.page.id);
+      if (openEditor) { onSelectPage(res.page.id); return; }
+      // Stay on Home so连续记录 isn't interrupted by a navigation.
+      toast.success('已存入收件箱', {
+        action: { label: '查看 →', onClick: () => onSelectPage(res.page.id) },
+        duration: 6000
+      });
     },
     onError: (e: Error) => toast.error(`记录失败：${e.message}`)
   });
 
+  const submitCapture = (openEditor: boolean) => {
+    if (!capture.trim() || quickCapture.isPending) return;
+    quickCapture.mutate({ openEditor });
+  };
+
   return (
     <div className="home-view">
       <div className="home-hero">
-        <div className="home-hero-icon"><Sparkles size={22} /></div>
-        <div>
-          <h1>{space.name}</h1>
-          <p className="muted">在这里记录想法，AI 会帮你自动整理成知识。</p>
-        </div>
+        <h1>{space.name}</h1>
+        <span className="muted small">把想法留在这里，AI 会帮你整理成知识。</span>
       </div>
 
-      {/* Quick capture */}
+      {/* Quick capture — ⌘↵ stays put, ⌘⇧↵ jumps into the editor. */}
       <div className="home-capture">
         <PenLine size={18} className="home-capture-icon" />
         <div className="home-capture-main">
           <textarea
             value={capture}
-            placeholder="快速记录一个想法…（第一行会作为标题，Ctrl/⌘+Enter 保存）"
+            placeholder="快速记录一个想法…（第一行作为标题）"
             rows={2}
             onChange={(e) => setCapture(e.target.value)}
-            onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && capture.trim()) quickCapture.mutate(); }}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                submitCapture(e.shiftKey);
+              }
+            }}
           />
           <div className="home-capture-actions">
-            <span className="home-capture-hint">Ctrl / ⌘ + Enter 快速保存</span>
+            <span className="home-capture-hint"><kbd>⌘/Ctrl</kbd> + <kbd>↵</kbd> 存入收件箱 · <kbd>⇧</kbd> 立即编辑</span>
             <button className="ghost sm" onClick={() => setShowImport(true)}><Upload size={15} /> 导入</button>
             <button className="ghost sm" onClick={onNewNote}><FileText size={15} /> 新建笔记</button>
-            <button className="primary sm" disabled={!capture.trim() || quickCapture.isPending} onClick={() => quickCapture.mutate()}>
+            <button className="ghost sm" disabled={!capture.trim() || quickCapture.isPending} onClick={() => submitCapture(true)}>记录并编辑</button>
+            <button className="primary sm" disabled={!capture.trim() || quickCapture.isPending} onClick={() => submitCapture(false)}>
               {quickCapture.isPending ? <Loader2 className="spin" size={15} /> : <PenLine size={15} />} 记录
             </button>
           </div>
         </div>
       </div>
 
-      {/* Stat cards */}
-      <div className="home-stats">
-        <button className="stat-card" onClick={() => onNavigate('organize')}>
-          <div className="stat-icon organize"><Wand2 size={18} /></div>
-          <div className="stat-num">{inboxCount}</div>
-          <div className="stat-label">待整理</div>
+      {/* One lightweight status row instead of four tall stat cards. */}
+      <div className="home-statusbar">
+        <button className="home-status-item" onClick={() => onNavigate('organize')}>
+          <Wand2 size={13} /> 待整理 <b>{inboxCount}</b>
         </button>
-        <button className="stat-card" onClick={() => onNavigate('tasks')}>
-          <div className="stat-icon ask"><CheckSquare size={18} /></div>
-          <div className="stat-num">{todayTasks.length}</div>
-          <div className="stat-label">今日任务{overdueCount > 0 ? ` · 逾期 ${overdueCount}` : ''}</div>
+        <span className="home-status-sep">·</span>
+        <button className="home-status-item" onClick={() => onNavigate('tasks')}>
+          <CheckSquare size={13} /> 今日 <b>{todayTasks.length}</b>
         </button>
-        <button className="stat-card" onClick={() => onNavigate('ask')}>
-          <div className="stat-icon ask"><Brain size={18} /></div>
-          <div className="stat-num">{sessions.length}</div>
-          <div className="stat-label">最近问答</div>
+        {overdueCount > 0 && (
+          <>
+            <span className="home-status-sep">·</span>
+            <button className="home-status-item alert" onClick={() => onNavigate('tasks')}>逾期 <b>{overdueCount}</b></button>
+          </>
+        )}
+        <span className="home-status-sep">·</span>
+        <button className="home-status-item" onClick={() => onNavigate('ask')}>
+          <Brain size={13} /> 问答 <b>{sessions.length}</b>
         </button>
-        <div className="stat-card static">
-          <div className="stat-icon fav"><Star size={18} /></div>
-          <div className="stat-num">{favPages.length}</div>
-          <div className="stat-label">收藏</div>
-        </div>
+        <span className="home-status-sep">·</span>
+        <span className="home-status-item"><Star size={13} /> 收藏 <b>{favPages.length}</b></span>
+        <span className="spacer" />
+        <span className="home-status-hint">按 ⌘K 搜索全部内容</span>
       </div>
 
       <div className="home-cols">
-        {/* Today's work */}
         <section className="home-card">
           <div className="home-card-head">
-            <CheckSquare size={15} /> 今日任务
+            <span><CheckSquare size={15} /> 今日任务</span>
             <button className="link-btn" onClick={() => onNavigate('tasks')}>去处理 <ArrowRight size={13} /></button>
           </div>
           {todayTasks.length === 0 && (
@@ -180,9 +189,8 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
           ))}
         </section>
 
-        {/* Recent */}
         <section className="home-card">
-          <div className="home-card-head"><Clock size={15} /> 最近编辑</div>
+          <div className="home-card-head"><span><Clock size={15} /> 最近编辑</span></div>
           {treeLoading && <SkeletonList rows={4} />}
           {!treeLoading && recent.length === 0 && (
             <div className="home-empty-cta">
@@ -202,9 +210,8 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
           ))}
         </section>
 
-        {/* Favorites */}
         <section className="home-card">
-          <div className="home-card-head"><Star size={15} /> 收藏</div>
+          <div className="home-card-head"><span><Star size={15} /> 收藏</span></div>
           {favPages.length === 0 && (
             <EmptyState icon={<Star size={26} />} title="暂无收藏" hint="在笔记中点击星标即可收藏，方便随时回看。" />
           )}
@@ -216,8 +223,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
           ))}
         </section>
 
-        {/* Recent Q&A */}
-        <section className="home-card home-card-wide">
+        <section className="home-card">
           <div className="home-card-head">
             <span><Brain size={15} /> 最近问答</span>
             <button className="link-btn" onClick={() => onNavigate('ask')}>去提问 <ArrowRight size={13} /></button>

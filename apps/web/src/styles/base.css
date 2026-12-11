@@ -9,12 +9,21 @@ body { margin: 0; background: var(--bg); }
 button, input, textarea { font: inherit; color: inherit; }
 
 h1, h2, h3, h4 { margin: 0; }
+h1 { font-size: var(--text-2xl); line-height: var(--leading-2xl); letter-spacing: var(--tracking-2xl); }
+h2 { font-size: var(--text-xl); line-height: var(--leading-xl); letter-spacing: var(--tracking-xl); }
+h3 { font-size: var(--text-lg); line-height: var(--leading-lg); letter-spacing: var(--tracking-lg); }
+h4 { font-size: var(--text-base); line-height: var(--leading-base); letter-spacing: var(--tracking-base); }
 
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .muted { color: var(--muted); }
-.small { font-size: var(--text-sm); }
+.small { font-size: var(--text-sm); line-height: var(--leading-sm); }
+
+/* Physical press feedback — subtle, never layout-shifting. */
+button:active:not(:disabled),
+a:active,
+[role="button"]:active { transform: scale(.98); }
 
 /* Centered loading / empty screens (the app-shell .center overrides this
    for the main column — kept here only for standalone centered views). */
@@ -45,9 +54,19 @@ h1, h2, h3, h4 { margin: 0; }
   to { opacity: 1; transform: scale(1); }
 }
 
+/* One shared spatial entrance for command palette, dialogs and context menus:
+   160ms cubic-bezier(0.16, 1, 0.3, 1), scale + 4px lift. */
+@keyframes overlayIn {
+  from { opacity: 0; transform: scale(.97) translateY(-4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes backdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
 @keyframes cmdkIn {
-  from { opacity: 0; transform: translateY(-8px) scale(0.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; transform: scale(.97) translateY(-4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
 }
 
 @keyframes skel-pulse {
@@ -64,7 +83,7 @@ a, button,
 .tree-item, .sb-link, .sb-nav-item, .sb-space-row, .sb-space-btn,
 .rp-outline-item, .crumb-link, .crumb-current, .more-item, .cmdk-item, .home-row,
 .wiki-tab, .topic-item, .list-row, .result-card, .src-chip, .chip, .rp-related-item,
-.stat-card, .link-btn, .icon-btn, .sb-mini, .ml-block-action, .ml-block-del,
+.link-btn, .icon-btn, .sb-mini, .ml-block-action, .ml-block-del,
 .block-menu-item, .bub-btn, .block-handle-grip, .upload-btn, .fav-toggle, .rp-fav,
 .rp-tab, .tag, .badge, .ml-block, .cite-badge, .home-qa, .sb-section-add, .ss-trigger,
 .slash-item, .callout-emoji, .callout-color,

@@ -1,33 +1,110 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Check, Plus, Search, Download, Upload, Pencil, Star, Trash2, Settings as SettingsIcon, X
+  DndContext, DragOverlay, KeyboardSensor, MeasuringStrategy, PointerSensor,
+  closestCenter, useSensor, useSensors,
+  type DragEndEvent, type DragOverEvent, type DragStartEvent
+} from '@dnd-kit/core';
+import {
+  SortableContext, rectSortingStrategy, sortableKeyboardCoordinates,
+  useSortable, verticalListSortingStrategy
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import {
+  Command, Download, GripVertical, MoreHorizontal, Pencil, Plus, Search,
+  Settings as SettingsIcon, Star, Trash2, Upload
 } from 'lucide-react';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import {
   listNav, createGroup, updateGroup, deleteGroup, createLink, updateLink, deleteLink,
   recordOpen, reorderNav, getSearchEngines, setSearchEngine, deleteSearchEngine, exportNav, importNav,
-  type NavGroup, type SearchEngine, buildSearchUrl, firstChar
+  type NavGroup, type NavLink, type SearchEngine, buildSearchUrl, firstChar
 } from './api';
 
 const DEFAULT_ENGINE: SearchEngine = { id: '', workspaceId: '', name: 'Bing', urlTemplate: 'https://cn.bing.com/search?q=%s', isDefault: true };
 
-/** Isolated clock — owns its own 1s tick so the whole nav tree doesn't
- *  re-render every second just to refresh the time display. */
-function NavClock() {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(t);
-  }, []);
-  const clock = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-  const dateStr = now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+/* One global search entry point. Nav keeps local bookmark filtering, but ⌘K
+   hands the query to the same command palette used everywhere else. */
+function openGlobalPalette(query = '') {
+  window.dispatchEvent(new CustomEvent('zhipane:open-palette', { detail: { query } }));
+}
+
+function SortableGroup({ group, highlighted, children, onRename, onDelete }: {
+  group: NavGroup;
+  highlighted: boolean;
+  children: React.ReactNode;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `group:${group.id}` });
   return (
-    <header className="nav-header">
-      <div className="nav-clock">{clock}</div>
-      <div className="nav-date">{dateStr}</div>
-    </header>
+    <section
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={`nav-group${highlighted ? ' drag-over' : ''}${isDragging ? ' dragging' : ''}`}
+    >
+      <div className="nav-group-head">
+        <button className="nav-grip" title="拖动分组排序" aria-label="拖动分组排序" {...attributes} {...listeners}>
+          <GripVertical size={13} />
+        </button>
+        <span className="nav-group-title">{group.title}</span>
+        <span className="nav-group-actions">
+          <button className="nav-icon-btn" title="重命名分组" aria-label="重命名分组" onClick={onRename}><Pencil size={13} /></button>
+          <button className="nav-icon-btn danger" title="删除分组" aria-label="删除分组" onClick={onDelete}><Trash2 size={13} /></button>
+        </span>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function SortableLink({ link, onOpen, onEdit, onDelete }: {
+  link: NavLink;
+  onOpen: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: `link:${link.id}`,
+    data: { groupId: link.groupId }
+  });
+  const activate = () => { if (!menuOpen) onOpen(); };
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
+    if (e.key === 'Escape') setMenuOpen(false);
+  };
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={`nav-card${isDragging ? ' dragging' : ''}`}
+      role="link" tabIndex={0} aria-label={link.name}
+      onClick={activate}
+      onKeyDown={onKeyDown}
+    >
+      <button
+        className="nav-card-grip" title="拖动排序" aria-label="拖动排序"
+        {...attributes} {...listeners} onClick={(e) => e.stopPropagation()}
+      >
+        <GripVertical size={13} />
+      </button>
+      <button
+        className="nav-card-menu-btn" title="更多操作" aria-label="更多操作"
+        onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
+      >
+        <MoreHorizontal size={15} />
+      </button>
+      {menuOpen && (
+        <div className="nav-card-menu" onClick={(e) => e.stopPropagation()}>
+          <button onClick={() => { setMenuOpen(false); onEdit(); }}><Pencil size={13} /> 编辑</button>
+          <button className="danger" onClick={() => { setMenuOpen(false); onDelete(); }}><Trash2 size={13} /> 删除</button>
+        </div>
+      )}
+      <div className="nav-text-icon">{link.iconChar || firstChar(link.name)}</div>
+      <span className="nav-card-name">{link.name}</span>
+    </div>
   );
 }
 
@@ -37,25 +114,19 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const dialog = useDialog();
   const workspaceId = workspace.id;
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['nav', workspaceId],
-    queryFn: () => listNav()
-  });
-  const { data: engineData } = useQuery({
-    queryKey: ['nav-engine', workspaceId],
-    queryFn: () => getSearchEngines()
-  });
+  const { data, isLoading } = useQuery({ queryKey: ['nav', workspaceId], queryFn: () => listNav() });
+  const { data: engineData } = useQuery({ queryKey: ['nav-engine', workspaceId], queryFn: () => getSearchEngines() });
 
   const groups: NavGroup[] = useMemo(() => data?.groups ?? [], [data]);
+  const allLinks = useMemo(() => groups.flatMap((g) => g.links), [groups]);
   const engines: SearchEngine[] = useMemo(() => engineData?.engines ?? [DEFAULT_ENGINE], [engineData]);
   const activeEngine = useMemo(() => engines.find((e) => e.isDefault) ?? engines[0] ?? DEFAULT_ENGINE, [engines]);
 
-  const [editMode, setEditMode] = useState(false);
   const [search, setSearch] = useState('');
   const [engineModal, setEngineModal] = useState(false);
   const [engineDraft, setEngineDraft] = useState({ id: '' as string | undefined, name: '', urlTemplate: '' });
+  const [sortByOpens, setSortByOpens] = useState(false);
 
-  // mutations
   const invalidate = useCallback(() => qc.invalidateQueries({ queryKey: ['nav', workspaceId] }), [qc, workspaceId]);
 
   const createGroupMut = useMutation({
@@ -89,9 +160,8 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); toast.success('搜索引擎已删除'); }
   });
 
-  // Local bookmarks are filtered live; the same input can still launch an
-  // external search with a temporary engine prefix (g/b/add engine name).
-  const [sortByOpens, setSortByOpens] = useState(false);
+  // Local bookmark filtering; Enter still launches an external web search with
+  // a temporary engine prefix (g / b / engine name).
   const localHits = useMemo(() => {
     const q = search.trim().toLowerCase();
     const filtered = q
@@ -123,26 +193,21 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     setSearch('');
   };
 
-  // open link (record + navigate)
   const onOpenLink = (id: string, url: string) => {
-    if (editMode) return;
-    recordOpen(id);
-    window.open(url, '_blank');
+    void recordOpen(id);
+    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
   // ----- modals (add site / add group) -----
   const [siteModal, setSiteModal] = useState<{ groupId: string; linkId: string | null } | null>(null);
   const [siteName, setSiteName] = useState('');
   const [siteUrl, setSiteUrl] = useState('');
-  // Open state is separate from the editing id: using `null` for both "closed"
-  // and "new group" made openGroupModal(null) a no-op (React bails out on the
-  // same value), so the new-group dialog never rendered.
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupName, setGroupName] = useState('');
 
   const openSiteModal = (groupId: string, linkId: string | null) => {
-    const link = linkId ? groups.flatMap((g) => g.links).find((l) => l.id === linkId) : null;
+    const link = linkId ? allLinks.find((l) => l.id === linkId) : null;
     setSiteName(link?.name ?? '');
     setSiteUrl(link?.url ?? '');
     setSiteModal({ groupId, linkId });
@@ -151,11 +216,8 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     if (!siteModal || !siteName.trim() || !siteUrl.trim()) return;
     let url = siteUrl.trim();
     if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
-    if (siteModal.linkId) {
-      updateLinkMut.mutate({ id: siteModal.linkId, name: siteName.trim(), url });
-    } else {
-      createLinkMut.mutate({ groupId: siteModal.groupId, name: siteName.trim(), url });
-    }
+    if (siteModal.linkId) updateLinkMut.mutate({ id: siteModal.linkId, name: siteName.trim(), url });
+    else createLinkMut.mutate({ groupId: siteModal.groupId, name: siteName.trim(), url });
     setSiteModal(null);
   };
   const openGroupModal = (id: string | null) => {
@@ -171,28 +233,33 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     closeGroupModal();
   };
 
-  // ----- drag & drop -----
-  const dragRef = useRef<{ type: 'card' | 'group'; groupId?: string; linkId?: string; index?: number } | null>(null);
-  const lastDragAt = useRef(0);
+  // ----- dnd-kit sorting (cards + groups, including cross-group moves) -----
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+  );
   const [dragOverGroup, setDragOverGroup] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<{ type: 'link' | 'group'; id: string } | null>(null);
 
   const moveCard = (sGroupId: string, sIdx: number, tGroupId: string, tIdx: number) => {
     const sGroup = groups.find((g) => g.id === sGroupId);
     const tGroup = groups.find((g) => g.id === tGroupId);
     if (!sGroup || !tGroup) return;
     const moved = sGroup.links[sIdx];
+    if (!moved) return;
     const nextGroups = groups.map((g) => ({ ...g, links: [...g.links] }));
     const sg = nextGroups.find((g) => g.id === sGroupId)!;
     const tg = nextGroups.find((g) => g.id === tGroupId)!;
     sg.links.splice(sIdx, 1);
-    tg.links.splice(tIdx, 0, moved);
-    // optimistic order + persist
-    const linkOrders = nextGroups.flatMap((g) =>
-      g.links.map((l, i) => ({ id: l.id, groupId: g.id, position: i }))
-    );
-    const groupOrders = nextGroups.map((g, i) => ({ id: g.id, position: i }));
+    // Removing from the same group shifts every later index left by one.
+    const insertAt = sGroupId === tGroupId && tIdx > sIdx ? tIdx - 1 : tIdx;
+    tg.links.splice(insertAt, 0, moved);
+    const linkOrders = nextGroups.flatMap((g) => g.links.map((l, i) => ({ id: l.id, groupId: g.id, position: i })));
     qc.setQueryData(['nav', workspaceId], { groups: nextGroups });
-    reorderMut.mutate({ groups: groupOrders, links: linkOrders });
+    reorderMut.mutate({
+      groups: nextGroups.map((g, i) => ({ id: g.id, position: i })),
+      links: linkOrders
+    });
   };
   const moveGroup = (sIdx: number, tIdx: number) => {
     if (sIdx === tIdx) return;
@@ -201,6 +268,56 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     next.splice(tIdx, 0, m);
     qc.setQueryData(['nav', workspaceId], { groups: next });
     reorderMut.mutate({ groups: next.map((g, i) => ({ id: g.id, position: i })) });
+  };
+
+  const groupIdFromOver = (overId: string): string => {
+    if (overId.startsWith('group:')) return overId.slice(6);
+    if (overId.startsWith('link:')) {
+      const linkId = overId.slice(5);
+      return groups.find((g) => g.links.some((l) => l.id === linkId))?.id ?? '';
+    }
+    return '';
+  };
+
+  const onDragStart = (e: DragStartEvent) => {
+    const id = String(e.active.id);
+    setActiveDrag({ type: id.startsWith('group:') ? 'group' : 'link', id: id.replace(/^(group|link):/, '') });
+  };
+  const onDragOver = (e: DragOverEvent) => {
+    setDragOverGroup(e.over ? groupIdFromOver(String(e.over.id)) || null : null);
+  };
+  const onDragEnd = (e: DragEndEvent) => {
+    setDragOverGroup(null);
+    setActiveDrag(null);
+    const { active, over } = e;
+    if (!over || active.id === over.id) return;
+    const aId = String(active.id);
+    const oId = String(over.id);
+    if (aId.startsWith('group:')) {
+      if (!oId.startsWith('group:')) return;
+      moveGroup(
+        groups.findIndex((g) => g.id === aId.slice(6)),
+        groups.findIndex((g) => g.id === oId.slice(6))
+      );
+      return;
+    }
+    if (aId.startsWith('link:')) {
+      const linkId = aId.slice(5);
+      const src = groups.find((g) => g.links.some((l) => l.id === linkId));
+      if (!src) return;
+      const sIdx = src.links.findIndex((l) => l.id === linkId);
+      let tGroupId = src.id;
+      let tIdx = 0;
+      if (oId.startsWith('link:')) {
+        const targetLinkId = oId.slice(5);
+        const tg = groups.find((g) => g.links.some((l) => l.id === targetLinkId));
+        if (tg) { tGroupId = tg.id; tIdx = tg.links.findIndex((l) => l.id === targetLinkId); }
+      } else if (oId.startsWith('group:')) {
+        tGroupId = oId.slice(6);
+        tIdx = groups.find((g) => g.id === tGroupId)?.links.length ?? 0;
+      }
+      moveCard(src.id, sIdx, tGroupId, tIdx);
+    }
   };
 
   // export / import
@@ -228,109 +345,106 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     } catch { toast.error('导入失败：文件格式错误'); }
   };
 
-  // Controls now live in NavView's own control bar and call these handlers
-  // directly — no shell-level sidebar and no CustomEvent relay.
+  const confirmDeleteGroup = (g: NavGroup) => {
+    void dialog.confirm({ title: '删除分组', message: `删除「${g.title}」及全部链接？`, danger: true })
+      .then((ok) => { if (ok) deleteGroupMut.mutate(g.id); });
+  };
+  const confirmDeleteLink = (l: NavLink) => {
+    void dialog.confirm({ title: '删除链接', message: `删除「${l.name}」？`, danger: true })
+      .then((ok) => { if (ok) deleteLinkMut.mutate(l.id); });
+  };
 
   return (
-    <div className={`nav-view${editMode ? ' edit' : ''}`}>
-      <NavClock />
+    <div className="nav-view">
+      <header className="nav-header">
+        <div className="nav-title">常用导航</div>
+        <div className="nav-subtitle">工作、学习与灵感，一站直达。</div>
+      </header>
 
       <div className="nav-searchwrap">
-        <Search size={20} className="nav-search-icon" />
+        <Search size={18} className="nav-search-icon" />
         <input
           className="nav-search"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           onKeyDown={onSearch}
-          placeholder={`使用 ${activeEngine.name} 搜索…`}
+          placeholder={`过滤书签，回车用 ${activeEngine.name} 搜索网页…`}
         />
-        <button className={`nav-engine-btn${sortByOpens ? ' is-active' : ''}`} title="按打开次数排序" onClick={() => setSortByOpens((v) => !v)}>
-          <Star size={16} />
+        <button className="nav-engine-btn" title="按打开次数排序" aria-label="按打开次数排序" onClick={() => setSortByOpens((v) => !v)}>
+          <Star size={15} />
         </button>
-        <button className="nav-engine-btn" title="搜索引擎设置" onClick={() => { setEngineDraft({ id: activeEngine.id || undefined, name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>
-          <SettingsIcon size={16} />
+        <button className="nav-engine-btn" title="搜索引擎设置" aria-label="搜索引擎设置" onClick={() => { setEngineDraft({ id: activeEngine.id || undefined, name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>
+          <SettingsIcon size={15} />
+        </button>
+        <button className="nav-global-btn" title="用全局命令面板搜索笔记、任务与书签" onClick={() => openGlobalPalette(search.trim())}>
+          <Command size={13} /> 全局搜索 <kbd>⌘K</kbd>
         </button>
       </div>
 
       {isLoading ? (
         <div className="nav-loading">加载中…</div>
       ) : (
-        <div className="nav-container">
-          {localHits.length === 0 && (
-            <div className="nav-empty">
-              <p>{search.trim() ? '没有匹配的书签。' : '还没有导航分组。'}</p>
-              <button className="btn-primary" onClick={() => openGroupModal(null)}><Plus size={14} /> 新建分组</button>
-            </div>
-          )}
-          {localHits.map((group, gIndex) => (
-            <section
-              key={group.id}
-              id={`nav-group-${group.id}`}
-              className={`nav-group ${dragOverGroup === group.id ? 'drag-over' : ''}`}
-              onDragOver={editMode ? (e) => { e.preventDefault(); setDragOverGroup(group.id); } : undefined}
-              onDragLeave={editMode ? () => setDragOverGroup(null) : undefined}
-              onDrop={editMode ? (e) => {
-                e.preventDefault(); setDragOverGroup(null);
-                const d = dragRef.current;
-                if (d?.type === 'group') moveGroup(d.index!, gIndex);
-                else if (d?.type === 'card') moveCard(d.groupId!, d.index!, group.id, group.links.length);
-              } : undefined}
-            >
-              <div
-                className="nav-group-head"
-                draggable={editMode}
-                onDragStart={editMode ? (e) => { lastDragAt.current = Date.now(); dragRef.current = { type: 'group', index: gIndex }; (e.target as HTMLElement).classList.add('dragging'); } : undefined}
-                onDragEnd={editMode ? (e) => { (e.target as HTMLElement).classList.remove('dragging'); dragRef.current = null; } : undefined}
-              >
-                <span className="nav-group-title">{group.title}</span>
-                {editMode && (
-                  <span className="nav-group-actions">
-                    <button className="nav-mini" title="重命名分组" onClick={() => openGroupModal(group.id)}><Pencil size={12} /><span>重命名</span></button>
-                    <button className="nav-mini danger" title="删除分组" onClick={() => { dialog.confirm({ title: '删除分组', message: '删除分组及全部链接？', danger: true }).then((ok) => { if (ok) deleteGroupMut.mutate(group.id); }); }}><Trash2 size={12} /><span>删除</span></button>
-                  </span>
-                )}
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
+          onDragStart={onDragStart}
+          onDragOver={onDragOver}
+          onDragEnd={onDragEnd}
+          onDragCancel={() => { setActiveDrag(null); setDragOverGroup(null); }}
+        >
+          <SortableContext items={localHits.map((g) => `group:${g.id}`)} strategy={verticalListSortingStrategy}>
+          <div className="nav-container">
+            {localHits.length === 0 && (
+              <div className="nav-empty">
+                <p>{search.trim() ? '没有匹配的书签。' : '还没有导航分组。'}</p>
+                <button className="primary sm" onClick={() => openGroupModal(null)}><Plus size={14} /> 新建分组</button>
               </div>
-              <div className="nav-grid">
-                {group.links.map((link, lIndex) => (
-                  <div
-                    key={link.id}
-                    className="nav-card"
-                    draggable={editMode}
-                    onDragStart={editMode ? (e) => { lastDragAt.current = Date.now(); dragRef.current = { type: 'card', groupId: group.id, linkId: link.id, index: lIndex }; (e.target as HTMLElement).classList.add('dragging'); } : undefined}
-                    onDragEnd={editMode ? (e) => { (e.target as HTMLElement).classList.remove('dragging'); dragRef.current = null; } : undefined}
-                    onDragOver={editMode ? (e) => e.preventDefault() : undefined}
-                    onDrop={editMode ? (e) => {
-                      e.preventDefault(); e.stopPropagation();
-                      const d = dragRef.current;
-                      if (d?.type === 'card') moveCard(d.groupId!, d.index!, group.id, lIndex);
-                    } : undefined}
-                    onClick={() => {
-                      // A drag often emits a trailing click; don't open the edit
-                      // modal (or the URL) right after reordering a card.
-                      if (Date.now() - lastDragAt.current < 250) return;
-                      if (editMode) openSiteModal(group.id, link.id);
-                      else onOpenLink(link.id, link.url);
-                    }}
-                  >
-                    {editMode && (
-                      <button className="nav-card-del" title="删除网址" onClick={(e) => { e.stopPropagation(); dialog.confirm({ title: '删除链接', message: '删除该链接？', danger: true }).then((ok) => { if (ok) deleteLinkMut.mutate(link.id); }); }}><X size={13} /></button>
-                    )}
-                    <div className="nav-text-icon">{link.iconChar || firstChar(link.name)}</div>
-                    <span>{link.name}</span>
+            )}
+            {localHits.map((group) => (
+              <SortableContext key={group.id} items={group.links.map((l) => `link:${l.id}`)} strategy={rectSortingStrategy}>
+                <SortableGroup
+                  group={group}
+                  highlighted={dragOverGroup === group.id}
+                  onRename={() => openGroupModal(group.id)}
+                  onDelete={() => confirmDeleteGroup(group)}
+                >
+                  <div className="nav-grid">
+                    {group.links.map((link) => (
+                      <SortableLink
+                        key={link.id}
+                        link={link}
+                        onOpen={() => onOpenLink(link.id, link.url)}
+                        onEdit={() => openSiteModal(group.id, link.id)}
+                        onDelete={() => confirmDeleteLink(link)}
+                      />
+                    ))}
+                    <button className="nav-card nav-add" title="添加网址" aria-label="添加网址" onClick={() => openSiteModal(group.id, null)}>
+                      <div className="nav-text-icon"><Plus size={22} /></div>
+                    </button>
                   </div>
-                ))}
-                {editMode && (
-                  <div className="nav-card nav-add" onClick={() => openSiteModal(group.id, null)}>
-                    <Plus size={24} />
-                  </div>
-                )}
-              </div>
-            </section>
-          ))}
-        </div>
+                </SortableGroup>
+              </SortableContext>
+            ))}
+          </div>
+          </SortableContext>
+
+          <DragOverlay dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }}>
+            {activeDrag?.type === 'link' ? (() => {
+              const l = allLinks.find((x) => x.id === activeDrag.id);
+              return l ? (
+                <div className="nav-card nav-card-overlay">
+                  <div className="nav-text-icon">{l.iconChar || firstChar(l.name)}</div>
+                  <span className="nav-card-name">{l.name}</span>
+                </div>
+              ) : null;
+            })() : activeDrag?.type === 'group' ? (
+              <div className="nav-group-overlay">{groups.find((g) => g.id === activeDrag.id)?.title}</div>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
       )}
 
-      {/* site modal */}
       {siteModal && (
         <div className="nav-modal-overlay" onClick={() => setSiteModal(null)}>
           <div className="nav-modal" onClick={(e) => e.stopPropagation()}>
@@ -344,7 +458,6 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
           </div>
         </div>
       )}
-      {/* group modal */}
       {groupModalOpen && (
         <div className="nav-modal-overlay" onClick={closeGroupModal}>
           <div className="nav-modal" onClick={(e) => e.stopPropagation()}>
@@ -357,7 +470,6 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
           </div>
         </div>
       )}
-      {/* engine modal */}
       {engineModal && (
         <div className="nav-modal-overlay" onClick={() => setEngineModal(false)}>
           <div className="nav-modal" onClick={(e) => e.stopPropagation()}>
@@ -387,21 +499,14 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
         </div>
       )}
 
-      {/* Bottom dock. Resting state exposes only 编辑 / 导入 / 导出; entering
-          edit mode unlocks group + link create / rename / delete inline. */}
+      {/* Direct manipulation: no mode switch. Cards expose their handle and
+          menu on hover / focus-within. */}
       <div className="nav-controlbar">
-        {editMode && (
-          <>
-            <button className="nav-ctrl" onClick={() => openGroupModal(null)}><Plus size={15} /> 分组</button>
-            <span className="nav-ctrl-sep" />
-          </>
-        )}
+        <button className="nav-ctrl" onClick={() => openGroupModal(null)}><Plus size={15} /> 新建分组</button>
+        <span className="nav-ctrl-sep" />
         <button className="nav-ctrl" onClick={() => fileRef.current?.click()} title="从 JSON 文件导入导航数据"><Upload size={15} /> 导入</button>
         <button className="nav-ctrl" onClick={onExport} title="导出导航数据为 JSON 文件"><Download size={15} /> 导出</button>
-        <button className="nav-ctrl primary" onClick={() => setEditMode((v) => !v)}>
-          {editMode ? <Check size={15} /> : <Pencil size={15} />} {editMode ? '完成' : '编辑'}
-        </button>
-        <input ref={fileRef} type="file" accept=".json" style={{ display: 'none' }} onChange={(e) => { if (e.target.files?.[0]) onImportFile(e.target.files[0]); e.target.value = ''; }} />
+        <input ref={fileRef} type="file" accept=".json" style={{ display: 'none' }} onChange={(e) => { if (e.target.files?.[0]) void onImportFile(e.target.files[0]); e.target.value = ''; }} />
       </div>
     </div>
   );

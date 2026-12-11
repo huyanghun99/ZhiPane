@@ -7,6 +7,7 @@ import {
 import type { Workspace } from '../../types';
 import { api } from '../../api';
 import { useToast } from '../../components/Toast';
+import { useSlidingPill } from '../../hooks/useSlidingPill';
 import {
   GTD_COLUMNS,
   listProjects, createProject, updateProject,
@@ -45,6 +46,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   const setSelectedTask = onSelectTask;
 
   const [view, setView] = useState<ViewMode>('kanban');
+  const viewPill = useSlidingPill(view);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [calendarMode, setCalendarMode] = useState<CalendarMode>('week');
@@ -240,7 +242,8 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
           </div>
         )}
         <div className="tasks-toolbar">
-          <div className="tasks-viewswitch">
+          <div className="tasks-viewswitch segmented active-pill" ref={viewPill.containerRef}>
+            <span className="segmented-pill" style={viewPill.pillStyle} aria-hidden="true" />
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
               <button key={id} className={view === id ? 'active' : ''} onClick={() => setView(id)}>
                 <Icon size={14} /> {label}

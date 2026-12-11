@@ -1,43 +1,56 @@
 /* ============================================================
    Design tokens — single source of visual truth.
    Light theme defaults live here; themes/dark.css overrides colors.
+
+   Visual language: a quiet, neutral knowledge workbench. Green is
+   reserved for state, focus and small brand accents; primary actions
+   use a high-contrast neutral ink instead of a saturated template green.
    ============================================================ */
 
 :root {
-  /* ------- Color — ZhiPane green (ZenithFlow-inspired) ------- */
-  --bg: #fafafa;          /* neutral-50 — clean light canvas */
-  --surface: #ffffff;
-  --surface-2: #f4f4f5;  /* neutral-100 */
-  --surface-3: #e4e4e7;  /* neutral-200 */
+  /* ------- Color — calm neutral canvas + restrained forest green ------- */
+  --bg: #fafafa;          /* app canvas */
+  --surface: #ffffff;     /* primary work surface */
+  --surface-2: #f4f4f6;   /* sidebars / elevated strips */
+  --surface-3: #e9e9ed;   /* hover / chips */
   --text: #18181b;        /* neutral-900 */
   --text-2: #3f3f46;      /* neutral-700 */
   --muted: #71717a;       /* neutral-500 */
-  --primary: #22c55e;     /* brand-500 */
-  --primary-hover: #16a34a;/* brand-600 */
-  --primary-soft: #dcfce7;/* green-100 wash */
-  --primary-strong: #15803d;
-  --brand-500: #22c55e;
-  --brand-400: #4ade80;
-  --brand-300: #86efac;
-  --border: #e4e4e7;      /* neutral-200 */
-  --border-strong: #d4d4d8;/* neutral-300 */
+
+  /* Green = state + focus only. #059669 on white ≈ 4.2:1 for large/UI text;
+     pair it with ink for small copy where AA text contrast is required. */
+  --primary: #059669;
+  --primary-hover: #047857;
+  --primary-soft: #d1fae5;
+  --primary-strong: #065f46;
+  --brand-500: #059669;
+  --brand-400: #34d399;
+  --brand-300: #6ee7b7;
+
+  /* Neutral ink CTA — Linear / Vercel style. Never green-on-green. */
+  --accent-ink: #18181b;
+  --accent-ink-hover: #27272a;
+  --accent-ink-fg: #ffffff;
+
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
   --danger: #dc2626;
-  --danger-hover: #b91c1c; /* darker red for hover on solid danger buttons */
-  --success: #16a34a;
+  --danger-hover: #b91c1c;
+  --success: #059669;
   --ok: var(--success);
-  --warn: #d97706;
-  --info: #3b82f6;         /* neutral informational accent (e.g. low priority) */
+  --warn: #b45309;
+  --info: #3b82f6;
 
   /* ------- Accents that are intentionally theme-independent ------- */
-  --star: #f5b301;         /* favorite star — reads well on light & dark */
-  --graph-topic: #b07cff;  /* knowledge-graph topic nodes */
-  --mark-bg: #fde68a;      /* search-result <mark> highlight */
+  --star: #d97706;
+  --graph-topic: #8b5cf6;
+  --mark-bg: #fde68a;
 
   /* ------- Code blocks (theme-aware) ------- */
-  --code-bg: #f1f5f9;        /* slate-100 — soft, readable on light canvas */
-  --code-header-bg: #e7edf5; /* slightly deeper strip for language / copy row */
-  --code-text: #1e293b;      /* slate-800 */
-  --code-border: #d7e0ea;
+  --code-bg: #f4f4f6;
+  --code-header-bg: #e9e9ed;
+  --code-text: #27272a;
+  --code-border: #dcdce1;
 
   /* ------- Spacing (4px steps) ------- */
   --space-1: 4px;
@@ -49,36 +62,45 @@
   --space-7: 32px;
   --space-8: 40px;
 
-  /* ------- Font sizes ------- */
-  --text-xs: 11px;
-  --text-sm: 13px;
-  --text-base: 15px;
-  --text-lg: 17px;
-  --text-xl: 21px;
-  --text-2xl: 26px;
+  /* ------- Type scale — size / leading / tracking are paired ------- */
+  --text-xs: 11px;   --leading-xs: 1.45;  --tracking-xs: 0.01em;
+  --text-sm: 13px;   --leading-sm: 1.5;   --tracking-sm: 0;
+  --text-base: 15px; --leading-base: 1.65; --tracking-base: 0;
+  --text-lg: 17px;   --leading-lg: 1.5;   --tracking-lg: -0.01em;
+  --text-xl: 21px;   --leading-xl: 1.35;  --tracking-xl: -0.015em;
+  --text-2xl: 26px;  --leading-2xl: 1.25; --tracking-2xl: -0.02em;
 
-  /* ------- Radius ------- */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius: 12px;          /* legacy alias */
-  --radius-xl: 18px;       /* legacy alias */
+  /* ------- Radius — four stops only ------- */
+  --radius-sm: 6px;   /* small controls, badges */
+  --radius-md: 8px;   /* buttons, inputs */
+  --radius-lg: 12px;  /* cards, menus */
+  --radius-xl: 16px;  /* dialogs, panels */
+  --radius: var(--radius-lg); /* legacy alias */
 
-  /* ------- Shadow ------- */
-  --shadow-sm: 0 1px 2px rgba(16, 24, 40, .05);
-  --shadow-md: 0 4px 12px rgba(16, 24, 40, .08);
-  --shadow-pop: 0 8px 30px rgba(16, 24, 40, .14);
-  --shadow: 0 1px 3px rgba(16, 24, 40, .06), 0 10px 30px rgba(16, 24, 40, .07);
+  /* ------- Shadow — neutral, translucent, non-blue ------- */
+  --shadow-sm: 0 1px 2px rgba(24, 24, 27, .05);
+  --shadow-md: 0 4px 14px rgba(24, 24, 27, .08);
+  --shadow-pop: 0 12px 36px rgba(24, 24, 27, .14);
+  --shadow: 0 1px 2px rgba(24, 24, 27, .05), 0 8px 24px rgba(24, 24, 27, .07);
+  --surface-inset: inset 0 1px 0 rgba(255, 255, 255, .7);
+
+  /* Focus is a soft halo, never a solid slab of #dcfce7. */
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
 
   /* ------- Motion ------- */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --duration-fast: 120ms;
-  --duration-normal: 200ms;
+  --duration-normal: 180ms;
+  --duration-enter: 160ms;
 
   /* ------- Fonts ------- */
   --font-sans: Inter, "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 
   font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+  letter-spacing: var(--tracking-base);
+  font-variant-numeric: tabular-nums;
   color: var(--text);
 }

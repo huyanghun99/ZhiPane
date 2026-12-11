@@ -74,6 +74,18 @@ export function ShellLayout({ me }: { me: User }) {
   useAiCompletionNotify(space?.id);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState('');
+  // Other surfaces (currently NavView) can open the one global palette with a
+  // pre-filled query instead of maintaining a second search mental model.
+  useEffect(() => {
+    const onOpenPalette = (e: Event) => {
+      const detail = (e as CustomEvent<{ query?: string }>).detail;
+      setPaletteQuery(detail?.query ?? '');
+      setPaletteOpen(true);
+    };
+    window.addEventListener('zhipane:open-palette', onOpenPalette);
+    return () => window.removeEventListener('zhipane:open-palette', onOpenPalette);
+  }, []);
   const [rightOpen, setRightOpen] = useState(true);
   // Sidebar collapse belongs to the shell: it changes the shell-body grid
   // track, so the main column reflows instead of leaving a ~216px dead gap.
@@ -203,7 +215,10 @@ export function ShellLayout({ me }: { me: User }) {
     }
   }, [isRoot, validLast, lastSpaces, workspaces, defaultSpaces, navigate]);
 
-  const togglePalette = useCallback(() => setPaletteOpen((o) => !o), []);
+  const togglePalette = useCallback(() => {
+    setPaletteQuery('');
+    setPaletteOpen((o) => !o);
+  }, []);
   const toggleShortcuts = useCallback(() => setShortcutsOpen((o) => !o), []);
   const openNewNote = useCallback((parentPageId?: string | null) => {
     setNewNoteParentId(parentPageId ?? null);
@@ -506,9 +521,38 @@ export function ShellLayout({ me }: { me: User }) {
   // it before `switchModule` made the `/` render call fewer hooks than the
   // non-root renders, which throws "Rendered fewer hooks than expected".
   if (isRoot && (validLast || workspaces[0])) {
-    // The effect navigates away; avoid a flash of the landing state.
-    if (validLast) return null;
-    if (workspaces[0] && defaultSpaces?.spaces?.length) return null;
+    // The effect navigates away. Keep the chrome visible while scope resolves
+    // so a refresh never flashes an empty white/black screen.
+    if (validLast || (workspaces[0] && defaultSpaces?.spaces?.length)) {
+      return (
+        <div className="app-shell-3 shell-skeleton" aria-hidden="true">
+          <div className="topbar">
+            <div className="topbar-left">
+              <span className="skel-chrome brand" />
+              <span className="skel-chrome line short" />
+            </div>
+            <span className="skel-chrome search" />
+            <div className="topbar-right">
+              <span className="skel-chrome tab" /><span className="skel-chrome tab" /><span className="skel-chrome tab" />
+              <span className="skel-chrome avatar" />
+            </div>
+          </div>
+          <div className="shell-body">
+            <div className="sidebar">
+              <span className="skel-chrome line" /><span className="skel-chrome line" /><span className="skel-chrome line short" />
+              <span className="skel-chrome line" /><span className="skel-chrome line" />
+            </div>
+            <div className="main-col">
+              <div className="skeleton-center">
+                <span className="skel-chrome title" />
+                <span className="skel-chrome card" />
+                <span className="skel-chrome card" />
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
   }
 
   return (
@@ -630,6 +674,7 @@ export function ShellLayout({ me }: { me: User }) {
               if (hit) setSelectedTask(hit);
               navigate(urls.tasks());
             }}
+            initialQuery={paletteQuery}
           />
         </Suspense>
       )}
