@@ -321,8 +321,12 @@ button.ghost.ok:hover { background: color-mix(in srgb, var(--ok) 14%, var(--surf
 .app-shell-3.settings-module .shell-body { grid-template-columns: 1fr; }
 
 .sidebar { background: var(--surface-2); display: flex; flex-direction: column; min-height: 0; }
-.sidebar .sb-scroll, .sidebar .sb-foot { transition: opacity var(--duration-fast) var(--ease-out); }
-.shell-body.sb-collapsed .sidebar .sb-scroll { opacity: .72; }
+.sidebar .sb-scroll, .sidebar .sb-foot {
+  transition: opacity var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+}
+/* Grid tracks still snap between two fixed widths — no per-frame reflow — but
+   the contents fade and nudge so the collapse doesn't feel like a hard cut. */
+.shell-body.sb-collapsed .sidebar .sb-scroll { opacity: .72; transform: translateX(-4px); }
 
 /* ------- Collapsible sidebar (user-toggled, persisted in localStorage) ------- */
 .sidebar.collapsed { width: 60px; }
@@ -384,7 +388,9 @@ button.ghost.ok:hover { background: color-mix(in srgb, var(--ok) 14%, var(--surf
 .main-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 
 .topbar-brand { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.topbar-logo { width: 28px; height: 28px; border-radius: var(--radius-md); display: grid; place-items: center; background: var(--accent-ink); color: var(--accent-ink-fg); flex-shrink: 0; }
+/* The SVG carries its own token-driven rounded plate, so the wrapper is just
+   an alignment box — no second background or border. */
+.topbar-logo { width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: inherit; flex-shrink: 0; }
 .topbar-brand-name { font-size: 14px; font-weight: 700; color: var(--text); white-space: nowrap; }
 .topbar-ws { position: relative; flex-shrink: 0; }
 .topbar-ws-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; padding: 6px 9px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer; }
@@ -486,30 +492,37 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
 }
 .center { grid-column: 1; grid-row: 2; flex: 1; min-width: 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; align-items: stretch; background: var(--surface); }
 .loading-screen { min-height: 100vh; display: grid; place-items: center; color: var(--muted); }
-.right-reopen { position: absolute; top: 9px; right: 12px; z-index: 15; border: 1px solid var(--border); background: var(--surface); color: var(--text-2); border-radius: var(--radius-md); padding: 7px; box-shadow: var(--shadow-sm); cursor: pointer; }
-.right-reopen:hover { background: var(--surface-2); color: var(--text); }
-
 .right-region {
   position: absolute; top: 0; right: 0; bottom: 0; z-index: 25;
   width: 320px; max-width: min(320px, 88vw);
   display: flex; min-height: 0; overflow: hidden;
   box-shadow: -18px 0 46px rgba(0, 0, 0, .12);
   transform: translateX(0);
-  transition: transform var(--duration-normal) var(--ease-out), opacity var(--duration-normal) var(--ease-out);
+  visibility: visible;
+  transition: transform var(--duration-normal) var(--ease-out), opacity var(--duration-normal) var(--ease-out), visibility 0s linear 0s;
 }
-.right-region.collapsed { transform: translateX(100%); opacity: 0; pointer-events: none; }
+.right-region.collapsed {
+  transform: translateX(100%); opacity: 0; visibility: hidden; pointer-events: none;
+  transition: transform var(--duration-normal) var(--ease-out), opacity var(--duration-normal) var(--ease-out), visibility 0s linear var(--duration-normal);
+}
 
 .right-panel { width: 100%; flex-shrink: 0; background: var(--surface); display: flex; flex-direction: column; min-height: 0; box-shadow: inset 1px 0 0 var(--border); }
 
-/* Wide desktops keep the panel docked, but the open/close snap has no
-   per-frame column animation — no reflow storm in the editor. */
+/* Wide desktops keep the panel docked. The grid track snaps (no per-frame
+   reflow), while opacity + a 12px slide give the same 160ms entrance feel as
+   the overlay drawer on smaller screens. */
 @media (min-width: 1360px) {
   .center-and-right { grid-template-columns: minmax(0, 1fr) auto; }
   .right-region {
     position: relative; grid-column: 2; grid-row: 1 / -1;
-    box-shadow: none; transform: none; transition: none;
+    box-shadow: none;
+    transform: translateX(0);
+    transition: opacity var(--duration-enter) var(--ease-out), transform var(--duration-enter) var(--ease-out), visibility 0s linear 0s;
   }
-  .right-region.collapsed { width: 0; opacity: 0; }
+  .right-region.collapsed {
+    width: 0; opacity: 0; transform: translateX(12px); visibility: hidden;
+    transition: opacity var(--duration-enter) var(--ease-out), transform var(--duration-enter) var(--ease-out), visibility 0s linear var(--duration-enter);
+  }
 }
 .rp-tabs { display: flex; align-items: center; gap: 2px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
 .rp-tab { justify-content: center; border: 0; background: transparent; color: var(--muted); padding: 8px; border-radius: var(--radius-md); }
@@ -592,9 +605,19 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
 .home-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 14px 16px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 4px; }
 .home-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; font-size: var(--text-sm); padding-bottom: 6px; }
 .home-card-head span { display: inline-flex; align-items: center; gap: 7px; }
-.home-row { justify-content: flex-start; border: 0; background: transparent; color: var(--text-2); padding: 9px 10px; border-radius: var(--radius-md); font-size: var(--text-sm); gap: 9px; text-align: left; }
+.home-row { display: flex; align-items: center; justify-content: flex-start; border: 0; background: transparent; color: var(--text-2); padding: 9px 10px; border-radius: var(--radius-md); font-size: var(--text-sm); gap: 9px; text-align: left; cursor: pointer; }
 .home-row:hover { background: var(--surface-2); }
-.home-row-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-row:focus-visible { outline: 2px solid color-mix(in srgb, var(--primary) 55%, transparent); outline-offset: -2px; }
+.home-row-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color var(--duration-fast) var(--ease-out); }
+.home-row.done .home-row-title { color: var(--muted); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); }
+.home-check {
+  flex-shrink: 0; width: 20px; height: 20px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: transparent; color: var(--muted); border-radius: var(--radius-sm);
+}
+.home-check:hover { background: var(--surface-3); color: var(--text); }
+.home-check.checked { color: var(--ok); }
+.home-check.checked svg { animation: checkPop var(--duration-normal) var(--ease-out); }
 .home-row-star { color: var(--star); flex-shrink: 0; }
 .home-qa { justify-content: flex-start; flex-direction: column; align-items: stretch; border: 1px solid var(--border); background: var(--surface); color: var(--text-2); padding: 10px 12px; border-radius: var(--radius-md); gap: 4px; text-align: left; }
 .home-qa:hover { background: var(--surface-2); }
@@ -687,7 +710,7 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
 
 /* Print (export to PDF) */
 @media print {
-  .topbar, .kb-toolbar, .sidebar, .right-panel, .right-reopen, .right-region, .page-editor-head, .fav-toggle, .draft-banner, .editor-toolbar { display: none !important; }
+  .topbar, .kb-toolbar, .sidebar, .right-panel, .right-region, .page-editor-head, .fav-toggle, .draft-banner, .editor-toolbar { display: none !important; }
   .app-shell-3, .main-col, .center-and-right, .center, .page-editor { display: block !important; height: auto !important; overflow: visible !important; }
   .page-editor { padding: 0 !important; max-width: none !important; }
   body { background: #fff !important; }

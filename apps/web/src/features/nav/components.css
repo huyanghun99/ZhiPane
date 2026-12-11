@@ -12,46 +12,29 @@
   background: var(--bg);
 }
 
-.nav-header { width: 100%; max-width: 1200px; margin-bottom: var(--space-5); }
-.nav-title {
-  font-size: var(--text-xl); line-height: var(--leading-xl);
-  letter-spacing: var(--tracking-xl); font-weight: 700; color: var(--text);
-}
-.nav-subtitle { margin-top: 3px; color: var(--muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
-
 .nav-searchwrap {
   width: 100%; max-width: 600px; position: relative; margin: 0 auto var(--space-6);
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 8px;
 }
 .nav-search-icon { position: absolute; left: 14px; color: var(--muted); width: 18px; pointer-events: none; }
 .nav-search {
-  flex: 1 1 320px; min-width: 0;
-  padding: 11px 14px 11px 42px; border-radius: var(--radius-md);
+  flex: 1 1 auto; min-width: 0;
+  padding: 10px 14px 10px 42px; border-radius: var(--radius-md);
   border: 1px solid var(--border-strong); background: var(--surface);
   font-size: var(--text-base); outline: none; color: var(--text);
   transition: border-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
 }
 .nav-search::placeholder { color: var(--muted); }
 .nav-search:focus { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); box-shadow: var(--focus-ring); }
-.nav-global-btn {
-  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
-  height: 36px; padding: 0 9px; border-radius: var(--radius-md);
-  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
-  font-size: var(--text-sm); cursor: pointer;
-}
-.nav-global-btn:hover { background: var(--surface-2); color: var(--text); }
-.nav-global-btn kbd {
-  font-family: var(--font-mono); font-size: 10px; color: var(--muted);
-  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 1px 5px;
-}
 .nav-engine-btn {
-  position: absolute; right: 8px; top: 5px; width: 26px; height: 26px; border-radius: var(--radius-sm);
-  border: none; background: transparent; color: var(--muted); cursor: pointer;
+  flex: 0 0 36px; width: 36px; height: 36px;
   display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--surface); color: var(--muted); cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
 }
-.nav-engine-btn:first-of-type { right: 36px; }
-.nav-engine-btn:hover { color: var(--text); background: var(--surface-2); }
-.nav-engine-btn.is-active { color: var(--primary); background: var(--primary-soft); }
+.nav-engine-btn:hover { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); }
+.nav-engine-btn.is-active { color: var(--primary); background: var(--primary-soft); border-color: color-mix(in srgb, var(--primary) 30%, var(--border)); }
 
 .nav-container { width: 100%; max-width: 1200px; display: flex; flex-direction: column; gap: var(--space-6); }
 .nav-empty { text-align: center; color: var(--muted); padding: var(--space-8); display: flex; flex-direction: column; gap: var(--space-3); align-items: center; }
@@ -91,8 +74,11 @@
 
 /* dnd-kit handles the visual displacement; CSS only supplies the resting
    material so the lifted card reads as a real object, not a screenshot. */
-.nav-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; min-height: 100px; padding: 4px; align-items: stretch; }
+.nav-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); grid-auto-rows: 1fr; gap: 12px; min-height: 100px; padding: 4px; align-items: stretch; }
 .nav-card {
+  /* Grid items default to min-width:auto; a long nowrap bookmark name can
+     otherwise widen its track and break the uniform square grid. */
+  width: 100%; min-width: 0; min-height: 0;
   aspect-ratio: 1 / 1;
   background: var(--surface);
   border: 1px solid var(--border); border-radius: var(--radius-lg);
@@ -100,7 +86,7 @@
   text-decoration: none; color: var(--text);
   transition: background var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out),
     box-shadow var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
-  position: relative; padding: 10px 12px; user-select: none; cursor: pointer;
+  position: relative; padding: 10px 8px; user-select: none; cursor: pointer;
 }
 .nav-card:hover {
   background: var(--surface);
@@ -156,15 +142,32 @@
 .nav-card-menu button.danger:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .nav-text-icon {
   width: 44px; height: 44px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  /* Restrained theme accent — a soft tint, not the old neon green wash. */
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--primary) 18%, var(--border));
   border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center;
-  font-size: var(--text-xl); font-weight: 600; color: var(--text-2); margin-bottom: 9px;
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  font-size: var(--text-xl); font-weight: 600; color: var(--primary); margin-bottom: 9px;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
 }
-.nav-card:hover .nav-text-icon { background: var(--surface-3); color: var(--text); }
-.nav-card span.nav-card-name { font-size: var(--text-sm); color: var(--text-2); font-weight: 500; width: 100%; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nav-card:hover span.nav-card-name { color: var(--text); }
+.nav-card:hover .nav-text-icon {
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface));
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 30%, var(--border));
+}
+.nav-card span.nav-card-name {
+  font-size: var(--text-sm); color: var(--text); font-weight: 500;
+  display: block; width: 100%; max-width: 100%; min-width: 0;
+  box-sizing: border-box; padding: 0 6px;
+  text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.nav-card:hover span.nav-card-name { color: var(--primary); }
+
+/* Touch devices have no hover: keep the direct-manipulation affordances
+   permanently discoverable instead of hiding them behind :hover. */
+@media (hover: none) {
+  .nav-card-grip, .nav-card-menu-btn { opacity: .65; }
+  .nav-grip, .nav-group-actions { opacity: .7; }
+}
 
 .nav-card.nav-add {
   border: 1px dashed var(--border-strong); background: transparent; box-shadow: none; color: var(--muted);
@@ -192,7 +195,7 @@
   padding: 7px 12px; border-radius: var(--radius-md); cursor: pointer;
   font-weight: 500; font-size: var(--text-sm);
   display: inline-flex; align-items: center; gap: 6px;
-  white-space: nowrap; transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  white-space: nowrap; transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
 }
 .nav-ctrl:hover { color: var(--text); background: var(--surface-2); }
 .nav-ctrl.primary { background: var(--accent-ink); color: var(--accent-ink-fg); font-weight: 600; }

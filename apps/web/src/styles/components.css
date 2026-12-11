@@ -132,8 +132,8 @@ input[type=checkbox]:focus, input[type=radio]:focus { box-shadow: var(--focus-ri
 .cmdk-enter { color: var(--muted); flex-shrink: 0; }
 .cmdk-empty { padding: 22px; text-align: center; color: var(--muted); font-size: 13px; }
 
-/* ------- Unified toast — top-right, light and out of the writing flow ------- */
-.toast-stack { position: fixed; top: 58px; right: 18px; z-index: 400; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; pointer-events: none; }
+/* ------- Unified toast — bottom-right, clear of the topbar and right panel controls ------- */
+.toast-stack { position: fixed; bottom: 20px; right: 20px; z-index: 400; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; pointer-events: none; }
 .toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; background: var(--surface); color: var(--text); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); padding: 10px 13px; box-shadow: var(--shadow-pop), var(--surface-inset); max-width: min(360px, 92vw); animation: toast-in var(--duration-enter) var(--ease-out); }
 .toast-icon { display: inline-flex; flex-shrink: 0; }
 .toast-success .toast-icon { color: var(--success); }
@@ -180,7 +180,7 @@ input[type=checkbox]:focus, input[type=radio]:focus { box-shadow: var(--focus-ri
 .tree-more:hover { background: var(--surface-2); }
 .tree-drop-root { margin: 6px 8px; padding: 8px; text-align: center; font-size: 12px; color: var(--muted); border: 1px dashed var(--border-strong); border-radius: var(--radius-md); background: var(--surface-2); }
 
-@keyframes toast-in { from { opacity: 0; transform: translateY(-8px) scale(.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px) scale(.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
 
 /* ------- Unified dialog (replaces native confirm/alert/prompt) ------- */
 .dialog-backdrop { position: fixed; inset: 0; z-index: 350; background: rgba(9, 9, 11, .5); backdrop-filter: blur(2px); display: grid; place-items: center; padding: 24px; animation: backdropIn var(--duration-fast) var(--ease-out); }
@@ -282,7 +282,7 @@ button.danger-solid:hover:not(:disabled) { background: var(--danger-hover); }
    instead of per-button background swaps that read as flicker. */
 .segmented { position: relative; isolation: isolate; }
 .segmented > .segmented-pill {
-  position: absolute; z-index: -1; top: 3px; bottom: 3px; left: 3px;
+  position: absolute; z-index: 0; top: 3px; bottom: 3px; left: 3px;
   width: var(--pill-w, 0px);
   transform: translateX(var(--pill-x, 0px));
   border-radius: var(--radius-sm);

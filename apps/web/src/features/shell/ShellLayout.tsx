@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, PanelRight } from 'lucide-react';
+import { BookOpen } from 'lucide-react';
 import { api, post } from '../../api';
 import { urls, routeToUrl } from '../../nav';
 import { extractText } from '../../editor/prosemirror';
@@ -623,6 +623,9 @@ export function ShellLayout({ me }: { me: User }) {
                 onOpenKbSettings={() => setKbSettingsOpen(true)}
                 fullWidth={fullWidth}
                 onToggleFullWidth={toggleFullWidth}
+                showRightPanel={showRight}
+                rightOpen={rightOpen}
+                onToggleRight={() => setRightOpen((v) => !v)}
               />
             )}
             <div className="center">{renderCenter()}</div>
@@ -638,15 +641,6 @@ export function ShellLayout({ me }: { me: User }) {
                     onClose={() => setRightOpen(false)}
                   />
                 </div>
-                {!rightOpen && (
-                  <button
-                    className="right-reopen"
-                    title="展开侧栏"
-                    onClick={() => setRightOpen(true)}
-                  >
-                    <PanelRight size={16} />
-                  </button>
-                )}
               </>
             )}
           </div>

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Archive, ChevronRight, Download, Maximize2, MoreHorizontal, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
+  Archive, ChevronRight, Download, Maximize2, MoreHorizontal, PanelRight, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
 } from 'lucide-react';
 import { LLM_STATUS_LABEL, useEditorStatus } from './editorStatus';
 import { SaveIndicator } from './SaveIndicator';
@@ -48,6 +48,12 @@ function siblingsOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
   return out;
 }
 
+/** Root-level pages — used while on the space home, where there is no crumb
+ *  chain to derive siblings from. */
+function topLevelOf(tree: TreeNode[] | undefined): TreeNode[] {
+  return (tree ?? []).filter((n) => !n.parentPageId);
+}
+
 /** Direct children of a page (the next level down). */
 function childrenOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
   const walk = (nodes: TreeNode[]): TreeNode | undefined => {
@@ -63,7 +69,7 @@ function childrenOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
  * "unstable buttons" the user reported. Left = breadcrumbs, right = the two
  * everyday actions (favourite / share) plus a "more" menu for everything else.
  */
-export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth }: {
+export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth, showRightPanel, rightOpen, onToggleRight }: {
   space: Space | null;
   spaces: Space[];
   route: MainRoute;
@@ -76,6 +82,9 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
   onOpenKbSettings?: () => void;
   fullWidth: boolean;
   onToggleFullWidth: () => void;
+  showRightPanel?: boolean;
+  rightOpen?: boolean;
+  onToggleRight?: () => void;
 }) {
   const navigate = useNavigate();
   const { status } = useEditorStatus();
@@ -236,7 +245,7 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
                 label: space.name,
                 onNavigate: () => navigate(urls.spaceHome(space.workspaceId, space.id)),
                 peerTitle: '顶层笔记',
-                peers: crumbChain.length ? siblingsOf(tree, crumbChain[0].id).map(peerPage) : [],
+                peers: crumbChain.length ? siblingsOf(tree, crumbChain[0].id).map(peerPage) : topLevelOf(tree).map(peerPage),
                 activePeerId: crumbChain[0]?.id,
                 canNewNote: true
               })}
@@ -308,6 +317,18 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
                 )}
               </div>
             </>
+          )}
+          {/* When the panel is open it has its own close button; only expose
+              the toolbar affordance once it has been collapsed. */}
+          {showRightPanel && !rightOpen && onToggleRight && (
+            <button
+              className="kb-tool panel-toggle"
+              title="展开目录"
+              aria-label="展开目录"
+              onClick={onToggleRight}
+            >
+              <PanelRight size={14} />
+            </button>
           )}
         </div>
       </div>

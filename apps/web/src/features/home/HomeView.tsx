@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowRight, Brain, CheckSquare, Clock, FileText, Loader2, PenLine, Star, Upload, Wand2
+  ArrowRight, Brain, Check, CheckSquare, Clock, FileText, Loader2, PenLine, Star, Upload, Wand2
 } from 'lucide-react';
 import { api, post } from '../../api';
 import { ImportModal } from '../../ImportModal';
@@ -11,7 +11,7 @@ import { useFavorites } from '../../hooks/useFavorites';
 import { SkeletonList } from '../../components/Skeleton';
 import { EmptyState } from '../../components/EmptyState';
 import { urls } from '../../nav';
-import { listTasks, type Task } from '../tasks/api';
+import { listTasks, updateTask, type Task } from '../tasks/api';
 import type { MainRoute, PageDetail, RagSession, Space, TreeNode, Workspace } from '../../types';
 
 function flatten(tree: TreeNode[]): TreeNode[] {
@@ -51,6 +51,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const { favorites } = useFavorites();
   const [capture, setCapture] = useState('');
   const [showImport, setShowImport] = useState(false);
+  const [doneIds, setDoneIds] = useState<Set<string>>(() => new Set());
 
   const { data: treeData, isLoading: treeLoading } = useQuery<{ tree: TreeNode[] }>({
     queryKey: ['page-tree', space.id], queryFn: () => api(`/api/pages/tree?spaceId=${space.id}`)
@@ -103,6 +104,28 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
     },
     onError: (e: Error) => toast.error(`记录失败：${e.message}`)
   });
+
+  // Mark today's tasks done without leaving Home. The row is optimistically
+  // styled as completed, then the shared queries are invalidated.
+  const completeTaskMut = useMutation({
+    mutationFn: (id: string) => updateTask(id, {
+      status: 'done', progress: 100, completedAt: new Date().toISOString()
+    }),
+    onError: (e: Error, id) => {
+      setDoneIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
+      toast.error(`完成失败：${e.message}`);
+    }
+  });
+  const completeTask = (id: string) => {
+    if (doneIds.has(id)) return;
+    setDoneIds((prev) => new Set(prev).add(id));
+    completeTaskMut.mutate(id, {
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: ['tasks-today', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['tasks-all', workspace.id] });
+      }
+    });
+  };
 
   const submitCapture = (openEditor: boolean) => {
     if (!capture.trim() || quickCapture.isPending) return;
@@ -178,15 +201,36 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
           {todayTasks.length === 0 && (
             <EmptyState icon={<CheckSquare size={26} />} title="今天没有待办" hint="收件箱清零后，在这里安排下一步行动。" />
           )}
-          {todayTasks.slice(0, 6).map((t) => (
-            <button key={t.id} className="home-row" onClick={() => onNavigate('tasks')}>
-              <CheckSquare size={15} />
-              <span className="home-row-title">{t.title}</span>
-              <span className="muted small">
-                {t.dueDate && new Date(t.dueDate).getTime() < Date.now() ? '逾期' : t.status === 'today' ? '今日' : '已排期'}
-              </span>
-            </button>
-          ))}
+          {todayTasks.slice(0, 6).map((t) => {
+            const done = doneIds.has(t.id);
+            return (
+              <div
+                key={t.id}
+                className={`home-row${done ? ' done' : ''}`}
+                role="button"
+                tabIndex={0}
+                aria-label={t.title}
+                onClick={() => onNavigate('tasks')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onNavigate('tasks'); }
+                }}
+              >
+                <button
+                  className={`home-check${done ? ' checked' : ''}`}
+                  title={done ? '已完成' : '标记完成'}
+                  aria-label={done ? '已完成' : '标记完成'}
+                  aria-pressed={done}
+                  onClick={(e) => { e.stopPropagation(); completeTask(t.id); }}
+                >
+                  {done ? <Check size={14} /> : <CheckSquare size={14} />}
+                </button>
+                <span className="home-row-title">{t.title}</span>
+                <span className="muted small">
+                  {t.dueDate && new Date(t.dueDate).getTime() < Date.now() ? '逾期' : t.status === 'today' ? '今日' : '已排期'}
+                </span>
+              </div>
+            );
+          })}
         </section>
 
         <section className="home-card">

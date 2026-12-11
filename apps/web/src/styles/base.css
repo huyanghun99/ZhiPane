@@ -20,10 +20,18 @@ h4 { font-size: var(--text-base); line-height: var(--leading-base); letter-spaci
 .muted { color: var(--muted); }
 .small { font-size: var(--text-sm); line-height: var(--leading-sm); }
 
-/* Physical press feedback — subtle, never layout-shifting. */
-button:active:not(:disabled),
-a:active,
-[role="button"]:active { transform: scale(.98); }
+/* Physical press feedback — only on compact controls. Applying this to every
+   link / role="button" made whole document rows and large cards jitter, and
+   fought with transforms such as .nav-card:hover { translateY(-2px) }. */
+button.primary:active:not(:disabled),
+button.sm:active:not(:disabled),
+.icon-btn:active:not(:disabled),
+.rail-btn:active,
+.mod-tab:active,
+.nav-ctrl:active,
+.nav-global-btn:active,
+.home-status-item:active,
+.link-btn:active { transform: scale(.97); }
 
 /* Centered loading / empty screens (the app-shell .center overrides this
    for the main column — kept here only for standalone centered views). */

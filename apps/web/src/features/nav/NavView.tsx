@@ -11,7 +11,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
-  Command, Download, GripVertical, MoreHorizontal, Pencil, Plus, Search,
+  Download, GripVertical, MoreHorizontal, Pencil, Plus, Search,
   Settings as SettingsIcon, Star, Trash2, Upload
 } from 'lucide-react';
 import { useToast } from '../../components/Toast';
@@ -23,12 +23,6 @@ import {
 } from './api';
 
 const DEFAULT_ENGINE: SearchEngine = { id: '', workspaceId: '', name: 'Bing', urlTemplate: 'https://cn.bing.com/search?q=%s', isDefault: true };
-
-/* One global search entry point. Nav keeps local bookmark filtering, but ⌘K
-   hands the query to the same command palette used everywhere else. */
-function openGlobalPalette(query = '') {
-  window.dispatchEvent(new CustomEvent('zhipane:open-palette', { detail: { query } }));
-}
 
 function SortableGroup({ group, highlighted, children, onRename, onDelete }: {
   group: NavGroup;
@@ -356,11 +350,6 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
 
   return (
     <div className="nav-view">
-      <header className="nav-header">
-        <div className="nav-title">常用导航</div>
-        <div className="nav-subtitle">工作、学习与灵感，一站直达。</div>
-      </header>
-
       <div className="nav-searchwrap">
         <Search size={18} className="nav-search-icon" />
         <input
@@ -375,9 +364,6 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
         </button>
         <button className="nav-engine-btn" title="搜索引擎设置" aria-label="搜索引擎设置" onClick={() => { setEngineDraft({ id: activeEngine.id || undefined, name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>
           <SettingsIcon size={15} />
-        </button>
-        <button className="nav-global-btn" title="用全局命令面板搜索笔记、任务与书签" onClick={() => openGlobalPalette(search.trim())}>
-          <Command size={13} /> 全局搜索 <kbd>⌘K</kbd>
         </button>
       </div>
 

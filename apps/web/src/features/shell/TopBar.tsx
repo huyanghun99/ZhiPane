@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen, CheckSquare, ChevronDown, Compass, Loader2, LogOut, Monitor, Moon,
-  Pencil, Plus, Search, Settings, Settings2, Sparkles, Sun, Trash2
+  Pencil, Plus, Search, Settings, Settings2, Sun, Trash2
 } from 'lucide-react';
 import { del, patch, post } from '../../api';
 import { useDialog } from '../../components/Dialog';
@@ -12,6 +12,19 @@ import { useSlidingPill } from '../../hooks/useSlidingPill';
 import { urls } from '../../nav';
 import type { ModuleKey, MainRoute, User, Workspace } from '../../types';
 import type { ThemeMode } from '../../theme';
+
+/** Brand mark — two offset cards with a single green node. All colours come
+ *  from theme tokens so it inverts cleanly in dark mode. */
+export function ZhiPaneLogo({ size = 22 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--accent-ink, #18181b)" />
+      <rect x="6" y="6" width="8" height="8" rx="2.5" stroke="var(--accent-ink-fg, #ffffff)" strokeWidth="1.8" strokeOpacity="0.92" />
+      <rect x="10" y="10" width="8" height="8" rx="2.5" stroke="var(--accent-ink-fg, #ffffff)" strokeWidth="1.8" strokeOpacity="0.45" />
+      <circle cx="12" cy="12" r="2" fill="var(--primary, #10b981)" />
+    </svg>
+  );
+}
 
 /**
  * Global header. Only module-stable chrome lives here: brand + knowledge-base
@@ -110,7 +123,7 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
           pinned in the centre, module switch + user menu on the right. */}
       <div className="topbar-left">
         <div className="topbar-brand">
-          <span className="topbar-logo" title="ZhiPane 知行台"><Sparkles size={18} /></span>
+          <span className="topbar-logo" title="ZhiPane 知行台"><ZhiPaneLogo size={20} /></span>
           <span className="topbar-brand-name">知行台</span>
         </div>
 
