@@ -45,7 +45,7 @@ export function CommandPalette({
   onRunSearch: (q: string) => void;
   workspaceId: string;
   spaceId?: string | null;
-  onOpenTask?: (id: string) => void;
+  onOpenTask?: (id: string, title?: string) => void;
   /** Pre-fill from another surface (e.g. the nav page's ⌘K button). */
   initialQuery?: string;
 }) {
@@ -118,7 +118,7 @@ export function CommandPalette({
         .slice(0, 5)
         .map((t) => ({
           kind: 'task', id: t.id, title: t.title, subtitle: '任务',
-          run: () => { if (onOpenTask) onOpenTask(t.id); else onNavigate('tasks'); }
+          run: () => { if (onOpenTask) onOpenTask(t.id, t.title); else onNavigate('tasks'); }
         }));
       const links: Item[] = (navData.groups ?? [])
         .flatMap((g) => g.links ?? [])
@@ -149,7 +149,16 @@ export function CommandPalette({
     const query = q.trim().toLowerCase();
     if (!query) return [{ items: commands }];
 
-    const pageHits: Item[] = flat
+    // Merge title + content matches by pageId: one page, one result, with the
+    // body snippet shown under its title.
+    type PageItem = Extract<Item, { kind: 'page' }>;
+    const pageMap = new Map<string, PageItem>();
+    const addPage = (item: PageItem) => {
+      const existing = pageMap.get(item.id);
+      if (!existing) { pageMap.set(item.id, item); return; }
+      if (!existing.subtitle && item.subtitle) pageMap.set(item.id, { ...existing, subtitle: item.subtitle });
+    };
+    flat
       .filter((n) => {
         const title = (n.title || '').toLowerCase();
         if (title.includes(query)) return true;
@@ -157,20 +166,19 @@ export function CommandPalette({
         return !!py && (py.full.includes(query) || py.initials.includes(query));
       })
       .slice(0, 8)
-      .map((n) => ({ kind: 'page', id: n.id, title: n.title || '未命名笔记' }));
-
-    const contentHitsItems: Item[] = contentHits.map((h) => ({
+      .forEach((n) => addPage({ kind: 'page', id: n.id, title: n.title || '未命名笔记' }));
+    contentHits.forEach((h) => addPage({
       kind: 'page',
       id: h.pageId ?? h.id,
       title: h.title || '未命名笔记',
       subtitle: (h.excerpt || h.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 90)
     }));
 
+    const pageItems: Item[] = [...pageMap.values()].slice(0, 12);
     const cmdHits = commands.filter((c) => c.title.toLowerCase().includes(query));
 
     const out: { label?: string; items: Item[] }[] = [];
-    if (pageHits.length) out.push({ label: '标题匹配', items: pageHits });
-    if (contentHitsItems.length) out.push({ label: '内容匹配', items: contentHitsItems });
+    if (pageItems.length) out.push({ label: '页面', items: pageItems });
     if (crossHits.length) out.push({ label: '任务与书签', items: crossHits });
     if (cmdHits.length) out.push({ label: '命令', items: cmdHits });
     out.push({ items: [{ kind: 'search', id: 'search', title: `在全部笔记中搜索「${q.trim()}」` }] });
@@ -201,6 +209,8 @@ export function CommandPalette({
             placeholder="搜索笔记（支持拼音/内容），或输入命令…"
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
+              // Leave candidate selection to the IME while composing Chinese.
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(a + 1, flatItems.length - 1)); }
               else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
               else if (e.key === 'Enter') { e.preventDefault(); if (flatItems[active]) choose(flatItems[active]); }

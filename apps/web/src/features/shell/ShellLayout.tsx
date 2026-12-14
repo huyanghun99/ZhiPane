@@ -45,6 +45,16 @@ import { NavView } from '../nav/NavView';
 import type { MainRoute, PageDetail, Space, TreeNode, User, Workspace } from '../../types';
 
 const MODULE_POSITIONS_KEY = 'zhipane:modulePositions';
+const RIGHT_WIDE_KEY = 'zhipane:right-open-wide';
+const RIGHT_NARROW_KEY = 'zhipane:right-open-narrow';
+const isWideLayout = () => typeof window !== 'undefined' && window.innerWidth >= 1360;
+function loadRightOpen(wide: boolean): boolean {
+  try {
+    const saved = localStorage.getItem(wide ? RIGHT_WIDE_KEY : RIGHT_NARROW_KEY);
+    if (saved !== null) return saved === '1';
+  } catch { /* storage may be unavailable */ }
+  return wide;
+}
 function loadModulePositions(): Record<string, string> {
   try {
     const raw = sessionStorage.getItem(MODULE_POSITIONS_KEY) ?? sessionStorage.getItem('zp.modulePositions');
@@ -86,7 +96,54 @@ export function ShellLayout({ me }: { me: User }) {
     window.addEventListener('zhipane:open-palette', onOpenPalette);
     return () => window.removeEventListener('zhipane:open-palette', onOpenPalette);
   }, []);
-  const [rightOpen, setRightOpen] = useState(true);
+  // Docked on wide screens, overlay on laptops. Each layout remembers its own
+  // choice; narrow screens start collapsed so notes are never covered.
+  const [wideLayout, setWideLayout] = useState(isWideLayout);
+  const [rightOpen, setRightOpen] = useState(() => loadRightOpen(isWideLayout()));
+  const centerRef = useRef<HTMLDivElement | null>(null);
+  const rightScrollRef = useRef(0);
+  const restoreRightScrollRef = useRef(false);
+  const rightToggleRef = useRef<HTMLButtonElement | null>(null);
+  const restoreRightFocusRef = useRef(false);
+
+  useEffect(() => {
+    const onResize = () => {
+      const next = isWideLayout();
+      if (next === wideLayout) return;
+      setWideLayout(next);
+      setRightOpen(loadRightOpen(next));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [wideLayout]);
+
+  const updateRightOpen = useCallback((next: boolean) => {
+    setRightOpen(next);
+    try { localStorage.setItem(wideLayout ? RIGHT_WIDE_KEY : RIGHT_NARROW_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+  }, [wideLayout]);
+  const openRightPanel = useCallback(() => {
+    rightScrollRef.current = centerRef.current?.scrollTop ?? 0;
+    restoreRightScrollRef.current = true;
+    updateRightOpen(true);
+  }, [updateRightOpen]);
+  const closeRightPanel = useCallback(() => {
+    restoreRightFocusRef.current = true;
+    updateRightOpen(false);
+  }, [updateRightOpen]);
+
+  useEffect(() => {
+    if (rightOpen) {
+      if (restoreRightScrollRef.current) {
+        restoreRightScrollRef.current = false;
+        if (centerRef.current) centerRef.current.scrollTop = rightScrollRef.current;
+      }
+      return;
+    }
+    if (!restoreRightFocusRef.current) return;
+    restoreRightFocusRef.current = false;
+    requestAnimationFrame(() => rightToggleRef.current?.focus());
+  }, [rightOpen]);
+
   // Sidebar collapse belongs to the shell: it changes the shell-body grid
   // track, so the main column reflows instead of leaving a ~216px dead gap.
   const [sbCollapsed, setSbCollapsed] = useState<boolean>(() => {
@@ -583,6 +640,7 @@ export function ShellLayout({ me }: { me: User }) {
             onSelectPage={onSelectPage}
             onNavigate={onNavigate}
             onNewNote={onNewNote}
+            onCreateSpace={onCreateSpace}
             collapsed={sbCollapsed}
             onToggleCollapsed={toggleSbCollapsed}
           />
@@ -625,10 +683,11 @@ export function ShellLayout({ me }: { me: User }) {
                 onToggleFullWidth={toggleFullWidth}
                 showRightPanel={showRight}
                 rightOpen={rightOpen}
-                onToggleRight={() => setRightOpen((v) => !v)}
+                rightToggleRef={rightToggleRef}
+                onToggleRight={openRightPanel}
               />
             )}
-            <div className="center">{renderCenter()}</div>
+            <div className="center" ref={centerRef}>{renderCenter()}</div>
 
             {showRight && (
               <>
@@ -638,7 +697,7 @@ export function ShellLayout({ me }: { me: User }) {
                     space={space!}
                     pageId={pageId!}
                     onOpenPage={onOpenPage}
-                    onClose={() => setRightOpen(false)}
+                    onClose={closeRightPanel}
                   />
                 </div>
               </>
@@ -663,9 +722,12 @@ export function ShellLayout({ me }: { me: User }) {
             onRunSearch={onRunSearch}
             workspaceId={workspace?.id ?? ''}
             spaceId={space?.id}
-            onOpenTask={(id) => {
-              const hit = sidebarTasks.find((t) => t.id === id);
-              if (hit) setSelectedTask(hit);
+            onOpenTask={(id, title) => {
+              // Cold start may not have the sidebar cache yet. Pass the ID
+              // straight through; TasksView syncs the full task once loaded.
+              const hit = sidebarTasks.find((t) => t.id === id)
+                ?? ({ id, title: title ?? '', status: 'inbox' } as Task);
+              setSelectedTask(hit);
               navigate(urls.tasks());
             }}
             initialQuery={paletteQuery}

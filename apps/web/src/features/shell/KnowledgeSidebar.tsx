@@ -30,7 +30,7 @@ function flatten(tree: TreeNode[]): TreeNode[] {
 
 export function KnowledgeSidebar({
   workspace, space, spaces, route, selectedPageId,
-  onPickSpace, onSelectPage, onNavigate, onNewNote,
+  onPickSpace, onSelectPage, onNavigate, onNewNote, onCreateSpace,
   collapsed, onToggleCollapsed
 }: {
   workspace: Workspace | null;
@@ -42,6 +42,7 @@ export function KnowledgeSidebar({
   onSelectPage: (id: string) => void;
   onNavigate: (r: MainRoute) => void;
   onNewNote: () => void;
+  onCreateSpace: () => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
 }) {
@@ -69,26 +70,7 @@ export function KnowledgeSidebar({
 
   const favPages = useMemo(() => flat.filter((n) => favorites.has(n.id)).slice(0, 8), [flat, favorites]);
 
-  /* ---- space CRUD (workspace CRUD moved to TopBar; no native confirm) ----
-     "+" now creates a space in one click with the backend default kind (area),
-     then opens the rename prompt — no two-row create form, no kind grouping. */
-  const createSp = useMutation({
-    mutationFn: () => post<{ space: Space }>('/api/spaces', {
-      workspaceId: workspace!.id, name: '新领域', aiPrivacyPolicy: 'inherit_workspace'
-    }),
-    onSuccess: async (r) => {
-      await qc.invalidateQueries({ queryKey: ['spaces', workspace!.id] });
-      onPickSpace(r.space);
-      toast.success('已创建领域');
-      const next = await dialog.prompt({
-        title: '命名新领域', defaultValue: r.space.name, placeholder: '输入名称', confirmText: '保存'
-      });
-      if (next && next.trim() && next.trim() !== r.space.name) {
-        renameSp.mutate({ id: r.space.id, name: next.trim() });
-      }
-    },
-    onError: (e: Error) => toast.error(`创建失败：${e.message}`)
-  });
+  /* ---- space CRUD (creation is shared with the breadcrumb via onCreateSpace) ---- */
   const renameSp = useMutation({
     mutationFn: ({ id, name }: { id: string; name: string }) => patch(`/api/spaces/${id}`, { name }),
     onSuccess: async () => { await qc.invalidateQueries({ queryKey: ['spaces', workspace!.id] }); }
@@ -266,7 +248,7 @@ export function KnowledgeSidebar({
             <div className="sb-section">
               <div className="sb-section-head">
                 <span><LayoutGrid size={13} /> 空间 <em>{spaces.length}</em></span>
-                <button className="icon-btn sb-section-add" title="添加领域" onClick={() => createSp.mutate()}><Plus size={13} /></button>
+                <button className="icon-btn sb-section-add" title="添加空间" aria-label="添加空间" onClick={onCreateSpace}><Plus size={13} /></button>
               </div>
               {spaces.map((s: Space) => (
                 <div key={s.id} className={`sb-space-row${space?.id === s.id ? ' active' : ''}`}>

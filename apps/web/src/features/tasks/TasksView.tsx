@@ -272,7 +272,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
                   ))}
                 </div>
               </div>
-            ) : (
+            ) : view === 'gantt' ? (
               <div className="tasks-rangenav">
                 <CalendarDays size={14} />
                 <span className="muted">包含无日期任务</span>
@@ -283,7 +283,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
                   <input type="date" value={filterEnd} onChange={(e) => setFilterEnd(e.target.value)} />
                 </div>
               </div>
-            )}
+            ) : null}
 
             <button className="btn-primary" onClick={() => setProjModal({ open: true, project: null })}>
               <Plus size={14} /> 项目

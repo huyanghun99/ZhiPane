@@ -120,6 +120,9 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const [engineModal, setEngineModal] = useState(false);
   const [engineDraft, setEngineDraft] = useState({ id: '' as string | undefined, name: '', urlTemplate: '' });
   const [sortByOpens, setSortByOpens] = useState(false);
+  type SearchCandidate = { key: string; label: string; run: () => void };
+  const [searchCandidates, setSearchCandidates] = useState<SearchCandidate[]>([]);
+  const [candidateIndex, setCandidateIndex] = useState(0);
 
   const invalidate = useCallback(() => qc.invalidateQueries({ queryKey: ['nav', workspaceId] }), [qc, workspaceId]);
 
@@ -169,22 +172,59 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
       : filtered;
   }, [groups, search, sortByOpens]);
 
-  const onSearch = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
+  const buildSearchCandidates = (): SearchCandidate[] => {
     let q = search.trim();
-    if (!q) return;
-    const prefix = q.match(/^(\S+)\s+(.+)$/);
+    if (!q) return [];
     let engine = activeEngine;
+    const prefix = q.match(/^(\S+)\s+(.+)$/);
     if (prefix) {
       const hit = engines.find((en) => en.name.toLowerCase() === prefix[1].toLowerCase());
       if (hit) { engine = hit; q = prefix[2]; }
     }
+    const list: SearchCandidate[] = [];
     const direct = /^https?:\/\//i.test(q) ? q : /^[\w-]+(\.[\w-]+)+/.test(q) ? `https://${q}` : null;
-    if (direct) { window.open(direct, '_blank', 'noopener,noreferrer'); setSearch(''); return; }
-    const flat = localHits.flatMap((g) => g.links);
-    if (flat.length === 1) { onOpenLink(flat[0].id, flat[0].url); setSearch(''); return; }
-    window.open(buildSearchUrl(engine.urlTemplate, q), '_blank', 'noopener,noreferrer');
+    if (direct) {
+      list.push({ key: 'direct', label: `打开网址 ${q}`, run: () => window.open(direct, '_blank', 'noopener,noreferrer') });
+    }
+    localHits.flatMap((g) => g.links).slice(0, 5).forEach((link) => {
+      list.push({
+        key: `link:${link.id}`,
+        label: `打开书签「${link.name}」`,
+        run: () => onOpenLink(link.id, link.url)
+      });
+    });
+    list.push({
+      key: 'web',
+      label: `用 ${engine.name} 搜索「${q}」`,
+      run: () => window.open(buildSearchUrl(engine.urlTemplate, q), '_blank', 'noopener,noreferrer')
+    });
+    return list;
+  };
+
+  const runCandidate = (candidate: SearchCandidate) => {
+    candidate.run();
+    setSearchCandidates([]);
+    setCandidateIndex(0);
     setSearch('');
+  };
+
+  const onSearch = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (searchCandidates.length > 0) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); setCandidateIndex((i) => (i + 1) % searchCandidates.length); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); setCandidateIndex((i) => (i - 1 + searchCandidates.length) % searchCandidates.length); return; }
+      if (e.key === 'Escape') { e.preventDefault(); setSearchCandidates([]); return; }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runCandidate(searchCandidates[candidateIndex] ?? searchCandidates[0]);
+        return;
+      }
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const list = buildSearchCandidates();
+      if (list.length) { setSearchCandidates(list); setCandidateIndex(0); }
+    }
   };
 
   const onOpenLink = (id: string, url: string) => {
@@ -355,9 +395,9 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
         <input
           className="nav-search"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => { setSearch(e.target.value); setSearchCandidates([]); setCandidateIndex(0); }}
           onKeyDown={onSearch}
-          placeholder={`过滤书签，回车用 ${activeEngine.name} 搜索网页…`}
+          placeholder={`过滤书签，回车选择打开书签或搜索网页…`}
         />
         <button className="nav-engine-btn" title="按打开次数排序" aria-label="按打开次数排序" onClick={() => setSortByOpens((v) => !v)}>
           <Star size={15} />
@@ -365,6 +405,23 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
         <button className="nav-engine-btn" title="搜索引擎设置" aria-label="搜索引擎设置" onClick={() => { setEngineDraft({ id: activeEngine.id || undefined, name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>
           <SettingsIcon size={15} />
         </button>
+        {searchCandidates.length > 0 && (
+          <div className="nav-search-results" role="listbox" aria-label="搜索结果">
+            {searchCandidates.map((candidate, i) => (
+              <button
+                key={candidate.key}
+                role="option"
+                aria-selected={i === candidateIndex}
+                className={i === candidateIndex ? 'active' : ''}
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => setCandidateIndex(i)}
+                onClick={() => runCandidate(candidate)}
+              >
+                {candidate.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {isLoading ? (

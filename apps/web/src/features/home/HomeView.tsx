@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -50,6 +50,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const toast = useToast();
   const { favorites } = useFavorites();
   const [capture, setCapture] = useState('');
+  const captureRef = useRef<HTMLTextAreaElement | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [doneIds, setDoneIds] = useState<Set<string>>(() => new Set());
 
@@ -85,15 +86,20 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const sessions = (sessData?.sessions ?? []).slice(0, 5);
 
   const quickCapture = useMutation({
-    mutationFn: ({ openEditor }: { openEditor: boolean }) => {
-      const text = capture.trim();
+    mutationFn: ({ text, openEditor }: { text: string; openEditor: boolean }) => {
       const title = text.split('\n')[0].slice(0, 60) || '快速记录';
       return post<{ page: PageDetail }>('/api/capture', {
         workspaceId: workspace.id, spaceId: space.id, title, content: text, tags: []
-      }).then((res) => ({ res, openEditor }));
+      }).then((res) => ({ res, text, openEditor }));
     },
-    onSuccess: async ({ res, openEditor }) => {
-      setCapture('');
+    onSuccess: async ({ res, text, openEditor }) => {
+      // Only clear the exact text that was submitted. A slower response must
+      // not erase a second note the user started typing meanwhile.
+      const stillSame = (captureRef.current?.value ?? '').trim() === text;
+      if (stillSame) {
+        setCapture('');
+        requestAnimationFrame(() => captureRef.current?.focus());
+      }
       await qc.invalidateQueries({ queryKey: ['page-tree', space.id] });
       if (openEditor) { onSelectPage(res.page.id); return; }
       // Stay on Home so连续记录 isn't interrupted by a navigation.
@@ -128,8 +134,9 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   };
 
   const submitCapture = (openEditor: boolean) => {
-    if (!capture.trim() || quickCapture.isPending) return;
-    quickCapture.mutate({ openEditor });
+    const text = capture.trim();
+    if (!text) return;
+    quickCapture.mutate({ text, openEditor });
   };
 
   return (
@@ -144,6 +151,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
         <PenLine size={18} className="home-capture-icon" />
         <div className="home-capture-main">
           <textarea
+            ref={captureRef}
             value={capture}
             placeholder="快速记录一个想法…（第一行作为标题）"
             rows={2}
@@ -159,8 +167,8 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
             <span className="home-capture-hint"><kbd>⌘/Ctrl</kbd> + <kbd>↵</kbd> 存入收件箱 · <kbd>⇧</kbd> 立即编辑</span>
             <button className="ghost sm" onClick={() => setShowImport(true)}><Upload size={15} /> 导入</button>
             <button className="ghost sm" onClick={onNewNote}><FileText size={15} /> 新建笔记</button>
-            <button className="ghost sm" disabled={!capture.trim() || quickCapture.isPending} onClick={() => submitCapture(true)}>记录并编辑</button>
-            <button className="primary sm" disabled={!capture.trim() || quickCapture.isPending} onClick={() => submitCapture(false)}>
+            <button className="ghost sm" disabled={!capture.trim()} onClick={() => submitCapture(true)}>记录并编辑</button>
+            <button className="primary sm" disabled={!capture.trim()} onClick={() => submitCapture(false)}>
               {quickCapture.isPending ? <Loader2 className="spin" size={15} /> : <PenLine size={15} />} 记录
             </button>
           </div>

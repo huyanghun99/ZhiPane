@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Archive, ChevronRight, Download, Maximize2, MoreHorizontal, PanelRight, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
@@ -69,7 +69,7 @@ function childrenOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
  * "unstable buttons" the user reported. Left = breadcrumbs, right = the two
  * everyday actions (favourite / share) plus a "more" menu for everything else.
  */
-export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth, showRightPanel, rightOpen, onToggleRight }: {
+export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth, showRightPanel, rightOpen, onToggleRight, rightToggleRef }: {
   space: Space | null;
   spaces: Space[];
   route: MainRoute;
@@ -85,6 +85,7 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
   showRightPanel?: boolean;
   rightOpen?: boolean;
   onToggleRight?: () => void;
+  rightToggleRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const navigate = useNavigate();
   const { status } = useEditorStatus();
@@ -322,6 +323,7 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
               the toolbar affordance once it has been collapsed. */}
           {showRightPanel && !rightOpen && onToggleRight && (
             <button
+              ref={rightToggleRef}
               className="kb-tool panel-toggle"
               title="展开目录"
               aria-label="展开目录"

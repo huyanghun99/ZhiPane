@@ -36,3 +36,4 @@ core.*
 
 # Generated source dump (RAG ingestion artifact, large)
 all-source-merged.txt
+zhipane-analysis-bundle.md
