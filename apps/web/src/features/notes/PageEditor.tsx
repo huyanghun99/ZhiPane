@@ -17,6 +17,7 @@ import { useDeletePage } from './useDeletePage';
 import { loadDraft, saveDraft, clearDraft, draftEquals, type LocalDraft } from '../../editor/draft';
 import { consumePendingScroll, scrollEditorToText } from '../../editor/scrollTo';
 import { ConflictModal } from './ConflictModal';
+import { RevisionModal } from './RevisionModal';
 import type { PageDetail, Space, TreeNode, Workspace } from '../../types';
 
 /**
@@ -61,6 +62,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const [dirty, setDirty] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [showShare, setShowShare] = useState(false);
+  const [revisionOpen, setRevisionOpen] = useState(false);
   const [pendingDraft, setPendingDraft] = useState<LocalDraft | null>(null);
   const [conflict, setConflict] = useState<{
     serverVersion: number; serverTitle?: string; serverText?: string; serverDoc: PMNode;
@@ -206,6 +208,10 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     },
     onError: handleSaveError
   });
+  // Keep the latest mutate function in a ref so effects don't re-subscribe on
+  // every keystroke when react-query swaps its mutation object.
+  const autoSaveMutateRef = useRef(autoSave.mutate);
+  autoSaveMutateRef.current = autoSave.mutate;
 
   // "立即同步" — force a save right now (save button / Ctrl-S / blur / unload
   // flush). Reuses the same autoSave pipeline; saving is automatic, this just
@@ -221,16 +227,16 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     if (!dirty || !page || pausedUntilEditRef.current) return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     autosaveTimer.current = setTimeout(() => {
-      if (!savingRef.current) autoSave.mutate();
+      if (!savingRef.current) autoSaveMutateRef.current();
     }, 2000);
     return () => { if (autosaveTimer.current) clearTimeout(autosaveTimer.current); };
-  }, [dirty, title, page?.id, autoSave, resaveTick]);
+  }, [dirty, title, doc, page?.id, resaveTick]);
 
   // Flush on blur / tab hidden / unload so work is never lost even if the 2s
   // debounce hasn't fired. Unload uses keepalive so the browser cannot cancel
   // the request mid-flight.
   useEffect(() => {
-    const flush = () => { if (dirtyRef.current && !autoSave.isPending) autoSave.mutate(); };
+    const flush = () => { if (dirtyRef.current && !savingRef.current) autoSaveMutateRef.current(); };
     const onUnload = () => {
       if (!dirtyRef.current || savingRef.current) return;
       dirtyRef.current = false;
@@ -245,7 +251,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('blur', flush);
     };
-  }, [autoSave, doSave]);
+  }, [doSave]);
 
   // Ctrl/Cmd+S → immediate sync.
   useEffect(() => {
@@ -400,6 +406,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     onDelete: () => {},
     onArchive: () => {},
     onPrint: () => {},
+    onRevisionHistory: () => {},
     onToggleFavorite: () => {}
   });
   const fav = page ? isFavorite(page.id) : false;
@@ -411,6 +418,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     onDelete: () => { void requestDelete(); },
     onArchive: () => { void requestArchive(); },
     onPrint: () => window.print(),
+    onRevisionHistory: () => setRevisionOpen(true),
     onToggleFavorite: () => {
       if (!page) return;
       const now = toggleFavorite(page.id);
@@ -436,6 +444,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
       onDelete: () => actionsRef.current.onDelete(),
       onArchive: () => actionsRef.current.onArchive(),
       onPrint: () => actionsRef.current.onPrint(),
+      onRevisionHistory: () => actionsRef.current.onRevisionHistory(),
       onToggleFavorite: () => actionsRef.current.onToggleFavorite()
     });
   }, [page?.id, page?.contentVersion, page?.llmProcessStatus, title, saveState, fav, setStatus]);
@@ -500,6 +509,19 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
           onUseTheirs={useTheirs}
           onSaveCopy={saveCopy}
           onCancel={() => { pausedUntilEditRef.current = true; setConflict(null); }}
+        />
+      )}
+
+      {revisionOpen && (
+        <RevisionModal
+          pageId={page.id}
+          onClose={() => setRevisionOpen(false)}
+          onRestored={(restored) => {
+            syncFromServer(restored, true);
+            saveDraft(restored.id, { title: restored.title, doc: restored.contentJson as PMNode, savedAt: Date.now() });
+            patchTreeNode(restored);
+            void qc.invalidateQueries({ queryKey: ['page-revisions', restored.id] });
+          }}
         />
       )}
 

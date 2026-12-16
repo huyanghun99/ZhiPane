@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Calendar as CalendarIcon, BarChart2 as GanttIcon, Columns as KanbanIcon,
-  ChevronLeft, ChevronRight, CalendarDays, Plus
+  ChevronLeft, ChevronRight, CalendarDays, Plus, X
 } from 'lucide-react';
 import type { PageDetail, Workspace } from '../../types';
 import { post, listSpaces } from '../../api';
@@ -13,17 +13,16 @@ import { useSlidingPill } from '../../hooks/useSlidingPill';
 import {
   GTD_COLUMNS,
   listProjects, createProject, updateProject,
-  listTasks, createTask, updateTask, deleteTask, duplicateTask, logFocusSession,
+  listTasks, createTask, updateTask, deleteTask, duplicateTask,
   linkTaskPage,
   type Task, type TaskStatus, type Project,
-  type ViewMode, type CalendarMode, type FocusKind
+  type ViewMode, type CalendarMode
 } from './api';
-import type { TaskFilter } from './components/TasksSidebar';
+import { isTodayTask, type TaskFilter } from './components/TasksSidebar';
 import { RightPanel } from './components/RightPanel';
 import { KanbanView } from './components/KanbanView';
 import { CalendarView } from './components/CalendarView';
 import { GanttView } from './components/GanttView';
-import { PomodoroTimer } from './components/PomodoroTimer';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ProjectModal } from './components/ProjectModal';
 import { addDays, addMonths, format, startOfDay, endOfDay } from './dateUtils';
@@ -37,11 +36,12 @@ const NAV_ITEMS: { id: ViewMode; label: string; icon: typeof CalendarIcon }[] = 
   { id: 'kanban', label: '看板', icon: KanbanIcon }
 ];
 
-export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
+export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFilterChange }: {
   workspace: Workspace;
   filter: TaskFilter;
   selectedTask: Task | null;
   onSelectTask: (t: Task | null) => void;
+  onFilterChange?: (f: TaskFilter) => void;
 }) {
   const qc = useQueryClient();
   const toast = useToast();
@@ -72,6 +72,25 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
     queryFn: () => listTasks(workspaceId, {})
   });
   const allTasks = allTasksQ.data?.tasks ?? [];
+
+  // Same scope rules as the rail: project selections and GTD buckets show
+  // active tasks only; "today" shares the sidebar's single isTodayTask rule.
+  const scopedTasks = useMemo(() => {
+    if (filter.startsWith('p_')) {
+      const projectId = filter.slice(2);
+      return allTasks.filter((t) => t.projectId === projectId && t.status !== 'done' && t.status !== 'cancelled');
+    }
+    if (filter === 'all') return allTasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled');
+    if (filter === 'today') return allTasks.filter(isTodayTask);
+    return allTasks.filter((t) => t.status === filter);
+  }, [allTasks, filter]);
+
+  // Kanban keeps every column so tasks can still be dragged across statuses;
+  // project selections and the date-based views follow the sidebar scope.
+  const visibleTasks = useMemo(
+    () => (filter.startsWith('p_') || view !== 'kanban' ? scopedTasks : allTasks),
+    [filter, view, allTasks, scopedTasks]
+  );
 
   // The task right panel now resolves notes from every active space of the
   // workspace itself (grouped by space). Never pick a hard-coded "first space"
@@ -222,14 +241,6 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
     duplicateMut.mutate({ id, overrides });
   }, [duplicateMut]);
 
-  const logSession = useCallback((input: { kind: FocusKind; durationSeconds: number; startedAt: string }) => {
-    logFocusSession(workspaceId, { taskId: selectedTask?.id ?? null, ...input }).then(() => {
-      if (selectedTask) invalidate();
-    }).catch((e: Error) => {
-      toast.error(`专注时长记录失败：${e.message}`);
-    });
-  }, [logFocusSession, selectedTask, invalidate, toast, workspaceId]);
-
   // --- gantt/calendar range helpers --------------------------------------
 
   const handleAutoFitRange = useCallback(() => {
@@ -319,6 +330,19 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
             ))}
           </div>
 
+          {filter.startsWith('p_') && (
+            <div className="tasks-filter-chip">
+              <span
+                className="tasks-filter-chip-dot"
+                style={{ background: projects.find((p) => `p_${p.id}` === filter)?.color }}
+              />
+              项目：{projects.find((p) => `p_${p.id}` === filter)?.name ?? '已选项目'}
+              <button className="tasks-filter-chip-clear" title="清除筛选" onClick={() => onFilterChange?.('all')}>
+                <X size={13} /> 清除筛选
+              </button>
+            </div>
+          )}
+
           <div className="tasks-toolbar-right">
             <button className={`ghost sm${reviewOpen ? ' is-active' : ''}`} onClick={() => setReviewOpen((v) => !v)}>周回顾</button>
             {view === 'calendar' ? (
@@ -362,7 +386,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
         <div className="tasks-canvas">
           {view === 'calendar' && (
             <CalendarView
-              tasks={allTasks}
+              tasks={visibleTasks}
               projects={projects}
               onTaskUpdate={updateTaskHandler}
               onSelectTask={setSelectedTask}
@@ -375,7 +399,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
           )}
           {view === 'gantt' && (
             <GanttView
-              tasks={allTasks}
+              tasks={visibleTasks}
               projects={projects}
               onSelectTask={setSelectedTask}
               rangeStart={new Date(filterStart)}
@@ -385,7 +409,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
           )}
           {view === 'kanban' && (
             <KanbanView
-              tasks={allTasks}
+              tasks={visibleTasks}
               projects={projects}
               onTaskUpdate={updateTaskHandler}
               onSelectTask={setSelectedTask}
@@ -406,9 +430,8 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
         onDeleteTask={deleteTaskHandler}
         onAddSubtasks={addSubtasks}
         onSelectTask={setSelectedTask}
+        onClose={() => setSelectedTask(null)}
       />
-
-      <PomodoroTimer activeTaskId={selectedTaskId} onSessionComplete={logSession} />
 
       {confirm?.open && (
         <ConfirmModal

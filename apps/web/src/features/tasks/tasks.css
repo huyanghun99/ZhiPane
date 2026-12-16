@@ -4,8 +4,7 @@
 
 /* Two-column body — board/canvas on the left, task detail fixed at 340px on
    the right. The shell-level .tasks-sidebar already occupies the 280px grid
-   column in .shell-body. The pomodoro is now a fixed bottom-right floating
-   widget, so the grid uses a single full-height row. */
+   column in .shell-body, so the grid uses a single full-height row. */
 .tasks-view {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;
@@ -30,8 +29,6 @@
   grid-row: 1;
   min-height: 0;
 }
-/* .pomo is position:fixed (see components.css) and no longer a grid item. */
-
 .tasks-canvas {
   flex: 1;
   min-height: 0;
@@ -61,13 +58,26 @@
 }
 .tasks-viewswitch button.active { background: var(--surface); color: var(--primary); box-shadow: var(--shadow-sm); font-weight: 600; }
 
+.tasks-filter-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 8px; border: 1px solid var(--primary); border-radius: 999px;
+  background: var(--primary-soft); color: var(--primary-strong); font-size: var(--text-xs); font-weight: 600;
+}
+.tasks-filter-chip-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.tasks-filter-chip-clear {
+  display: inline-flex; align-items: center; gap: 2px;
+  border: 0; background: transparent; color: inherit; cursor: pointer;
+  padding: 1px 3px; border-radius: 999px; font-size: var(--text-xs);
+}
+.tasks-filter-chip-clear:hover { background: color-mix(in srgb, var(--primary) 18%, transparent); }
+
 .btn-primary {
   display: inline-flex; align-items: center; gap: 6px;
-  background: var(--primary); color: #fff; border: none;
+  background: var(--accent-ink); color: var(--accent-ink-fg); border: none;
   padding: 8px 14px; border-radius: var(--radius-md); cursor: pointer;
   font-size: var(--text-sm); font-weight: 600; transition: background var(--duration-fast);
 }
-.btn-primary:hover { background: var(--primary-hover); }
+.btn-primary:hover { background: var(--accent-ink-hover); }
 .btn-primary:disabled { opacity: .5; cursor: not-allowed; }
 .btn-ghost {
   background: transparent; border: 1px solid var(--border-strong); color: var(--text-2);
@@ -93,7 +103,7 @@
   border: 1px solid var(--border); background: var(--surface); color: var(--text);
   font-size: var(--text-base); outline: none;
 }
-.tasks-quickadd input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.tasks-quickadd input:focus { border-color: var(--primary); box-shadow: var(--focus-ring); }
 
 /* GTD list */
 .gtd-list { display: flex; flex-direction: column; gap: var(--space-5); }
@@ -120,11 +130,11 @@
 .task-row.done .task-title { text-decoration: line-through; }
 .task-title-edit { flex: 1; font-size: var(--text-base); border: none; border-bottom: 1px solid var(--primary); background: transparent; color: var(--text); outline: none; }
 
-.task-priority, .task-status, .pomo-task {
+.task-priority, .task-status {
   border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2);
   border-radius: var(--radius-sm); padding: 4px 8px; font-size: var(--text-xs); cursor: pointer;
 }
-.task-priority:focus, .task-status:focus, .pomo-task:focus { outline: none; border-color: var(--primary); }
+.task-priority:focus, .task-status:focus { outline: none; border-color: var(--primary); }
 .task-due { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); color: var(--muted); }
 
 .icon-btn {
@@ -151,20 +161,6 @@
 .prio-high { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
 .kanban-proj { font-size: var(--text-xs); font-weight: 600; }
 .task-status.slim { width: 100%; margin-top: 2px; }
-
-/* Pomodoro */
-.pomodoro {
-  display: flex; align-items: center; gap: var(--space-3);
-  background: linear-gradient(120deg, var(--primary-soft), var(--surface));
-  border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-3) var(--space-4);
-  flex-wrap: wrap;
-}
-.pomo-modes { display: inline-flex; gap: 4px; }
-.pomo-modes button { border: 1px solid var(--border); background: var(--surface); color: var(--text-2); padding: 5px 10px; border-radius: var(--radius-sm); cursor: pointer; font-size: var(--text-xs); }
-.pomo-modes button.active { color: #fff; background: var(--primary); border-color: var(--primary); }
-.pomo-clock { font-size: var(--text-2xl); font-weight: 700; font-variant-numeric: tabular-nums; color: var(--primary-strong); letter-spacing: .02em; }
-.pomo-btn { margin-left: auto; }
-.pomo-total { font-size: var(--text-xs); }
 
 /* Modal */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: grid; place-items: center; z-index: 100; }
@@ -195,4 +191,19 @@
 @media (prefers-reduced-motion: no-preference) {
   .tasks-skeleton-bar, .tasks-skeleton-card { animation: tasks-pulse 1.4s ease-in-out infinite; }
   @keyframes tasks-pulse { 0%, 100% { opacity: .45; } 50% { opacity: .8; } }
+}
+
+.rp-close { margin-left: auto; }
+
+/* Narrow screens: one-column workbench; task detail becomes a closable drawer
+   shown only while a task is selected. */
+@media (max-width: 1024px) {
+  .tasks-view { grid-template-columns: minmax(0, 1fr); }
+  .tasks-main { grid-column: 1; }
+  .tasks-view > .right-panel {
+    position: fixed; top: 64px; right: 12px; bottom: 12px;
+    width: min(380px, calc(100vw - 24px)); z-index: 95;
+    box-shadow: var(--shadow-pop);
+  }
+  .tasks-view > .right-panel.rp-idle { display: none; }
 }

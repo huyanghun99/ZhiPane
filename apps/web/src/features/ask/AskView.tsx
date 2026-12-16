@@ -1,21 +1,23 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Brain, Loader2, Send, Sparkles, Square, Trash2 } from 'lucide-react';
-import { api, streamRag } from '../../api';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { BookmarkPlus, Brain, Copy, History, Loader2, Send, Square, Trash2 } from 'lucide-react';
+import { api, post, streamRag } from '../../api';
+import { setPendingScroll } from '../../editor/scrollTo';
+import { useToast } from '../../components/Toast';
 import { applyRagEvent, finishTurn, startTurn, type ChatCitation, type ChatMessage } from './chat';
-import type { RagSession, Space, Workspace } from '../../types';
+import type { PageDetail, RagSession, Space, Workspace } from '../../types';
 
 // Render the answer while turning inline [n] citation markers into clickable
 // badges that jump to the referenced source page (strict-citation UX).
-function renderInline(text: string, citations: ChatCitation[], onOpen: (pageId: string) => void) {
+function renderInline(text: string, citations: ChatCitation[], onOpen: (c: ChatCitation) => void) {
   const parts = text.split(/(\[\d+\]|`[^`]+`|\*\*[^*]+\*\*)/g);
   return parts.map((part, i) => {
     const cite = part.match(/^\[(\d+)\]$/);
     if (cite) {
       const c = citations[Number(cite[1]) - 1];
-      const pid = c?.pageId;
       return (
-        <button key={i} className="cite-badge" title={c?.title ?? `引用 ${cite[1]}`} onClick={() => pid && onOpen(pid)}>
+        <button key={i} className="cite-badge" title={c?.title ?? `引用 ${cite[1]}`} onClick={() => c && onOpen(c)}>
           {cite[1]}
         </button>
       );
@@ -30,7 +32,7 @@ function renderInline(text: string, citations: ChatCitation[], onOpen: (pageId: 
 
 /** Minimal Markdown renderer — enough for model answers, no new dependency. */
 function MarkdownAnswer({ answer, citations, onOpen }: {
-  answer: string; citations: ChatCitation[]; onOpen: (pageId: string) => void;
+  answer: string; citations: ChatCitation[]; onOpen: (c: ChatCitation) => void;
 }) {
   const lines = answer.split('\n');
   const blocks: React.ReactNode[] = [];
@@ -75,14 +77,14 @@ function relevanceLabel(score?: number): string {
 function SourceList({ citations, spaceName, onOpenPage }: {
   citations: ChatCitation[];
   spaceName: string;
-  onOpenPage: (id: string) => void;
+  onOpenPage: (c: ChatCitation) => void;
 }) {
   if (citations.length === 0) return null;
   return (
     <div className="chat-sources">
       {citations.map((c, i) => (
         <button key={c.chunkId ?? i} className="src-card" title={c.excerpt}
-          onClick={() => { if (c.pageId) onOpenPage(c.pageId); }}>
+          onClick={() => onOpenPage(c)}>
           <span className="src-idx">[{i + 1}]</span>
           <span className="src-main">
             <span className="src-title">{c.title || '来源'}</span>
@@ -107,14 +109,43 @@ export function AskView({ workspace, space, onOpenPage }: {
   onOpenPage: (id: string) => void;
 }) {
   const [query, setQuery] = useState('');
-  const [extended, setExtended] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [activeAssistantId, setActiveAssistantId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const qc = useQueryClient();
+  const toast = useToast();
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const location = useLocation();
+
+  const sessionsQ = useQuery<{ sessions: RagSession[] }>({
+    queryKey: ['rag-sessions', space.id],
+    queryFn: () => api(`/api/rag/sessions?spaceId=${space.id}`),
+    enabled: historyOpen
+  });
+
+  const openCitation = (c: ChatCitation) => {
+    if (!c.pageId) return;
+    if (c.excerpt) setPendingScroll(c.excerpt);
+    onOpenPage(c.pageId);
+  };
+
+  const restoreSession = useCallback((session: RagSession) => {
+    const sid = session.id;
+    setMessages([
+      { id: `restore:${sid}:user`, role: 'user', content: session.query, citations: [], status: 'done' },
+      {
+        id: `restore:${sid}:assistant`,
+        role: 'assistant',
+        content: session.answer,
+        citations: (session.citations ?? []).map((c) => ({ title: c.title, pageId: c.pageId })),
+        status: 'done'
+      }
+    ]);
+    setHistoryOpen(false);
+  }, []);
 
   // Restore a historical session when the workbench links here with ?sessionId=.
   useEffect(() => {
@@ -122,22 +153,10 @@ export function AskView({ workspace, space, onOpenPage }: {
     if (!sid) return;
     let cancelled = false;
     api<{ session: RagSession }>(`/api/rag/sessions/${sid}`)
-      .then(({ session }) => {
-        if (cancelled || !session) return;
-        setMessages([
-          { id: `restore:${sid}:user`, role: 'user', content: session.query, citations: [], status: 'done' },
-          {
-            id: `restore:${sid}:assistant`,
-            role: 'assistant',
-            content: session.answer,
-            citations: (session.citations ?? []).map((c) => ({ title: c.title, pageId: c.pageId })),
-            status: 'done'
-          }
-        ]);
-      })
+      .then(({ session }) => { if (!cancelled && session) restoreSession(session); })
       .catch(() => { /* a missing session simply leaves the new-chat state */ });
     return () => { cancelled = true; };
-  }, [location.search]);
+  }, [location.search, restoreSession]);
 
   // Keep the newest turn visible as tokens stream in.
   useEffect(() => {
@@ -157,10 +176,46 @@ export function AskView({ workspace, space, onOpenPage }: {
     setStreaming(false);
   };
 
+  const copyAnswer = async (m: ChatMessage) => {
+    try {
+      await navigator.clipboard.writeText(m.content);
+      toast.success('已复制回答');
+    } catch {
+      toast.error('复制失败，请手动选择文本');
+    }
+  };
+
+  const saveAnswer = async (m: ChatMessage) => {
+    const sources = m.citations
+      .map((c, i) => `[${i + 1}] ${c.title || '来源'}${c.pageId ? ` · /p/${c.pageId}` : ''}`)
+      .join('\n');
+    const title = `问答：${m.content.split('\n')[0].slice(0, 40) || '知识问答'}`;
+    try {
+      const { page } = await post<{ page: PageDetail }>('/api/capture', {
+        workspaceId: workspace.id,
+        spaceId: space.id,
+        title,
+        content: `${m.content}${sources ? `\n\n来源：\n${sources}` : ''}`,
+        tags: []
+      });
+      void qc.invalidateQueries({ queryKey: ['page-tree', space.id] });
+      toast.success('已存为笔记', {
+        action: { label: '查看 →', onClick: () => onOpenPage(page.id) },
+        duration: 6000
+      });
+    } catch (e) {
+      toast.error(`保存笔记失败：${(e as Error).message}`);
+    }
+  };
+
   const ask = () => {
     const question = query.trim();
     if (!question || streaming) return;
 
+    const history = messages
+      .filter((m) => m.status === 'done')
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.content }));
     const turnId = `t${++turnSeq}`;
     const assistantId = `${turnId}:assistant`;
     setMessages((prev) => startTurn(prev, turnId, question));
@@ -171,7 +226,7 @@ export function AskView({ workspace, space, onOpenPage }: {
     const ac = new AbortController();
     abortRef.current = ac;
     streamRag(
-      { workspaceId: workspace.id, spaceId: space.id, query: question, extendedThinking: extended },
+      { workspaceId: workspace.id, spaceId: space.id, query: question, extendedThinking: false, history },
       (ev) => setMessages((prev) => applyRagEvent(prev, assistantId, ev)),
       ac.signal
     )
@@ -197,18 +252,35 @@ export function AskView({ workspace, space, onOpenPage }: {
 
   return (
     <div className="chat-view">
-      <div className={`ask-head${extended ? ' extended' : ''}`}>
+      <div className="ask-head">
         <h3><Brain size={18} /> 带引用的问答 <span className="tag">strict citation</span></h3>
         <div className="ask-head-actions">
-          <label className={`switch et-switch${extended ? ' on' : ''}`} title="开启后模型会做更深入的多步推理，回答更严谨但更慢">
-            <input type="checkbox" checked={extended} onChange={(e) => setExtended(e.target.checked)} />
-            <Sparkles size={14} /> 扩展思考{extended && <span className="et-pill">已开启</span>}
-          </label>
+          <button
+            className={`chat-clear${historyOpen ? ' is-active' : ''}`}
+            title="历史记录"
+            onClick={() => setHistoryOpen((v) => !v)}
+          >
+            <History size={14} /> 历史记录
+          </button>
           {messages.length > 0 && (
             <button className="chat-clear" title="清空对话" onClick={clear}><Trash2 size={14} /> 清空</button>
           )}
         </div>
       </div>
+
+      {historyOpen && (
+        <div className="chat-history-drawer">
+          <div className="chat-history-head">历史会话 <span className="muted small">当前空间</span></div>
+          {sessionsQ.isLoading && <div className="muted small">加载中…</div>}
+          {sessionsQ.data?.sessions.length === 0 && <div className="muted small">暂无历史会话。</div>}
+          {sessionsQ.data?.sessions.map((s) => (
+            <button key={s.id} className="chat-history-item" onClick={() => restoreSession(s)}>
+              <span className="chat-history-q">{s.query}</span>
+              <span className="muted small">{s.createdAt ? new Date(s.createdAt).toLocaleString() : ''}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 && (
@@ -236,14 +308,20 @@ export function AskView({ workspace, space, onOpenPage }: {
                 <span className="muted small">已中止本轮回答</span>
               )}
               {m.content && (
-                <div className="answer-text"><MarkdownAnswer answer={m.content} citations={m.citations} onOpen={onOpenPage} /></div>
+                <div className="answer-text"><MarkdownAnswer answer={m.content} citations={m.citations} onOpen={openCitation} /></div>
               )}
               {m.role === 'assistant' && m.status === 'streaming' && <span className="stream-cursor" />}
               {m.role === 'assistant' && m.status === 'done' && m.citations.length === 0 && m.content && (
                 <p className="muted small chat-no-result">知识库中未找到直接引用，可换一种问法或切换空间。</p>
               )}
               {m.role === 'assistant' && (
-                <SourceList citations={m.citations} spaceName={space.name} onOpenPage={onOpenPage} />
+                <SourceList citations={m.citations} spaceName={space.name} onOpenPage={openCitation} />
+              )}
+              {m.role === 'assistant' && m.status === 'done' && m.content && (
+                <div className="chat-msg-actions">
+                  <button onClick={() => void copyAnswer(m)}><Copy size={12} /> 复制</button>
+                  <button onClick={() => void saveAnswer(m)}><BookmarkPlus size={12} /> 存为笔记</button>
+                </div>
               )}
             </div>
           </div>

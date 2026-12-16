@@ -11,7 +11,7 @@ import { useFavorites } from '../../hooks/useFavorites';
 import { SkeletonList } from '../../components/Skeleton';
 import { EmptyState } from '../../components/EmptyState';
 import { urls } from '../../nav';
-import { listTasks, updateTask, linkTaskPage, type Task } from '../tasks/api';
+import { listTasks, updateTask, linkTaskPage, createTask, type Task } from '../tasks/api';
 import { isSameDay } from '../tasks/dateUtils';
 import type { MainRoute, PageDetail, RagSession, Space, TreeNode, Workspace } from '../../types';
 
@@ -51,6 +51,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const toast = useToast();
   const { favorites } = useFavorites();
   const [capture, setCapture] = useState('');
+  const [captureMode, setCaptureMode] = useState<'note' | 'task'>('note');
   const captureRef = useRef<HTMLTextAreaElement | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [doneIds, setDoneIds] = useState<Set<string>>(() => new Set());
@@ -116,6 +117,30 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
     onError: (e: Error) => toast.error(`记录失败：${e.message}`)
   });
 
+  const quickTask = useMutation({
+    mutationFn: (text: string) => {
+      const [first, ...rest] = text.split('\n');
+      return createTask(workspace.id, {
+        title: first.trim().slice(0, 60) || '快速任务',
+        notes: rest.join('\n'),
+        status: 'today'
+      });
+    },
+    onSuccess: async ({ task }, text) => {
+      const stillSame = (captureRef.current?.value ?? '').trim() === text;
+      if (stillSame) {
+        setCapture('');
+        requestAnimationFrame(() => captureRef.current?.focus());
+      }
+      await qc.invalidateQueries({ queryKey: ['tasks-all', workspace.id] });
+      toast.success('已创建今日任务', {
+        action: { label: '查看 →', onClick: () => navigate(`${urls.tasks()}?taskId=${task.id}`) },
+        duration: 6000
+      });
+    },
+    onError: (e: Error) => toast.error(`创建任务失败：${e.message}`)
+  });
+
   // Mark today's tasks done without leaving Home. The row is optimistically
   // styled as completed, then the shared queries are invalidated.
   const completeTaskMut = useMutation({
@@ -164,6 +189,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const submitCapture = (openEditor: boolean) => {
     const text = capture.trim();
     if (!text) return;
+    if (captureMode === 'task') { quickTask.mutate(text); return; }
     quickCapture.mutate({ text, openEditor });
   };
 
@@ -178,13 +204,39 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
       <div className="home-capture">
         <PenLine size={18} className="home-capture-icon" />
         <div className="home-capture-main">
+          <div style={{ display: 'inline-flex', alignSelf: 'flex-start', gap: 2, padding: 3, marginBottom: 8, background: 'var(--surface-2)', borderRadius: 'var(--radius-md)' }}>
+            {([
+              { mode: 'note' as const, label: '记笔记', icon: PenLine },
+              { mode: 'task' as const, label: '建任务', icon: CheckSquare }
+            ]).map(({ mode, label, icon: Icon }) => (
+              <button
+                key={mode}
+                onClick={() => setCaptureMode(mode)}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 5, border: 0, cursor: 'pointer',
+                  padding: '4px 10px', borderRadius: 'var(--radius-sm)', fontSize: 'var(--text-xs)',
+                  background: captureMode === mode ? 'var(--surface)' : 'transparent',
+                  color: captureMode === mode ? 'var(--primary)' : 'var(--text-2)',
+                  boxShadow: captureMode === mode ? 'var(--shadow-sm)' : 'none',
+                  fontWeight: captureMode === mode ? 600 : 500
+                }}
+              >
+                <Icon size={13} /> {label}
+              </button>
+            ))}
+          </div>
           <textarea
             ref={captureRef}
             value={capture}
-            placeholder="快速记录一个想法…（第一行作为标题）"
+            placeholder={captureMode === 'task' ? '快速新建一条今日任务…' : '快速记录一个想法…（第一行作为标题）'}
             rows={2}
             onChange={(e) => setCapture(e.target.value)}
             onKeyDown={(e) => {
+              if (captureMode === 'task' && e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                e.preventDefault();
+                submitCapture(false);
+                return;
+              }
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
                 submitCapture(e.shiftKey);
@@ -192,12 +244,21 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
             }}
           />
           <div className="home-capture-actions">
-            <span className="home-capture-hint"><kbd>⌘/Ctrl</kbd> + <kbd>↵</kbd> 存入收件箱 · <kbd>⇧</kbd> 立即编辑</span>
+            <span className="home-capture-hint">
+              {captureMode === 'task'
+                ? <><kbd>↵</kbd> 或 <kbd>⌘/Ctrl</kbd> + <kbd>↵</kbd> 创建今日任务</>
+                : <><kbd>⌘/Ctrl</kbd> + <kbd>↵</kbd> 存入收件箱 · <kbd>⇧</kbd> 立即编辑</>}
+            </span>
             <button className="ghost sm" onClick={() => setShowImport(true)}><Upload size={15} /> 导入</button>
             <button className="ghost sm" onClick={onNewNote}><FileText size={15} /> 新建笔记</button>
-            <button className="ghost sm" disabled={!capture.trim()} onClick={() => submitCapture(true)}>记录并编辑</button>
+            {captureMode === 'note' && (
+              <button className="ghost sm" disabled={!capture.trim()} onClick={() => submitCapture(true)}>记录并编辑</button>
+            )}
             <button className="primary sm" disabled={!capture.trim()} onClick={() => submitCapture(false)}>
-              {quickCapture.isPending ? <Loader2 className="spin" size={15} /> : <PenLine size={15} />} 记录
+              {captureMode === 'task'
+                ? (quickTask.isPending ? <Loader2 className="spin" size={15} /> : <CheckSquare size={15} />)
+                : (quickCapture.isPending ? <Loader2 className="spin" size={15} /> : <PenLine size={15} />)}
+              {captureMode === 'task' ? '建任务' : '记录'}
             </button>
           </div>
         </div>
@@ -252,9 +313,9 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
                 role="button"
                 tabIndex={0}
                 aria-label={t.title}
-                onClick={() => onNavigate('tasks')}
+                onClick={() => navigate(`${urls.tasks()}?taskId=${t.id}`)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onNavigate('tasks'); }
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); navigate(`${urls.tasks()}?taskId=${t.id}`); }
                 }}
               >
                 <button

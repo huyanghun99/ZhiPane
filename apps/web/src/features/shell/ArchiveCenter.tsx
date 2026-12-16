@@ -4,14 +4,15 @@ import { Archive, ArchiveRestore, FileText, Layers, RefreshCw, Trash2 } from 'lu
 import {
   getArchivedSpaces, getArchivedTopics, getLifecycleSuggestions, listSpaces,
   archiveTopic, reactivateTopic, updateTopic, ignoreSuggestion, updateSpace,
-  getArchivedPages, unarchivePage, getDeletedPages, restoreDeletedPage, purgeDeletedPage,
+  getArchivedPages, unarchivePage, purgeDeletedPage,
   listTrash, restoreTrashItem, type TrashItem, type TrashEntityType
 } from '../../api';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import type { ArchivedPage, LifecycleSuggestion, MainRoute, Space, Workspace } from '../../types';
 
-type Tab = 'notes' | 'trash' | 'all-trash' | 'spaces' | 'topics' | 'suggestions';
+type Tab = 'notes' | 'all-trash' | 'spaces' | 'topics' | 'suggestions';
+type TrashFilter = TrashEntityType | 'all';
 
 const TRASH_TYPE_LABEL: Record<TrashEntityType, string> = {
   workspace: '知识库', space: '空间', page: '笔记', task: '任务', project: '项目'
@@ -45,6 +46,7 @@ export function ArchiveCenter({
   const toast = useToast();
   const dialog = useDialog();
   const [tab, setTab] = useState<Tab>('notes');
+  const [trashType, setTrashType] = useState<TrashFilter>('all');
   const [scopeWsId, setScopeWsId] = useState<string | null>(workspace?.id ?? null);
 
   // Follow the shell's current knowledge base when the user switches it.
@@ -69,11 +71,6 @@ export function ArchiveCenter({
     queryKey: ['archived-pages', scope],
     enabled: !!scope,
     queryFn: () => getArchivedPages(scope!)
-  });
-  const deletedPagesQ = useQuery({
-    queryKey: ['deleted-pages', scope],
-    enabled: !!scope,
-    queryFn: () => getDeletedPages(scope!)
   });
   // Unified recycle bin: every soft-deleted entity type in this workspace.
   const trashQ = useQuery({
@@ -139,15 +136,6 @@ export function ArchiveCenter({
     },
     onError: (e) => toast.error(`操作失败：${(e as Error).message}`)
   });
-  const restoreTrash = useMutation({
-    mutationFn: (id: string) => restoreDeletedPage(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['deleted-pages'] });
-      qc.invalidateQueries({ queryKey: ['page-tree'] });
-      toast.success('笔记已恢复，子页面也已一并恢复');
-    },
-    onError: (e) => toast.error(`恢复失败：${(e as Error).message}`)
-  });
   const purgeTrash = useMutation({
     mutationFn: (id: string) => purgeDeletedPage(id),
     onSuccess: () => {
@@ -191,8 +179,8 @@ export function ArchiveCenter({
   const archivedSpaces = archivedSpacesQ.data?.spaces ?? [];
   const activeSpaces = (activeSpacesQ.data?.spaces ?? []).filter((s) => s.lifecycleStatus !== 'archived');
   const archivedPages: ArchivedPage[] = archivedPagesQ.data?.pages ?? [];
-  const deletedPages: ArchivedPage[] = deletedPagesQ.data?.pages ?? [];
   const trashItems: TrashItem[] = trashQ.data?.items ?? [];
+  const visibleTrashItems = trashItems.filter((item) => trashType === 'all' || item.entityType === trashType);
 
   return (
     <div className="archive-page">
@@ -214,7 +202,6 @@ export function ArchiveCenter({
       <div className="archive-tabs">
         <TabButton active={tab === 'notes'} onClick={() => setTab('notes')}>已归档笔记 ({archivedPages.length})</TabButton>
         <TabButton active={tab === 'all-trash'} onClick={() => setTab('all-trash')}>回收站 ({trashItems.length})</TabButton>
-        <TabButton active={tab === 'trash'} onClick={() => setTab('trash')}>笔记回收站 ({deletedPages.length})</TabButton>
         <TabButton active={tab === 'spaces'} onClick={() => setTab('spaces')}>空间归档 ({activeSpaces.length + archivedSpaces.length})</TabButton>
         <TabButton active={tab === 'topics'} onClick={() => setTab('topics')}>已归档主题 ({archivedTopics.length})</TabButton>
         <TabButton active={tab === 'suggestions'} onClick={() => setTab('suggestions')}>归档建议 ({suggestions.length})</TabButton>
@@ -244,12 +231,29 @@ export function ArchiveCenter({
       {tab === 'all-trash' && (
         <div>
           <p className="archive-subhead">属于「{scopeName}」的全部软删除内容（知识库 / 空间 / 笔记 / 任务 / 项目），按删除时间倒序。恢复后回到对应位置。</p>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', margin: '4px 0 10px' }}>
+            {([
+              { key: 'all' as const, label: '全部' },
+              { key: 'page' as const, label: '笔记' },
+              { key: 'task' as const, label: '任务' },
+              { key: 'space' as const, label: '空间' },
+              { key: 'project' as const, label: '项目' }
+            ]).map(({ key, label }) => (
+              <button
+                key={key}
+                className={`ghost sm${trashType === key ? ' is-active' : ''}`}
+                onClick={() => setTrashType(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {trashQ.isLoading && <div className="muted small">加载中…</div>}
           {trashQ.isError && <div className="muted small">加载失败：{(trashQ.error as Error).message}</div>}
-          {!trashQ.isLoading && !trashQ.isError && trashItems.length === 0 && (
-            <div className="muted small">回收站是空的。</div>
+          {!trashQ.isLoading && !trashQ.isError && visibleTrashItems.length === 0 && (
+            <div className="muted small">当前筛选下没有回收站条目。</div>
           )}
-          {trashItems.map((item) => (
+          {visibleTrashItems.map((item) => (
             <div key={`${item.entityType}-${item.id}`} className="archive-row">
               <div className="archive-item-main">
                 <div><Trash2 size={14} /> <b>{item.title || '未命名'}</b></div>
@@ -258,41 +262,22 @@ export function ArchiveCenter({
                   {item.deletedAt ? ` · 删除于 ${new Date(item.deletedAt).toLocaleString()}` : ''}
                 </div>
               </div>
-              <button className="primary sm" disabled={restoreUnified.isPending}
-                onClick={() => restoreUnified.mutate(item)}>
-                <ArchiveRestore size={14} /> 恢复
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {tab === 'trash' && (
-        <div>
-          <p className="archive-subhead">属于「{scopeName}」的已删除笔记（含其全部子页面）。恢复会连同子页面一起回到目录树；永久删除不可撤销。</p>
-          {deletedPagesQ.isLoading && <div className="muted small">加载中…</div>}
-          {!deletedPagesQ.isLoading && deletedPages.length === 0 && (
-            <div className="muted small">回收站是空的。</div>
-          )}
-          {deletedPages.map((p) => (
-            <div key={p.id} className="archive-row">
-              <div className="archive-item-main">
-                <div><Trash2 size={14} /> <b>{p.title || '未命名笔记'}</b></div>
-                <div className="muted small">所属空间：{p.spaceName}</div>
-              </div>
               <div className="archive-item-actions">
-                <button className="primary sm" disabled={restoreTrash.isPending} onClick={() => restoreTrash.mutate(p.id)}>
+                <button className="primary sm" disabled={restoreUnified.isPending}
+                  onClick={() => restoreUnified.mutate(item)}>
                   <ArchiveRestore size={14} /> 恢复
                 </button>
-                <button className="ghost sm" disabled={purgeTrash.isPending} onClick={async () => {
-                  const ok = await dialog.confirm({
-                    title: `永久删除「${p.title || '未命名笔记'}」？`,
-                    message: '该笔记及其子页面将从数据库中彻底移除，无法恢复。',
-                    confirmText: '永久删除',
-                    danger: true
-                  });
-                  if (ok) purgeTrash.mutate(p.id);
-                }}>永久删除</button>
+                {item.entityType === 'page' && (
+                  <button className="ghost sm" disabled={purgeTrash.isPending} onClick={async () => {
+                    const ok = await dialog.confirm({
+                      title: `永久删除「${item.title || '未命名笔记'}」？`,
+                      message: '该笔记及其子页面将从数据库中彻底移除，无法恢复。',
+                      confirmText: '永久删除',
+                      danger: true
+                    });
+                    if (ok) purgeTrash.mutate(item.id);
+                  }}>永久删除</button>
+                )}
               </div>
             </div>
           ))}

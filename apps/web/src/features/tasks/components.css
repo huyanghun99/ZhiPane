@@ -1,6 +1,6 @@
 /* ============================================================
    Tasks module — ported ZenithFlow components
-   (Calendar / Gantt / Kanban / Sidebar / RightPanel / Pomodoro / Modals)
+   (Calendar / Gantt / Kanban / Sidebar / RightPanel / Modals)
    Tailwind classes translated to ZhiPane CSS-variable tokens.
    ============================================================ */
 
@@ -272,7 +272,14 @@
 .rp-link-picker { display: flex; flex-direction: column; gap: 6px; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); }
 .rp-link-picker-row { display: flex; align-items: center; gap: 6px; }
 .rp-link-picker-row select { flex: 1; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font-size: var(--text-xs); outline: none; font-family: inherit; }
-.rp-link-picker > select { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font-size: var(--text-xs); outline: none; font-family: inherit; }
+.rp-link-search { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font-size: var(--text-xs); outline: none; font-family: inherit; }
+.rp-link-search:focus { border-color: var(--primary); box-shadow: var(--focus-ring); }
+.rp-link-candidates { display: flex; flex-direction: column; gap: 2px; max-height: 200px; overflow-y: auto; }
+.rp-link-space { position: sticky; top: 0; background: var(--surface-2); color: var(--muted); font-size: var(--text-xs); font-weight: 700; padding: 4px 4px 2px; }
+.rp-link-candidate { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-2); padding: 5px 7px; cursor: pointer; font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-link-candidate:hover { background: var(--primary-soft); color: var(--primary); }
+.rp-link-create { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; border: 1px dashed var(--primary); border-radius: var(--radius-sm); background: transparent; color: var(--primary); padding: 6px 7px; cursor: pointer; font-size: var(--text-xs); }
+.rp-link-create:hover { background: var(--primary-soft); }
 .rp-link-group { display: flex; flex-direction: column; gap: 4px; }
 .rp-link-group-head { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); font-weight: 700; color: var(--text-2); }
 .rp-link-group-head span { font-size: var(--text-xs); color: var(--muted); background: var(--surface-2); border-radius: 999px; padding: 0 6px; }
@@ -283,53 +290,6 @@
 .rp-link-remove { display: grid; place-items: center; padding: 5px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--muted); cursor: pointer; }
 .rp-link-remove:hover { color: var(--danger); border-color: var(--danger); }
 .rp-link-empty { font-size: var(--text-xs); color: var(--muted); padding-left: 2px; }
-
-/* ---------------------------------------------------------------- Pomodoro
-   Fixed bottom-right floating widget. Collapsed = a small capsule button;
-   expanded = a panel that opens upward so it never covers the task canvas. */
-.pomo { position: fixed; right: 18px; bottom: 18px; z-index: 92; }
-.pomo-trigger {
-  display: inline-flex; align-items: center; gap: 6px; background: var(--surface);
-  border: 1px solid var(--border); color: var(--text-2); border-radius: 999px;
-  padding: 9px 15px; cursor: pointer; font-size: var(--text-sm); font-variant-numeric: tabular-nums;
-  box-shadow: var(--shadow-md);
-  transition: transform var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
-}
-.pomo-trigger:hover { transform: translateY(-2px); border-color: var(--primary); }
-.pomo-trigger.is-running { color: var(--primary); border-color: var(--primary); }
-.pomo-trigger.is-open { background: var(--primary-soft); border-color: var(--primary); }
-.pomo-trigger-time { font-weight: 600; }
-.pomo-backdrop { position: fixed; inset: 0; z-index: 90; }
-.pomo-pop {
-  position: absolute; bottom: calc(100% + 10px); right: 0; width: 280px; z-index: 91;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-pop); padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3);
-  animation: popIn var(--duration-fast) var(--ease-out); transform-origin: bottom right;
-}
-.pomo-pop-head { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); font-weight: 700; color: var(--primary); }
-.pomo-collapse { margin-left: auto; border: 0; background: transparent; color: var(--muted); padding: 3px; border-radius: 6px; cursor: pointer; display: inline-flex; }
-.pomo-collapse:hover { background: var(--surface-2); color: var(--text-2); }
-.pomo-dial { position: relative; display: grid; place-items: center; }
-.pomo-dial svg { width: 130px; height: 130px; transform: rotate(-90deg); }
-.pomo-dial-track { stroke: var(--surface-3); }
-.pomo-dial-fill { stroke: var(--primary); transition: stroke-dashoffset 1s linear; }
-.pomo-dial-time { position: absolute; font-size: var(--text-xl); font-weight: 700; font-variant-numeric: tabular-nums; }
-.pomo-controls { display: flex; align-items: center; justify-content: center; gap: var(--space-3); }
-.pomo-play { width: 44px; height: 44px; border-radius: 50%; background: var(--primary); color: #fff; border: none; cursor: pointer; display: grid; place-items: center; }
-.pomo-play.is-pause { background: var(--warn); }
-.pomo-reset { width: 38px; height: 38px; border-radius: 50%; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); cursor: pointer; display: grid; place-items: center; }
-.pomo-presets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.pomo-preset { padding: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); border-radius: var(--radius-sm); cursor: pointer; font-size: var(--text-xs); }
-.pomo-preset.is-active { background: var(--primary); color: #fff; border-color: var(--primary); }
-.pomo-adjust { display: flex; gap: 6px; }
-.pomo-adjust button { flex: 1; padding: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); border-radius: var(--radius-sm); cursor: pointer; font-size: var(--text-xs); }
-.pomo-adjust button:hover { border-color: var(--primary); color: var(--primary); }
-.pomo-note { font-size: var(--text-xs); color: var(--muted); text-align: center; }
-
-@media (max-width: 900px) {
-  .pomo { right: 12px; bottom: 12px; }
-  .pomo-pop { width: min(280px, calc(100vw - 24px)); }
-}
 
 /* ---------------------------------------------------------------- Modals (tm-*) */
 .tm-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; z-index: 100; }

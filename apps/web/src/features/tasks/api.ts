@@ -7,7 +7,6 @@ import { api, post, patch, del } from '../../api';
 export type TaskStatus = 'inbox' | 'today' | 'next' | 'waiting' | 'someday' | 'done' | 'scheduled' | 'cancelled';
 export type TaskPriority = 'none' | 'low' | 'medium' | 'high';
 export type RecurrenceUnit = 'day' | 'week' | 'month' | 'year';
-export type FocusKind = 'focus' | 'short_break' | 'long_break';
 export type ViewMode = 'calendar' | 'gantt' | 'kanban';
 export type CalendarMode = 'day' | 'week' | 'month';
 
@@ -60,17 +59,6 @@ export interface Task {
   parentTaskId: string | null;
   createdAt: string;
   updatedAt: string;
-}
-
-export interface FocusSession {
-  id: string;
-  workspaceId: string;
-  taskId: string | null;
-  userId: string;
-  startedAt: string;
-  endedAt: string | null;
-  durationSeconds: number;
-  kind: FocusKind;
 }
 
 /** GTD buckets shown in the sidebar and as kanban columns. */
@@ -207,21 +195,6 @@ export function createTaskFromPage(
   input: { title: string; status?: TaskStatus; priority?: TaskPriority; projectId?: string; dueDate?: string }
 ): Promise<{ task: Task }> {
   return post(`/api/pages/${pageId}/tasks`, wsBody(workspaceId, input));
-}
-
-// -------------------------------------------------------- focus sessions
-export function logFocusSession(workspaceId: string, input: {
-  taskId?: string | null;
-  kind?: FocusKind;
-  durationSeconds?: number;
-  startedAt?: string;
-}): Promise<{ session: FocusSession }> {
-  return post('/api/tasks/focus', wsBody(workspaceId, input));
-}
-export function listFocusSessions(workspaceId: string, taskId?: string): Promise<{ sessions: FocusSession[] }> {
-  const p = wsParams(workspaceId);
-  if (taskId) p.set('taskId', taskId);
-  return api(`/api/tasks/focus?${p}`);
 }
 
 // ------------------------------------------------------------------- AI

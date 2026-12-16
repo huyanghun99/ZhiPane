@@ -72,6 +72,13 @@ ragRoutes.post('/ask/stream', rateLimitMiddleware('rag.ask.stream'), zValidator(
               query: input.query, answer, citations
             }).returning();
             sessionId = session?.id;
+            if (input.spaceId) {
+              for (const cit of citations as Array<{ topicId?: string }>) {
+                if (cit.topicId) {
+                  await recordActivity({ workspaceId: input.workspaceId, spaceId: input.spaceId, entityType: 'topic', entityId: cit.topicId, eventType: 'rag_citation', userId: user.id }).catch(() => {});
+                }
+              }
+            }
             send({ type: 'done', answer, sessionId });
             continue;
           }

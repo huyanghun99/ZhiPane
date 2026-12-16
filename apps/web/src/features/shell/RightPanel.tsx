@@ -112,7 +112,7 @@ export function RightPanel({ workspace, space, pageId, onOpenPage, onClose }: {
           <SummaryTab workspace={workspace} space={space} pageId={pageId} onOpenPage={onOpenPage} />
         )}
         {tab === 'tags' && <TagsTab pageId={pageId} />}
-        {tab === 'related' && <RelatedTab pageId={pageId} onOpenPage={onOpenPage} />}
+        {tab === 'related' && <RelatedTab pageId={pageId} space={space} onOpenPage={onOpenPage} />}
         {tab === 'backlinks' && <BacklinksTab pageId={pageId} onOpenPage={onOpenPage} />}
         {tab === 'tasks' && <TasksTab workspaceId={workspace.id} pageId={pageId} />}
         {tab === 'outline' && (
@@ -441,7 +441,8 @@ function BacklinksTab({ pageId, onOpenPage }: { pageId: string; onOpenPage: (id:
 type GNode = { id: string; type: 'page' | 'topic'; label: string };
 type GEdge = { id: string; source: string; target: string; confidence?: number };
 
-function RelatedTab({ pageId, onOpenPage }: { pageId: string; onOpenPage: (id: string) => void }) {
+function RelatedTab({ pageId, space, onOpenPage }: { pageId: string; space: Space; onOpenPage: (id: string) => void }) {
+  const navigate = useNavigate();
   const { data, isLoading, isError } = useQuery<{ nodes: GNode[]; edges: GEdge[] }>({
     queryKey: ['related', pageId],
     queryFn: () => api(`/api/graph/around-page/${pageId}`)
@@ -473,7 +474,10 @@ function RelatedTab({ pageId, onOpenPage }: { pageId: string; onOpenPage: (id: s
   return (
     <div className="rp-related">
       {related.map((n) => (
-        <button key={n.id} className="rp-related-item" onClick={() => n.type === 'page' && onOpenPage(n.id)}>
+        <button key={n.id} className="rp-related-item" onClick={() => {
+          if (n.type === 'page') onOpenPage(n.id);
+          else navigate(`${urls.wiki(space.id)}?topicId=${n.id}`);
+        }}>
           <span className={`rp-related-kind ${n.type}`}>{n.type === 'page' ? '笔记' : '主题'}</span>
           <span className="rp-related-title">{n.label}</span>
           <span className="rel-bar" title={`相关度 ${Math.round(n.score)}%`}>

@@ -50,7 +50,7 @@ export function SearchView({ workspace, space, spaces, initialQuery, onOpenPage 
   const terms = useMemo(() => extractTerms(query), [query]);
   const spaceName = useMemo(() => {
     const map = new Map(spaces.map((s) => [s.id, s.name]));
-    return (id?: string) => (id ? map.get(id) ?? '其他 Space' : '');
+    return (id?: string) => (id ? map.get(id) ?? '其他空间' : '');
   }, [spaces]);
 
   return (
@@ -62,8 +62,8 @@ export function SearchView({ workspace, space, spaces, initialQuery, onOpenPage 
           onKeyDown={(e) => { if (e.key === 'Enter') run(); }} />
         {loading && <Loader2 className="spin search-spin" size={15} />}
         <div className="seg">
-          <button className={scope === 'space' ? 'active' : ''} onClick={() => setScope('space')}>本 Space</button>
-          <button className={scope === 'workspace' ? 'active' : ''} onClick={() => setScope('workspace')}>全部</button>
+          <button className={scope === 'space' ? 'active' : ''} onClick={() => setScope('space')}>当前空间</button>
+          <button className={scope === 'workspace' ? 'active' : ''} onClick={() => setScope('workspace')}>全部空间</button>
         </div>
         <div className="seg">
           {(['keyword', 'hybrid', 'vector'] as const).map((m) => (
@@ -76,12 +76,12 @@ export function SearchView({ workspace, space, spaces, initialQuery, onOpenPage 
       </div>
       <div className="search-hint">
         <span>提示：</span>
-        <kbd>⌘/Ctrl</kbd> + <kbd>K</kbd> 随时唤起搜索 · 输入即实时检索 · 「全部」跨所有可读 Space
+        <kbd>⌘/Ctrl</kbd> + <kbd>K</kbd> 随时唤起搜索 · 输入即实时检索 · 「全部空间」跨所有可读空间
       </div>
       {error && <p className="error">{String(error.message)}</p>}
       <div className="results">
         {query.trim() && !loading && results.length === 0 && (
-          <EmptyState icon={<Search size={32} />} title="没有匹配的结果" hint="试试更换关键词，或切换到「语义」模式，或选择「全部」范围。" />
+          <EmptyState icon={<Search size={32} />} title="没有匹配的结果" hint="试试更换关键词，或切换到「语义」模式，或选择「全部空间」范围。" />
         )}
         {results.map((r: SearchResult, i) => (
           <button className="result-card" key={r.pageId ?? r.id ?? i} onClick={() => r.pageId && onOpenPage(r.pageId)}>
@@ -89,7 +89,6 @@ export function SearchView({ workspace, space, spaces, initialQuery, onOpenPage 
               <b>{highlight(r.title, terms)}</b>
               {scope === 'workspace' && r.spaceId && <span className="tag space">{spaceName(r.spaceId)}</span>}
               {r.source && <span className="tag">{r.source === 'both' ? '关键词+语义' : r.source === 'bm25' ? '关键词' : '语义'}</span>}
-              {typeof r.score === 'number' && <span className="muted small">score {r.score.toFixed(3)}</span>}
             </div>
             {(r.excerpt || r.content || r.snippet) && <p className="muted">{highlight(r.excerpt ?? r.snippet ?? r.content, terms)}</p>}
           </button>

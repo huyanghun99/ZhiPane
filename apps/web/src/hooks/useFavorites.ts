@@ -1,62 +1,48 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { getFavorites, favoritePage, unfavoritePage } from '../api';
 
 /**
- * Client-side favorites (Phase 3).
- *
- * Phase 3 is a UI-architecture task with no new backend endpoints, so a page's
- * "收藏" flag is persisted in localStorage and kept in sync across every
- * mounted component via a custom window event.
+ * Favorites are now persisted per user on the server. The public return
+ * signature is unchanged ({ favorites, isFavorite, toggle, remove }) so all
+ * callers keep working; optimistic updates make toggles feel local.
  */
-const KEY = 'zhipane:favorites:v1';
-const EVENT = 'zhipane:favorites-changed';
-
-function read(): Set<string> {
-  try {
-    const raw = localStorage.getItem(KEY) ?? localStorage.getItem('zhipane.favorites.v1');
-    if (!raw) return new Set();
-    const arr = JSON.parse(raw) as string[];
-    return new Set(Array.isArray(arr) ? arr : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function write(set: Set<string>) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify([...set]));
-  } catch {
-    /* ignore quota / privacy-mode errors */
-  }
-  window.dispatchEvent(new Event(EVENT));
-}
-
 export function useFavorites() {
-  const [ids, setIds] = useState<Set<string>>(() => read());
+  const qc = useQueryClient();
+  const { data } = useQuery({ queryKey: ['favorites'], queryFn: getFavorites });
+  const ids = new Set<string>(data?.favorites ?? []);
 
-  useEffect(() => {
-    const sync = () => setIds(read());
-    window.addEventListener(EVENT, sync);
-    window.addEventListener('storage', sync);
-    return () => {
-      window.removeEventListener(EVENT, sync);
-      window.removeEventListener('storage', sync);
-    };
-  }, []);
+  const mutation = useMutation({
+    mutationFn: ({ id, next }: { id: string; next: boolean }) =>
+      next ? favoritePage(id) : unfavoritePage(id),
+    onMutate: async ({ id, next }) => {
+      await qc.cancelQueries({ queryKey: ['favorites'] });
+      const previous = qc.getQueryData<{ favorites: string[] }>(['favorites']);
+      qc.setQueryData<{ favorites: string[] }>(['favorites'], (old) => {
+        const nextIds = new Set(old?.favorites ?? []);
+        if (next) nextIds.add(id);
+        else nextIds.delete(id);
+        return { favorites: [...nextIds] };
+      });
+      return { previous };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.previous) qc.setQueryData(['favorites'], ctx.previous);
+    },
+    onSettled: () => { void qc.invalidateQueries({ queryKey: ['favorites'] }); }
+  });
 
   const isFavorite = useCallback((id: string) => ids.has(id), [ids]);
 
   const toggle = useCallback((id: string) => {
-    const next = read();
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    write(next);
-    return next.has(id);
-  }, []);
+    const next = !ids.has(id);
+    mutation.mutate({ id, next });
+    return next;
+  }, [ids, mutation]);
 
   const remove = useCallback((id: string) => {
-    const next = read();
-    if (next.delete(id)) write(next);
-  }, []);
+    mutation.mutate({ id, next: false });
+  }, [mutation]);
 
   return { favorites: ids, isFavorite, toggle, remove };
 }

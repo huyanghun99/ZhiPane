@@ -32,6 +32,7 @@ export interface EditorStatus {
   onDelete?: () => void;
   onArchive?: () => void;
   onPrint?: () => void;
+  onRevisionHistory?: () => void;
   onToggleFavorite?: () => void;
 }
 

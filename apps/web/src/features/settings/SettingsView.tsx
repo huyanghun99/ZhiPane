@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { KeyRound, LogOut, Save } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { post, getAiConfig, saveAiConfig, getAppSettings, saveAppSettings } from '../../api';
+import { post, getAiConfig, saveAiConfig, testAiConfig, getAppSettings, saveAppSettings } from '../../api';
 import type { User } from '../../types';
 import { AgentSettings } from './AgentSettings';
 
@@ -13,6 +13,14 @@ const DRIVERS = [
   { value: 'gemini', label: 'Gemini' }
 ];
 
+/** One-click vendor presets — deliberately never touch API keys. */
+const AI_PRESETS = [
+  { label: 'DeepSeek', driver: 'openai-compatible', baseUrl: 'https://api.deepseek.com/v1', completionModel: 'deepseek-chat', embeddingModel: 'text-embedding-3-small', embeddingDimension: 1536 },
+  { label: 'OpenAI', driver: 'openai', baseUrl: 'https://api.openai.com/v1', completionModel: 'gpt-4o-mini', embeddingModel: 'text-embedding-3-small', embeddingDimension: 1536 },
+  { label: '智谱 GLM', driver: 'openai-compatible', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', completionModel: 'glm-4-flash', embeddingModel: 'embedding-3', embeddingDimension: 1024 },
+  { label: 'Ollama 本地', driver: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', completionModel: 'llama3.1', embeddingModel: 'nomic-embed-text', embeddingDimension: 768 }
+];
+
 const fieldStyle: React.CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
@@ -21,9 +29,9 @@ const fieldStyle: React.CSSProperties = {
 };
 const inputStyle: React.CSSProperties = {
   padding: '6px 8px',
-  border: '1px solid var(--border, #d0d4dc)',
+  border: '1px solid var(--border-strong)',
   borderRadius: 6,
-  background: 'var(--input-bg, #fff)',
+  background: 'var(--surface)',
   color: 'var(--text, #111)'
 };
 
@@ -90,6 +98,17 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
     }
   });
 
+  const testConn = useMutation({ mutationFn: testAiConfig });
+
+  const applyPreset = (p: typeof AI_PRESETS[number]) => {
+    setDriver(p.driver);
+    setBaseUrl(p.baseUrl);
+    setCompletionModel(p.completionModel);
+    setEmbeddingBaseUrl(p.baseUrl);
+    setEmbeddingModel(p.embeddingModel);
+    setEmbeddingDimension(p.embeddingDimension);
+  };
+
   const { data: appSettings } = useQuery({
     queryKey: ['app-settings'],
     queryFn: getAppSettings
@@ -153,6 +172,20 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
             <br />
             <b>生效优先级：</b>个人覆盖 → 空间 → 知识库 → 实例默认。下方「实例级设置」由管理员维护，个人设置仅对你生效。当前驱动为 mock 时，问答与 AI 整理返回的是演示结果。
           </p>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <span className="muted" style={{ fontSize: 12 }}>一键预设：</span>
+            {AI_PRESETS.map((p) => (
+              <button key={p.label} className="ghost sm" onClick={() => applyPreset(p)}>{p.label}</button>
+            ))}
+            <span className="muted small" style={{ fontSize: 11 }}>仅填接口与模型，不覆盖你已输入的 Key。</span>
+          </div>
+
+          {driver === 'mock' && (
+            <div style={{ fontSize: 12, padding: '8px 10px', borderRadius: 6, background: 'color-mix(in srgb, var(--warn) 14%, var(--surface))', color: 'var(--warn)' }}>
+              当前为 Mock 模式：问答与 AI 整理返回演示结果，不会调用真实模型。填好 Key 后请保存并测试连接。
+            </div>
+          )}
 
           <label style={fieldStyle}>
             <span>驱动</span>
@@ -233,9 +266,31 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
             <div className="muted" style={{ color: 'var(--success)', fontSize: 12 }}>已保存。</div>
           )}
 
-          <div>
+          {testConn.data && (
+            <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ color: testConn.data.ok ? 'var(--success)' : 'var(--danger)' }}>
+                {testConn.data.ok ? '连接正常' : '连接测试未通过'}
+              </div>
+              <div className="muted">
+                对话：{testConn.data.chat.ok ? `${testConn.data.chat.latencyMs} ms` : (testConn.data.chat.error ?? '失败')}
+              </div>
+              <div className="muted">
+                向量化：{testConn.data.embedding.ok
+                  ? `${testConn.data.embedding.latencyMs} ms · ${testConn.data.embedding.dimension} 维`
+                  : (testConn.data.embedding.error ?? '失败')}
+              </div>
+            </div>
+          )}
+          {testConn.isError && (
+            <div style={{ color: 'var(--danger)', fontSize: 12 }}>测试失败：{(testConn.error as Error).message}</div>
+          )}
+
+          <div style={{ display: 'flex', gap: 8 }}>
             <button className="ghost sm" disabled={save.isPending || isLoading} onClick={() => save.mutate()}>
               <Save size={14} /> {save.isPending ? '保存中…' : '保存'}
+            </button>
+            <button className="ghost sm" disabled={testConn.isPending} onClick={() => testConn.mutate()}>
+              {testConn.isPending ? '测试中…' : '测试连接'}
             </button>
           </div>
         </div>

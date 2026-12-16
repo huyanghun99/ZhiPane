@@ -58,6 +58,42 @@ pageRoutes.get('/archived', async (c) => {
   return c.json({ pages: rows.rows });
 });
 
+// Favorites (cross-device). Must be registered before GET /:pageId.
+pageRoutes.get('/favorites', async (c) => {
+  const user = c.get('user');
+  const rows = await db.execute(sql`
+    SELECT uf.page_id AS "pageId"
+    FROM user_favorites uf
+    JOIN pages p ON p.id = uf.page_id AND p.deleted_at IS NULL
+    WHERE uf.user_id = ${user.id}::uuid
+  `);
+  return c.json({ favorites: rows.rows.map((r) => r.pageId) });
+});
+
+pageRoutes.post('/:pageId/favorite', async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  const [row] = await db.select({ spaceId: pages.spaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
+  if (!row) return c.json({ error: 'Not found' }, 404);
+  if (!(await canViewSpace(user.id, row.spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  await db.execute(sql`
+    INSERT INTO user_favorites (user_id, page_id)
+    VALUES (${user.id}::uuid, ${pageId}::uuid)
+    ON CONFLICT DO NOTHING
+  `);
+  return c.json({ ok: true, favorite: true });
+});
+
+pageRoutes.delete('/:pageId/favorite', async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  await db.execute(sql`
+    DELETE FROM user_favorites
+    WHERE user_id = ${user.id}::uuid AND page_id = ${pageId}::uuid
+  `);
+  return c.json({ ok: true, favorite: false });
+});
+
 // Recycle bin. Must be registered before GET /:pageId.
 pageRoutes.get('/deleted', async (c) => {
   const user = c.get('user');

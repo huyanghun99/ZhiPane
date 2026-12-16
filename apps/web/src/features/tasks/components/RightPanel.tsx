@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { Fragment, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -10,7 +10,7 @@ import {
   GTD_COLUMNS, PRIORITY_META, aiBreakdown, aiPrioritize,
   listTaskLinks, linkTaskPage, unlinkTaskPage
 } from '../api';
-import { api, listSpaces } from '../../../api';
+import { api, post, listSpaces } from '../../../api';
 import { useToast } from '../../../components/Toast';
 import { urls } from '../../../nav';
 import type { Space } from '../../../types';
@@ -26,6 +26,7 @@ interface RightPanelProps {
   onDeleteTask: (id: string) => void;
   onAddSubtasks: (tasks: Partial<Task>[]) => void;
   onSelectTask: (task: Task | null) => void;
+  onClose?: () => void;
 }
 
 const URL_RE = /(https?:\/\/[^\s]+)/g;
@@ -37,6 +38,7 @@ const RELATION_GROUPS: { key: TaskPageRelation; label: string }[] = [
 ];
 
 type PageGroup = { spaceId: string; spaceName: string; pages: { id: string; title: string }[] };
+type PagePickerData = { groups: PageGroup[]; activeSpaces: Space[] };
 
 /**
  * Multi-select task ↔ note links. The picker lists pages from *every* active
@@ -49,7 +51,7 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [relation, setRelation] = useState<TaskPageRelation>('reference');
-  const [pageId, setPageId] = useState('');
+  const [pageQuery, setPageQuery] = useState('');
 
   const linksQ = useQuery({
     queryKey: ['task-links', workspaceId, taskId],
@@ -59,7 +61,7 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
 
   // Listing pages needs one request per space, so only load them when the
   // picker is actually opened instead of on every task selection.
-  const pagesQ = useQuery<PageGroup[]>({
+  const pagesQ = useQuery<PagePickerData>({
     queryKey: ['workspace-page-groups', workspaceId],
     enabled: pickerOpen,
     queryFn: async () => {
@@ -69,9 +71,20 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
         const { pages } = await api<{ pages: { id: string; title: string }[] }>(`/api/pages?spaceId=${s.id}`);
         return { spaceId: s.id, spaceName: s.name, pages };
       }));
-      return groups.filter((g: PageGroup) => g.pages.length > 0);
+      return { groups: groups.filter((g: PageGroup) => g.pages.length > 0), activeSpaces: active };
     }
   });
+
+  const q = pageQuery.trim().toLowerCase();
+  const candidates = useMemo(() => {
+    const all = (pagesQ.data?.groups ?? []).flatMap((g) =>
+      g.pages.map((p) => ({ ...p, spaceName: g.spaceName }))
+    );
+    return (q ? all.filter((p) => p.title.toLowerCase().includes(q)) : all).slice(0, 30);
+  }, [pagesQ.data, q]);
+  const hasExactMatch = (pagesQ.data?.groups ?? []).some((g) =>
+    g.pages.some((p) => p.title.trim().toLowerCase() === q)
+  );
 
   const invalidate = useCallback(() => {
     qc.invalidateQueries({ queryKey: ['task-links', workspaceId, taskId] });
@@ -82,7 +95,7 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
   const addMut = useMutation({
     mutationFn: ({ pageId: pid, relationType }: { pageId: string; relationType: TaskPageRelation }) =>
       linkTaskPage(workspaceId, taskId, { pageId: pid, relationType }),
-    onSuccess: () => { setPageId(''); invalidate(); toast.success('已关联笔记'); },
+    onSuccess: () => { setPageQuery(''); invalidate(); toast.success('已关联笔记'); },
     onError: (e: Error) => toast.error(`关联失败：${e.message}`)
   });
   const removeMut = useMutation({
@@ -91,10 +104,23 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
     onError: (e: Error) => toast.error(`移除失败：${e.message}`)
   });
 
-  const add = () => {
-    if (!pageId) return;
-    addMut.mutate({ pageId, relationType: relation });
-  };
+  const createAndLinkMut = useMutation({
+    mutationFn: async (title: string) => {
+      const spaceId = pagesQ.data?.activeSpaces?.[0]?.id;
+      if (!spaceId) throw new Error('当前工作区没有可用空间');
+      const { page } = await post<{ page: { id: string } }>('/api/pages', { spaceId, title, textContent: '' });
+      await linkTaskPage(workspaceId, taskId, { pageId: page.id, relationType: relation });
+      return page;
+    },
+    onSuccess: (page) => {
+      setPageQuery('');
+      setPickerOpen(false);
+      invalidate();
+      toast.success('已新建并关联笔记');
+      navigate(urls.page(page.id));
+    },
+    onError: (e: Error) => toast.error(`新建关联失败：${e.message}`)
+  });
 
   return (
     <div className="rp-section rp-links">
@@ -109,16 +135,43 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
             <select value={relation} onChange={(e) => setRelation(e.target.value as TaskPageRelation)}>
               {RELATION_GROUPS.map((g) => <option key={g.key} value={g.key}>{g.label}</option>)}
             </select>
-            <button className="btn-secondary sm" disabled={!pageId || addMut.isPending} onClick={add}>添加</button>
           </div>
-          <select value={pageId} onChange={(e) => setPageId(e.target.value)} disabled={pagesQ.isLoading}>
-            <option value="">{pagesQ.isLoading ? '加载笔记…' : '从当前工作区选择笔记…'}</option>
-            {pagesQ.data?.map((g) => (
-              <optgroup key={g.spaceId} label={g.spaceName}>
-                {g.pages.map((p) => <option key={p.id} value={p.id}>{p.title || '未命名笔记'}</option>)}
-              </optgroup>
-            ))}
-          </select>
+          <input
+            className="rp-link-search"
+            value={pageQuery}
+            onChange={(e) => setPageQuery(e.target.value)}
+            placeholder="搜索笔记标题或输入新标题…"
+          />
+          {pagesQ.isLoading ? (
+            <div className="rp-link-empty">加载笔记…</div>
+          ) : (
+            <div className="rp-link-candidates">
+              {candidates.length === 0 && !q && <div className="rp-link-empty">当前工作区暂无笔记，输入标题可直接新建。</div>}
+              {candidates.map((p, i) => (
+                <Fragment key={p.id}>
+                  {(i === 0 || candidates[i - 1].spaceName !== p.spaceName) && (
+                    <div className="rp-link-space">{p.spaceName}</div>
+                  )}
+                  <button
+                    className="rp-link-candidate"
+                    disabled={addMut.isPending}
+                    onClick={() => addMut.mutate({ pageId: p.id, relationType: relation })}
+                  >
+                    <FileText size={12} /> {p.title || '未命名笔记'}
+                  </button>
+                </Fragment>
+              ))}
+              {q && !hasExactMatch && (
+                <button
+                  className="rp-link-create"
+                  disabled={createAndLinkMut.isPending}
+                  onClick={() => createAndLinkMut.mutate(pageQuery.trim())}
+                >
+                  <PlusCircle size={13} /> 新建笔记「{pageQuery.trim()}」并关联
+                </button>
+              )}
+            </div>
+          )}
           {pagesQ.isError && <div className="rp-ai-error">笔记列表加载失败：{(pagesQ.error as Error).message}</div>}
         </div>
       )}
@@ -181,7 +234,7 @@ function NotesView({ text, onClick }: { text: string; onClick: () => void }) {
 }
 
 export function RightPanel({
-  workspaceId, task, tasks, projects, onUpdateTask, onAddTask, onDeleteTask, onAddSubtasks, onSelectTask
+  workspaceId, task, tasks, projects, onUpdateTask, onAddTask, onDeleteTask, onAddSubtasks, onSelectTask, onClose
 }: RightPanelProps) {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -301,10 +354,15 @@ export function RightPanel({
   };
 
   return (
-    <aside className="right-panel">
+    <aside className={`right-panel${task ? '' : ' rp-idle'}`}>
       <div className="rp-head">
         <Clock size={14} />
         <span>{task ? '任务详情' : '专注实验室'}</span>
+        {task && onClose && (
+          <button className="icon-btn rp-close" title="关闭详情" aria-label="关闭详情" onClick={onClose}>
+            <X size={14} />
+          </button>
+        )}
       </div>
 
       <div className="rp-body">

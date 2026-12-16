@@ -4,10 +4,64 @@ import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
 import { aiConfigs } from '@zhipane/db';
 import { saveAiConfigSchema } from '@zhipane/shared';
+import { createAiProviderForContext } from '../services/ai.service';
 import { encryptSecret, decryptSecret, maskSecret } from '../utils/crypto';
 
 export const settingsRoutes = new Hono<AppEnv>();
 settingsRoutes.use('*', authMiddleware);
+
+const TEST_TIMEOUT_MS = 15_000;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('测试超时（15 秒）')), ms);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Connectivity check for the caller's *saved* AI config. Network failures and
+ * timeouts are reported in the payload — this endpoint never leaks a 500.
+ */
+settingsRoutes.post('/ai-config/test', async (c) => {
+  const user = c.get('user');
+  const chat: { ok: boolean; latencyMs: number; error?: string } = { ok: false, latencyMs: 0 };
+  const embedding: { ok: boolean; dimension?: number; latencyMs: number; error?: string } = { ok: false, latencyMs: 0 };
+  try {
+    const ai = await withTimeout(createAiProviderForContext({ userId: user.id }), TEST_TIMEOUT_MS);
+    let started = Date.now();
+    try {
+      const text = await withTimeout(ai.generateText([{ role: 'user', content: 'Reply OK' }]), TEST_TIMEOUT_MS);
+      chat.ok = !!text;
+    } catch (e) {
+      chat.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      chat.latencyMs = Date.now() - started;
+    }
+    started = Date.now();
+    try {
+      const vector = await withTimeout(ai.embed('ping'), TEST_TIMEOUT_MS);
+      embedding.ok = Array.isArray(vector) && vector.length > 0;
+      if (embedding.ok) embedding.dimension = vector.length;
+    } catch (e) {
+      embedding.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      embedding.latencyMs = Date.now() - started;
+    }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    chat.error = message;
+    embedding.error = message;
+  }
+  return c.json({ ok: chat.ok && embedding.ok, chat, embedding });
+});
 
 // Phase G (S1): user-level AI provider override. The client sends the API key
 // in plaintext (over HTTPS in prod); the server encrypts it before persisting

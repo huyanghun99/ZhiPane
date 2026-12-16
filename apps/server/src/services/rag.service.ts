@@ -1,3 +1,4 @@
+import type { AiMessage } from '@zhipane/ai';
 import { Citation, RagAnswer, StreamRagEvent } from '@zhipane/shared';
 import { createAiProviderForContext, isAiDisabledError } from './ai.service';
 import { hybridSearch } from './search.service';
@@ -5,16 +6,37 @@ import { hybridSearch } from './search.service';
 const NO_ANSWER_SPACE = '知识库中未找到相关信息。';
 const NO_ANSWER_PAGE = '当前页面中未找到相关内容。';
 
+type RagHistory = { role: 'user' | 'assistant'; content: string }[];
+type RagQueryParams = { query: string; history?: RagHistory };
+
+/** Short follow-ups ("第二点展开说说") need the previous question for retrieval. */
+function retrievalQuery(params: RagQueryParams): string {
+  const lastUser = params.history?.slice().reverse().find((m) => m.role === 'user');
+  return lastUser && params.query.trim().length < 20
+    ? `${lastUser.content} ${params.query}`
+    : params.query;
+}
+
+/** System prompt + recent turns + the current context/question, in that order. */
+function ragMessages(params: RagQueryParams, context: string): AiMessage[] {
+  return [
+    { role: 'system', content: 'You answer strictly from the provided knowledge base context. Cite sources using [1], [2]. If context is insufficient, say so clearly.' },
+    ...(params.history?.slice(-6).map((m): AiMessage => ({ role: m.role, content: m.content })) ?? []),
+    { role: 'user', content: `Context:\n${context}\n\nQuestion:\n${params.query}` }
+  ];
+}
+
 export async function askRag(params: {
   userId: string;
   workspaceId: string;
   spaceId?: string;
   query: string;
+  history?: RagHistory;
   limit: number;
   extendedThinking: boolean;
   pageId?: string;
 }): Promise<RagAnswer> {
-  const results = await hybridSearch({ ...params });
+  const results = await hybridSearch({ ...params, query: retrievalQuery(params) });
   if (results.length === 0) {
     return { answer: params.pageId ? NO_ANSWER_PAGE : NO_ANSWER_SPACE, citations: [], usedExtendedThinking: false };
   }
@@ -27,10 +49,7 @@ export async function askRag(params: {
     spaceId: params.spaceId,
     userId: params.userId
   });
-  const answer = await ai.generateText([
-    { role: 'system', content: 'You answer strictly from the provided knowledge base context. Cite sources using [1], [2]. If context is insufficient, say so clearly.' },
-    { role: 'user', content: `Context:\n${context}\n\nQuestion:\n${params.query}` }
-  ]);
+  const answer = await ai.generateText(ragMessages(params, context));
 
   const citations: Citation[] = results.map((r) => ({
     pageId: r.pageId,
@@ -63,13 +82,14 @@ export async function* streamRag(params: {
   workspaceId: string;
   spaceId?: string;
   query: string;
+  history?: RagHistory;
   limit: number;
   extendedThinking: boolean;
   pageId?: string;
 }): AsyncGenerator<StreamRagEvent> {
   let citations: Citation[] = [];
   try {
-    const results = await hybridSearch({ ...params });
+    const results = await hybridSearch({ ...params, query: retrievalQuery(params) });
     citations = results.map((r) => ({
       pageId: r.pageId,
       topicId: r.topicId,
@@ -99,10 +119,7 @@ export async function* streamRag(params: {
 
     let answer = '';
     const seen = new Set<number>();
-    for await (const token of ai.streamText([
-      { role: 'system', content: 'You answer strictly from the provided knowledge base context. Cite sources using [1], [2]. If context is insufficient, say so clearly.' },
-      { role: 'user', content: `Context:\n${context}\n\nQuestion:\n${params.query}` }
-    ])) {
+    for await (const token of ai.streamText(ragMessages(params, context))) {
       answer += token;
       yield { type: 'token', text: token };
       // Surface a citation the moment its [n] marker first appears.

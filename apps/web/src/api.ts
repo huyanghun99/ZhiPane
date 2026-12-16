@@ -63,7 +63,15 @@ export function del<T>(path: string): Promise<T> {
  * Returns the persisted session id (from the final `done` event).
  */
 export async function streamRag(
-  body: { workspaceId: string; spaceId?: string; query: string; limit?: number; extendedThinking?: boolean; pageId?: string },
+  body: {
+    workspaceId: string;
+    spaceId?: string;
+    query: string;
+    limit?: number;
+    extendedThinking?: boolean;
+    pageId?: string;
+    history?: { role: 'user' | 'assistant'; content: string }[];
+  },
   onEvent: (e: StreamRagEvent) => void,
   signal?: AbortSignal
 ): Promise<{ sessionId?: string }> {
@@ -292,6 +300,17 @@ export function getArchivedSpaces(workspaceId: string): Promise<{ spaces: Space[
   return api(`/api/spaces?workspaceId=${workspaceId}&lifecycle=archived`);
 }
 
+/** Cross-device favorites stored per user on the server. */
+export function getFavorites(): Promise<{ favorites: string[] }> {
+  return get('/api/pages/favorites');
+}
+export function favoritePage(pageId: string): Promise<{ ok: boolean; favorite: boolean }> {
+  return post(`/api/pages/${pageId}/favorite`, {});
+}
+export function unfavoritePage(pageId: string): Promise<{ ok: boolean; favorite: boolean }> {
+  return del(`/api/pages/${pageId}/favorite`);
+}
+
 /** Reversible note archiving (status normal <-> archived). */
 export function archivePage(pageId: string): Promise<{ ok: boolean }> {
   return post(`/api/pages/${pageId}/archive`, {});
@@ -390,6 +409,26 @@ export function skipPageLlm(pageId: string): Promise<{ ok: boolean }> {
 
 /* ------------------------------- page ops (Phase 6) --------------------- */
 
+/** A stored content version of a page (backend page_revisions table). */
+export interface PageRevision {
+  id: string;
+  pageId: string;
+  contentVersion: number;
+  title: string;
+  contentJson: unknown;
+  textContent: string;
+  createdById: string;
+  createdAt: string;
+}
+
+export function listPageRevisions(pageId: string): Promise<{ revisions: PageRevision[] }> {
+  return api(`/api/pages/${pageId}/revisions`);
+}
+
+export function restorePageRevision(pageId: string, revisionId: string): Promise<{ page: PageDetail }> {
+  return post(`/api/pages/${pageId}/restore-revision`, { revisionId });
+}
+
 /** Rename a page (lightweight — no content-version bump). */
 export function renamePage(pageId: string, title: string): Promise<{ page: PageDetail }> {
   return put(`/api/pages/${pageId}`, { title });
@@ -440,6 +479,17 @@ export interface AiConfigDTO {
 
 export function getAiConfig(): Promise<{ config: AiConfigDTO | null }> {
   return get('/api/settings/ai-config');
+}
+
+export interface AiConfigTestResult {
+  ok: boolean;
+  chat: { ok: boolean; latencyMs: number; error?: string };
+  embedding: { ok: boolean; dimension?: number; latencyMs: number; error?: string };
+}
+
+/** Tests the *saved* config on the server; failures come back as JSON, never 500. */
+export function testAiConfig(): Promise<AiConfigTestResult> {
+  return post('/api/settings/ai-config/test', {});
 }
 
 export function saveAiConfig(input: {

@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { cors } from 'hono/cors';
 import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { env } from './env';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { csrfGuard } from './middleware/csrf';
@@ -37,10 +38,31 @@ export function createApp() {
   // In development reflect the request Origin so the UI is reachable via the
   // Vite network URL or an IDE-forwarded port (credentials require a concrete
   // origin, not "*"). Production/test stay on the explicit allow-list.
+  // Non-development origins mirror middleware/csrf.ts's allowedOrigins() rule.
+  const productionOrigins = () => {
+    const origins = new Set(['http://127.0.0.1:5173', 'http://localhost:5173']);
+    if (env.PUBLIC_BASE_URL) {
+      try {
+        origins.add(new URL(env.PUBLIC_BASE_URL).origin);
+      } catch {
+        /* ignore malformed base url */
+      }
+    }
+    if (env.WEB_ORIGINS) {
+      for (const o of env.WEB_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)) {
+        try {
+          origins.add(new URL(o).origin);
+        } catch {
+          origins.add(o);
+        }
+      }
+    }
+    return [...origins];
+  };
   const corsOrigin =
     env.NODE_ENV === 'development'
       ? (origin: string | undefined) => origin ?? ''
-      : ['http://127.0.0.1:5173', 'http://localhost:5173'];
+      : productionOrigins();
   app.use('*', cors({
     origin: corsOrigin, credentials: true,
     allowHeaders: ['Content-Type', 'Authorization', 'Depth', 'DAV', 'If-Match', 'If-None-Match', 'Prefer'],
@@ -115,15 +137,29 @@ export function createApp() {
   // Serve the built web app only when the production bundle exists.
   // In dev the Vite server (5173) handles the UI; this avoids noisy
   // "root path not found" warnings during tests and dev.
-  const webDist = new URL('../../web/dist', import.meta.url);
-  if (existsSync(webDist)) {
-    app.use('/assets/*', serveStatic({ root: webDist.pathname }));
-    app.get('/', serveStatic({ path: new URL('index.html', webDist).pathname }));
+  const webDistDir = fileURLToPath(new URL('../../web/dist', import.meta.url));
+  if (existsSync(webDistDir)) {
+    const spaIndex = serveStatic({ root: webDistDir, path: 'index.html' });
+    app.use('/assets/*', serveStatic({ root: webDistDir }));
+    // Root-level static files (favicon.*, robots.txt, manifest, ...).
+    app.use('/*', serveStatic({ root: webDistDir }));
+    app.get('/', spaIndex);
+    // SPA history fallback: /tasks, /p/:id, /share/:token are client routes.
+    // Server-owned paths keep their normal JSON 404 from notFound().
+    app.get('/*', (c, next) => {
+      const path = c.req.path;
+      if (
+        path === '/api' || path.startsWith('/api/') ||
+        path.startsWith('/mcp') || path.startsWith('/caldav') || path.startsWith('/health')
+      ) return next();
+      return spaIndex(c, next);
+    });
   }
   app.notFound((c) => c.json({ error: 'Not found' }, 404));
   app.onError((err, c) => {
     if (err instanceof HTTPException) return err.getResponse();
     logger.error('unhandled error', { err: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined });
+    if (env.NODE_ENV === 'production') return c.json({ error: 'Internal server error' }, 500);
     return c.json({ error: 'Internal server error', message: err.message }, 500);
   });
   return app;

@@ -73,6 +73,12 @@ export const searchSchema = z.object({
 
 export const ragAskSchema = searchSchema.extend({
   extendedThinking: z.boolean().default(false),
+  // Optional prior turns for follow-up questions. Bounded so a single request
+  // cannot blow up the prompt or leak an unbounded conversation into history.
+  history: z.array(z.object({
+    role: z.enum(['user', 'assistant']),
+    content: z.string().max(4000)
+  })).max(10).optional(),
   // When provided, RAG is scoped to a single page (used by the
   // right-panel "ask this page" feature).
   pageId: z.string().uuid().optional()

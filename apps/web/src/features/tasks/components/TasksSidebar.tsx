@@ -11,6 +11,24 @@ import { GTD_COLUMNS, type Task, type TaskStatus, type Project } from '../api';
 /** Either a GTD status bucket or a `p_<projectId>` selection. */
 export type TaskFilter = TaskStatus | 'all' | `p_${string}`;
 
+/**
+ * Single definition of "today" used by the red-dot count and the task list, so
+ * the rail never disagrees with itself about what the bucket contains.
+ */
+export function isTodayTask(t: Task): boolean {
+  if (t.status === 'done' || t.status === 'cancelled') return false;
+  if (t.status === 'today') return true;
+  const today = new Date();
+  const todayKey = today.toDateString();
+  if (t.startDate && new Date(t.startDate).toDateString() === todayKey) return true;
+  if (t.dueDate) {
+    const endOfToday = new Date(today);
+    endOfToday.setHours(23, 59, 59, 999);
+    return new Date(t.dueDate).getTime() <= endOfToday.getTime();
+  }
+  return false;
+}
+
 interface TasksSidebarProps {
   tasks: Task[];
   projects: Project[];
@@ -46,10 +64,11 @@ export function TasksSidebar({
   const archivedProjects = projects.filter((p) => p.archived);
 
   const filtered = tasks.filter((t) => {
-    if (typeof filter === 'string' && filter.startsWith('p_')) {
-      return t.projectId === filter.slice(2) && t.status !== 'done';
+    if (filter.startsWith('p_')) {
+      return t.projectId === filter.slice(2) && t.status !== 'done' && t.status !== 'cancelled';
     }
-    if (filter === 'all') return t.status !== 'done';
+    if (filter === 'all') return t.status !== 'done' && t.status !== 'cancelled';
+    if (filter === 'today') return isTodayTask(t);
     return t.status === filter;
   });
 
@@ -88,13 +107,8 @@ export function TasksSidebar({
       <div className="ts-scroll">
         <nav className="ts-nav">
           {NAV.map(({ icon: Icon, label, value }) => {
-            const todayKey = new Date().toDateString();
             const count = value === 'today'
-              ? tasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled' && (
-                  t.status === 'today'
-                  || (!!t.startDate && new Date(t.startDate).toDateString() === todayKey)
-                  || (!!t.dueDate && new Date(t.dueDate).getTime() < Date.now())
-                )).length
+              ? tasks.filter(isTodayTask).length
               : tasks.filter((t) => t.status === value).length;
             return (
               <button

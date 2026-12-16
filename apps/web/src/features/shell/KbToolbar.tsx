@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Archive, ChevronRight, Download, Maximize2, MoreHorizontal, PanelRight, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
+  Archive, ChevronRight, Download, History, Maximize2, MoreHorizontal, PanelRight, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
 } from 'lucide-react';
 import { LLM_STATUS_LABEL, useEditorStatus } from './editorStatus';
 import { SaveIndicator } from './SaveIndicator';
@@ -135,7 +135,7 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
   const renderCrumb = (crumb: Crumb) => {
     const isOpen = openCrumb === crumb.key;
     return (
-      <span className={`crumb-host${isOpen ? ' open' : ''}`}>
+      <span key={crumb.key} className={`crumb-host${isOpen ? ' open' : ''}`}>
         <button
           className={crumb.current ? 'crumb-current' : 'crumb-link'}
           title={crumb.current ? crumb.label : `打开 ${crumb.label}`}
@@ -262,10 +262,12 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
         <div className="kb-toolbar-actions">
           {status.hasPage && (
             <>
-              <span className="kb-meta">
-                {status.contentVersion !== undefined ? `v${status.contentVersion}` : ''}
-                {status.llmStatus ? ` · ${LLM_STATUS_LABEL[status.llmStatus] ?? status.llmStatus}` : ''}
-              </span>
+              <button className="kb-meta kb-version-btn" title="版本历史" style={{ border: 0, background: 'transparent', padding: 0, cursor: 'pointer' }} onClick={() => status.onRevisionHistory?.()}>
+                {status.contentVersion !== undefined ? `v${status.contentVersion}` : '版本历史'}
+              </button>
+              {status.llmStatus && (
+                <span className="kb-meta">{` · ${LLM_STATUS_LABEL[status.llmStatus] ?? status.llmStatus}`}</span>
+              )}
               <SaveIndicator state={status.saveState} />
               <span className="kb-tool-sep" />
               {/* Labels stay fixed-width (always "收藏", never "取消收藏") so
@@ -306,6 +308,9 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
                     </button>
                     <button className="more-item" onClick={() => { setMoreOpen(false); status.onPrint?.(); }}>
                       <Printer size={14} /> 打印 / 导出 PDF
+                    </button>
+                    <button className="more-item" onClick={() => { setMoreOpen(false); status.onRevisionHistory?.(); }}>
+                      <History size={14} /> 版本历史
                     </button>
                     <button className="more-item" onClick={() => { setMoreOpen(false); status.onArchive?.(); }}>
                       <Archive size={14} /> 归档笔记

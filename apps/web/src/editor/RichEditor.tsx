@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { EditorContent, useEditor, type Editor, ReactNodeViewRenderer } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { CodeBlock } from './CodeBlock';
@@ -18,6 +19,7 @@ import TaskItem from '@tiptap/extension-task-item';
 import type { PMNode } from './prosemirror';
 import { emptyDoc, extractText, sanitizeProseMirrorDoc } from './prosemirror';
 import { SlashCommand, type MediaKind } from './slash-command';
+import { WikiLinkSuggestion } from './WikiLinkSuggestion';
 import { EditorKeymap } from './editor-keymap';
 import { AiPopover, type AiRequest } from './AiPopover';
 import { AI_ACTIONS, type AiActionKind } from './ai-actions';
@@ -71,6 +73,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   const [aiReq, setAiReq] = useState<AiRequest | null>(null);
   const toast = useToast();
   const dialog = useDialog();
+  const navigate = useNavigate();
 
   // Distinguishes edits we emitted (local) from external `content` changes so
   // the sync effect never clobbers in-progress typing (replaces the old
@@ -155,7 +158,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       Highlight.configure({ multicolor: true }),
       Underline,
       Link.configure({
-        openOnClick: true,
+        openOnClick: false,
         autolink: true,
         linkOnPaste: true,
         defaultProtocol: 'https',
@@ -193,6 +196,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       Drawio,
       Excalidraw,
       HtmlBlock,
+      WikiLinkSuggestion.configure({ getSpaceId: () => spaceId }),
       SlashCommand.configure({
         onPickFile: (kind) => openFilePicker(kind),
         onPickWikiLink: (range) => {
@@ -268,6 +272,22 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   });
 
   editorRef.current = editor;
+
+  // Internal [[page]] links are rendered as ordinary anchors; route them in-app
+  // instead of letting the browser navigate/reload.
+  useEffect(() => {
+    const root = editor?.view.dom;
+    if (!root) return;
+    const onClick = (e: MouseEvent) => {
+      const anchor = (e.target as HTMLElement | null)?.closest('a[href^="/p/"]') as HTMLAnchorElement | null;
+      const href = anchor?.getAttribute('href');
+      if (!href) return;
+      e.preventDefault();
+      navigate(href);
+    };
+    root.addEventListener('click', onClick);
+    return () => root.removeEventListener('click', onClick);
+  }, [editor, navigate]);
 
   // Sync when the external `content` prop changes (page switch, fresh server
   // data, draft/conflict resolution). We compare against the JSON we last

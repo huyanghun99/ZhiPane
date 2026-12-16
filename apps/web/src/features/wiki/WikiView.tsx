@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAdaptivePolling } from '../../hooks/useAdaptivePolling';
 import { Archive, Brain, Check, ChevronRight, Layers, Link2, Network, Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Trash2, X, Zap } from 'lucide-react';
@@ -41,7 +42,7 @@ const INBOX_STATUS_LABEL: Record<string, string> = {
 };
 
 /** Phase B (B2.2): render a TopicSynthesis structurally instead of a raw <pre>. */
-function TopicContentView({ topic }: { topic: WikiTopic }) {
+function TopicContentView({ topic, onOpenPage }: { topic: WikiTopic; onOpenPage: (id: string) => void }) {
   const synth = (topic.contentJson ?? null) as
     | { definition?: string; overview?: string; keyPoints?: { title: string; content: string; citations?: { chunkId: string; pageId?: string }[] }[]; conflicts?: string[]; openQuestions?: string[]; relatedTopics?: string[] }
     | null;
@@ -70,7 +71,13 @@ function TopicContentView({ topic }: { topic: WikiTopic }) {
                 <b>{kp.title}</b>
                 <p>{kp.content}</p>
                 {Array.isArray(kp.citations) && kp.citations.length > 0 && (
-                  <span className="muted small">引用 {kp.citations.length} 条</span>
+                  <span className="synth-cites" style={{ display: 'inline-flex', gap: 3, marginLeft: 6 }}>
+                    {kp.citations.map((c, ci) => c.pageId ? (
+                      <button key={c.chunkId ?? ci} className="cite-badge" title="跳转到来源笔记" onClick={() => onOpenPage(c.pageId!)}>
+                        [{ci + 1}]
+                      </button>
+                    ) : null)}
+                  </span>
                 )}
               </li>
             ))}
@@ -94,6 +101,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const qc = useQueryClient();
   const toast = useToast();
   const dialog = useDialog();
+  const location = useLocation();
   // Knowledge work starts from the readable topic index; the inbox is a
   // processing queue, not the front door of the Wiki.
   const [tab, setTab] = useState<'inbox' | 'suggestions' | 'topics' | 'graph'>('topics');
@@ -194,11 +202,14 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const [doneIds, setDoneIds] = useState<Set<string>>(new Set());
   const markDone = (ids: string[]) => setDoneIds((p) => { const n = new Set(p); ids.forEach((i) => n.add(i)); return n; });
 
-  // Local inbox gesture only: marking as handled must not enqueue LLM jobs
-  // (that is what the per-page "立即处理" button is for).
-  const bulkMarkDone = useMutation({
-    mutationFn: async (ids: string[]) => ids,
-    onSuccess: (ids) => { markDone(ids); toast.success(`已将 ${ids.length} 篇标记为已处理`); }
+  const bulkProcess = useMutation({
+    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => post(`/api/llm-wiki/pages/${id}/process-now`, {}))),
+    onSuccess: (_r, ids) => {
+      markDone(ids);
+      qc.invalidateQueries({ queryKey: ['inbox', space.id] });
+      toast.success(`已提交 ${ids.length} 篇笔记立即整理`);
+    },
+    onError: (e) => toast.error(`操作失败：${(e as Error).message}`)
   });
   const bulkIgnore = useMutation({
     mutationFn: (ids: string[]) => Promise.all(ids.map((id) => skipPageLlm(id))),
@@ -287,6 +298,17 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
 
   /* ----------------------------------------------------- Topics ---------- */
   const [activeTopic, setActiveTopic] = useState<WikiTopic | null>(null);
+
+  // Deep link from the note right panel: ?topicId=<id> selects that topic.
+  useEffect(() => {
+    const tid = new URLSearchParams(location.search).get('topicId');
+    if (!tid) return;
+    const hit = topics.find((t) => t.id === tid);
+    if (!hit) return;
+    setTab('topics');
+    setActiveTopic((prev) => prev?.id === tid ? prev : hit);
+  }, [location.search, topics]);
+
   const { data: topicSources } = useQuery<{ sources: { id: string; title: string }[] }>({
     queryKey: ['topic-sources', activeTopic?.id], enabled: !!activeTopic,
     queryFn: () => api(`/api/llm-wiki/topics/${activeTopic!.id}/sources`)
@@ -388,9 +410,9 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const [titleDraft, setTitleDraft] = useState('');
 
   const TABS: { key: typeof tab; label: string; icon: React.ReactNode; count: number }[] = [
-    { key: 'inbox', label: 'Inbox', icon: <Layers size={16} />, count: inbox.length },
-    { key: 'suggestions', label: '建议', icon: <Brain size={16} />, count: visibleSuggestions.length },
-    { key: 'topics', label: 'Topic Center', icon: <Network size={16} />, count: topics.length },
+    { key: 'inbox', label: '待整理', icon: <Layers size={16} />, count: inbox.length },
+    { key: 'suggestions', label: '整理建议', icon: <Brain size={16} />, count: visibleSuggestions.length },
+    { key: 'topics', label: '知识主题', icon: <Network size={16} />, count: topics.length },
     { key: 'graph', label: '关系图', icon: <Layers size={16} />, count: 0 }
   ];
 
@@ -422,11 +444,11 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
               <Brain size={13} /> 整合中 {consolidateJob.progress.done ?? 0}/{consolidateJob.progress.total ?? '?'}
             </span>
           ) : (
-            <button className="chip" onClick={() => consolidateM.mutate()} title="整合本 Space 的候选主题为正式主题" disabled={consolidateM.isPending}>
+            <button className="chip" onClick={() => consolidateM.mutate()} title="整合本空间的候选主题为正式主题" disabled={consolidateM.isPending}>
               <Brain size={13} /> 整合主题
             </button>
           )}
-          <button className="chip" onClick={() => reprocess.mutate()} title="重新处理本 Space 全部笔记并生成 Wiki 产物" disabled={reprocess.isPending}>
+          <button className="chip" onClick={() => reprocess.mutate()} title="重新处理本空间全部笔记并生成 Wiki 产物" disabled={reprocess.isPending}>
             <RefreshCw size={13} /> 重新生成
           </button>
           <button className={`chip${autoOn ? ' on' : ''}`} onClick={() => toggleAuto.mutate()} title="切换自动处理">
@@ -441,8 +463,8 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
             <div className="batch-bar">
               <span className="muted small">待处理 {inbox.length} 篇</span>
               <div className="spacer" />
-              <button className="ghost sm" onClick={() => bulkMarkDone.mutate(inbox.map((p) => p.id))}>
-                <Check size={14} /> 全部标记已处理
+              <button className="ghost sm" disabled={bulkProcess.isPending} onClick={() => bulkProcess.mutate(inbox.map((p) => p.id))}>
+                <Zap size={14} /> 全部立即整理
               </button>
               <button className="ghost sm" disabled={bulkIgnore.isPending} onClick={() => bulkIgnore.mutate(inbox.map((p) => p.id))}>
                 <X size={14} /> 全部忽略
@@ -624,7 +646,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
                   {activeTopic.pinned && <span className="tag">📌 置顶</span>}
                 </div>
                 <p className="topic-ai-sum">{activeTopic.aiSummary || '（暂无 AI 摘要）'}</p>
-                <TopicContentView topic={activeTopic} />
+                <TopicContentView topic={activeTopic} onOpenPage={onOpenPage} />
                 <div className="topic-detail-actions">
                   {activeTopic.status !== 'accepted' && activeTopic.synthesisStatus !== 'failed' && (
                     <button className="primary sm" disabled={acceptTopic.isPending} onClick={() => acceptTopic.mutate(activeTopic.id)}><Check size={14} /> 采纳主题</button>

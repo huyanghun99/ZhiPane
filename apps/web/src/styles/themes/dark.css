@@ -22,6 +22,7 @@
   --primary-hover: #6ee7b7;
   --primary-soft: color-mix(in srgb, #34d399 14%, #121215);
   --primary-strong: #a7f3d0;
+  --primary-fg: #052e16;
   --brand-500: #34d399;
   --brand-400: #6ee7b7;
   --brand-300: #a7f3d0;
@@ -76,6 +77,7 @@
     --primary-hover: #6ee7b7;
     --primary-soft: color-mix(in srgb, #34d399 14%, #121215);
     --primary-strong: #a7f3d0;
+    --primary-fg: #052e16;
     --brand-500: #34d399;
     --brand-400: #6ee7b7;
     --brand-300: #a7f3d0;

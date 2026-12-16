@@ -456,6 +456,7 @@ export function ShellLayout({ me }: { me: User }) {
           filter={taskFilter}
           selectedTask={selectedTask}
           onSelectTask={onSelectTask}
+          onFilterChange={onTaskFilterChange}
         />
       );
     }
