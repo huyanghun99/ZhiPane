@@ -1,9 +1,14 @@
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { pages } from '@zhipane/db';
+import {
+  documentChunks, knowledgeClaims, pageAiProfiles, pageKnowledgeMaps,
+  pages, topicCandidates
+} from '@zhipane/db';
 import { extractTextFromProseMirrorJson, tokenizeChineseFriendly } from '../utils/text';
 import { enqueueJob } from './job-runner';
+import { pageProcessDedupeKey } from './wiki-idempotency';
 import { getSpacePolicy } from './ai.service';
+import { canEditSpace } from './permission.service';
 import * as repo from '../repositories/page.repository';
 import { sanitizeProseMirrorDoc } from '../utils/text';
 
@@ -36,7 +41,7 @@ export interface CreatePageInput {
 
 export type UpdateResult =
   | { ok: true; page: Record<string, unknown> }
-  | { ok: false; reason: 'forbidden' | 'notfound' | 'conflict' };
+  | { ok: false; reason: 'forbidden' | 'notfound' | 'conflict' | 'bad_parent' };
 
 class CASConflict extends Error {}
 
@@ -82,14 +87,25 @@ export async function createPage(
 
   const policy = await getSpacePolicy(space.id);
   if (policy !== 'disabled') {
-    await enqueueJob({
+    const queued = await enqueueJob({
       workspaceId: page.workspaceId,
       spaceId: page.spaceId,
       entityType: 'page',
       entityId: page.id,
       type: 'page.process_llm',
-      runAfterSeconds: 30
+      runAfterSeconds: 30,
+      sourceVersion: page.contentVersion,
+      dedupeKey: pageProcessDedupeKey({
+        workspaceId: page.workspaceId,
+        spaceId: page.spaceId,
+        title: page.title,
+        textContent: page.textContent
+      })
     });
+    if (queued.reused) {
+      await repo.setLlmStatus(page.id, 'processed');
+      await db.update(pages).set({ llmProcessedAt: sql`now()` }).where(eq(pages.id, page.id));
+    }
   } else {
     await repo.setLlmStatus(page.id, 'ignored');
   }
@@ -108,6 +124,7 @@ export async function updatePage(
     autosave?: boolean;
     parentPageId?: string | null;
     position?: number;
+    spaceId?: string;
     icon?: string | null;
   }
 ): Promise<UpdateResult> {
@@ -126,7 +143,8 @@ export async function updatePage(
     input.textContent === undefined &&
     input.contentVersion === undefined &&
     input.parentPageId === undefined &&
-    input.position === undefined;
+    input.position === undefined &&
+    input.spaceId === undefined;
   if (iconOnly) {
     const [updated] = await db
       .update(pages)
@@ -137,37 +155,60 @@ export async function updatePage(
     return { ok: true, page: { ...current, icon: updated.icon } };
   }
 
-  // --- Move / reorder (Phase 6) -------------------------------------------
-  // Lightweight: never bumps contentVersion and never re-enqueues an LLM job,
-  // so dragging a page around the tree is instant and side-effect free.
-  const wantsMove = input.parentPageId !== undefined || input.position !== undefined;
+  // --- Move / reorder (Phase 6 + cross-space) ------------------------------
+  // Still lightweight: no contentVersion bump and no LLM re-enqueue. The target
+  // workspace is derived from the target space, never accepted from the client.
+  const wantsMove = input.parentPageId !== undefined || input.position !== undefined || input.spaceId !== undefined;
   if (wantsMove) {
-    const newParent = input.parentPageId !== undefined ? input.parentPageId : current.parentPageId;
-    await db
-      .update(pages)
-      .set({ parentPageId: newParent, updatedAt: sql`now()` })
-      .where(eq(pages.id, pageId));
-    if (input.position !== undefined) {
-      // `position` from the client is an insertion INDEX in the target's
-      // sibling list. Rebuild the whole sibling order and renumber 0..n-1 so
-      // duplicates (common in imported trees) can never make a drag a no-op.
-      const siblings = await db
-        .select({ id: pages.id })
-        .from(pages)
-        .where(and(
-          eq(pages.spaceId, current.spaceId),
-          sql`parent_page_id IS NOT DISTINCT FROM ${newParent}`,
-          eq(pages.status, 'normal'),
-          sql`id != ${pageId}`
-        ))
-        .orderBy(pages.position, pages.createdAt, pages.id);
-      const ids = siblings.map((s) => s.id);
-      const idx = Math.max(0, Math.min(input.position, ids.length));
-      ids.splice(idx, 0, pageId);
-      for (let i = 0; i < ids.length; i++) {
-        await db.update(pages).set({ position: i }).where(eq(pages.id, ids[i]));
-      }
+    const targetSpaceId = input.spaceId ?? current.spaceId;
+    const targetSpace = await repo.getSpaceById(targetSpaceId);
+    if (!targetSpace) return { ok: false, reason: 'notfound' };
+    if (targetSpace.id !== current.spaceId && !(await canEditSpace(user.id, targetSpace.id))) {
+      return { ok: false, reason: 'forbidden' };
     }
+    const newParent = input.parentPageId !== undefined ? input.parentPageId : current.parentPageId;
+    if (newParent) {
+      const parent = await repo.getPageById(newParent);
+      if (!parent || parent.spaceId !== targetSpace.id) return { ok: false, reason: 'bad_parent' };
+    }
+    await db.transaction(async (tx) => {
+      await tx.update(pages).set({
+        parentPageId: newParent,
+        spaceId: targetSpace.id,
+        workspaceId: targetSpace.workspaceId,
+        updatedById: user.id,
+        updatedAt: sql`now()`
+      }).where(eq(pages.id, pageId));
+
+      // Keep page-scoped derivatives in the same space so search, RAG and AI
+      // profiles do not leak across spaces after the move.
+      for (const table of [documentChunks, pageAiProfiles, pageKnowledgeMaps, knowledgeClaims, topicCandidates]) {
+        await tx.update(table).set({
+          workspaceId: targetSpace.workspaceId,
+          spaceId: targetSpace.id
+        }).where(eq(table.pageId, pageId));
+      }
+
+      if (input.position !== undefined) {
+        // `position` is an insertion INDEX in the target sibling list.
+        const siblings = await tx
+          .select({ id: pages.id })
+          .from(pages)
+          .where(and(
+            eq(pages.spaceId, targetSpace.id),
+            sql`parent_page_id IS NOT DISTINCT FROM ${newParent}`,
+            eq(pages.status, 'normal'),
+            sql`id != ${pageId}`
+          ))
+          .orderBy(pages.position, pages.createdAt, pages.id);
+        const ids = siblings.map((s) => s.id);
+        const idx = Math.max(0, Math.min(input.position, ids.length));
+        ids.splice(idx, 0, pageId);
+        for (let i = 0; i < ids.length; i++) {
+          await tx.update(pages).set({ position: i }).where(eq(pages.id, ids[i]));
+        }
+      }
+    });
     const updated = await repo.getPageDetail(pageId);
     return { ok: true, page: updated };
   }
@@ -212,7 +253,7 @@ export async function updatePage(
       }
 
       if (policy !== 'disabled') {
-        await enqueueJob(
+        const queued = await enqueueJob(
           {
             workspaceId: current.workspaceId,
             spaceId: current.spaceId,
@@ -220,10 +261,21 @@ export async function updatePage(
             entityId: current.id,
             type: 'page.process_llm',
             runAfterSeconds: 45,
-            sourceVersion: nextVersion
+            sourceVersion: nextVersion,
+            dedupeKey: pageProcessDedupeKey({
+              workspaceId: current.workspaceId,
+              spaceId: current.spaceId,
+              title: u.title,
+              textContent: u.textContent
+            })
           },
           tx
         );
+        if (queued.reused) {
+          await tx.update(pages).set({
+            llmProcessStatus: 'processed', llmProcessedAt: sql`now()`
+          }).where(eq(pages.id, current.id));
+        }
       }
 
       return u;

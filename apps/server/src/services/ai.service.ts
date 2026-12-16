@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { env } from '../env';
 import { db } from '../db/client';
 import { spaces, workspaces, aiConfigs } from '@zhipane/db';
@@ -64,7 +64,10 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
   // through to the instance defaults rather than throwing.
   if (ctx.workspaceId) {
     try {
-      const [ws] = await db.select().from(workspaces).where(eq(workspaces.id, ctx.workspaceId)).limit(1);
+      const [ws] = await db.select().from(workspaces).where(and(
+        eq(workspaces.id, ctx.workspaceId),
+        isNull(workspaces.deletedAt)
+      )).limit(1);
       if (ws) {
         // Workspace rows were seeded from env defaults at creation time
         // (e.g. 'mock-embedding'/1536). Those placeholders must NOT shadow an
@@ -86,7 +89,10 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
   // Space override (explicit policy only; inherit falls through to instance default).
   if (ctx.spaceId) {
     try {
-      const [sp] = await db.select().from(spaces).where(eq(spaces.id, ctx.spaceId)).limit(1);
+      const [sp] = await db.select().from(spaces).where(and(
+        eq(spaces.id, ctx.spaceId),
+        isNull(spaces.deletedAt)
+      )).limit(1);
       if (sp && sp.aiPrivacyPolicy && sp.aiPrivacyPolicy !== 'inherit_workspace') {
         policy = sp.aiPrivacyPolicy as AiPrivacyPolicy;
       }
@@ -145,7 +151,10 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
 
 /** Returns the effective AI policy for a space (resolves `inherit_workspace`). */
 export async function getSpacePolicy(spaceId: string): Promise<AiPrivacyPolicy> {
-  const [sp] = await db.select().from(spaces).where(eq(spaces.id, spaceId)).limit(1);
+  const [sp] = await db.select().from(spaces).where(and(
+    eq(spaces.id, spaceId),
+    isNull(spaces.deletedAt)
+  )).limit(1);
   if (!sp || !sp.aiPrivacyPolicy || sp.aiPrivacyPolicy === 'inherit_workspace') {
     return 'cloud_allowed';
   }

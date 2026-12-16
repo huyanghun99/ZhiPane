@@ -2,6 +2,10 @@ import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sanitizeJsonStrings } from '../utils/text';
 
+// T14: stable import path for MCP `tasks_submit_output` and task output linking.
+// The implementation lives in job-runner.ts (it owns enqueueJob).
+export { enqueueOutputKnowledgeReview } from './job-runner';
+
 /**
  * Writeback: a useful answer becomes a durable Wiki page (type=answer) or a
  * new key point on an existing Topic. Mirrors the Karpathy-style loop where
@@ -16,8 +20,15 @@ export async function writeBackAnswer(params: {
   if (!title || !content) throw new Error('title and content are required');
 
   if (params.topicId) {
+    // T13.1: writeback is hard-scoped to the caller's space/workspace and never
+    // touches a soft-deleted topic. A foreign topicId simply does not match.
     const [topic] = await db.execute(sql`
-      SELECT id, content_json FROM wiki_topics WHERE id=${params.topicId}::uuid LIMIT 1
+      SELECT id, content_json FROM wiki_topics
+      WHERE id=${params.topicId}::uuid
+        AND workspace_id=${params.workspaceId}::uuid
+        AND space_id=${params.spaceId}::uuid
+        AND deleted_at IS NULL
+      LIMIT 1
     `).then((r) => [r.rows[0]]) as Array<{ id: string; content_json: Record<string, unknown> }>;
     if (topic) {
       const synth = (topic.content_json ?? {}) as { keyPoints?: unknown[]; [k: string]: unknown };
@@ -36,7 +47,10 @@ export async function writeBackAnswer(params: {
           ai_summary = ${content.slice(0, 300)},
           page_type = 'answer',
           updated_at = now()
-        WHERE id=${params.topicId}::uuid`);
+        WHERE id=${params.topicId}::uuid
+          AND workspace_id=${params.workspaceId}::uuid
+          AND space_id=${params.spaceId}::uuid
+          AND deleted_at IS NULL`);
       return { mode: 'appended', topicId: params.topicId };
     }
   }
@@ -70,7 +84,11 @@ export async function lintWiki(spaceId: string): Promise<{ issues: LintIssue[]; 
   const r = await db.execute(sql`
     SELECT id::text, title, page_type, status, lifecycle_status, freshness_status,
            ai_summary, content_json, updated_at::text
-    FROM wiki_topics WHERE space_id=${spaceId}::uuid AND lifecycle_status='active' LIMIT 200
+    FROM wiki_topics
+    WHERE space_id=${spaceId}::uuid
+      AND lifecycle_status='active'
+      AND deleted_at IS NULL
+    LIMIT 200
   `);
   const rows = r.rows as unknown as Array<{
     id: string; title: string; page_type: string; status: string; lifecycle_status: string;

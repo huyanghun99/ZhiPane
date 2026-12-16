@@ -4,19 +4,25 @@ import { Archive, ArchiveRestore, FileText, Layers, RefreshCw, Trash2 } from 'lu
 import {
   getArchivedSpaces, getArchivedTopics, getLifecycleSuggestions, listSpaces,
   archiveTopic, reactivateTopic, updateTopic, ignoreSuggestion, updateSpace,
-  getArchivedPages, unarchivePage, getDeletedPages, restoreDeletedPage, purgeDeletedPage
+  getArchivedPages, unarchivePage, getDeletedPages, restoreDeletedPage, purgeDeletedPage,
+  listTrash, restoreTrashItem, type TrashItem, type TrashEntityType
 } from '../../api';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import type { ArchivedPage, LifecycleSuggestion, MainRoute, Space, Workspace } from '../../types';
 
-type Tab = 'notes' | 'trash' | 'spaces' | 'topics' | 'suggestions';
+type Tab = 'notes' | 'trash' | 'all-trash' | 'spaces' | 'topics' | 'suggestions';
+
+const TRASH_TYPE_LABEL: Record<TrashEntityType, string> = {
+  workspace: '知识库', space: '空间', page: '笔记', task: '任务', project: '项目'
+};
 
 const SUGGESTION_LABEL: Record<string, string> = {
   lifecycle_archive: '建议归档',
   lifecycle_cooling: '建议降权',
   reactivation: '建议恢复',
-  inbox_classify: '建议分类'
+  inbox_classify: '建议分类',
+  output_knowledge_review: '成果知识复核'
 };
 
 /**
@@ -68,6 +74,12 @@ export function ArchiveCenter({
     queryKey: ['deleted-pages', scope],
     enabled: !!scope,
     queryFn: () => getDeletedPages(scope!)
+  });
+  // Unified recycle bin: every soft-deleted entity type in this workspace.
+  const trashQ = useQuery({
+    queryKey: ['trash', scope],
+    enabled: !!scope,
+    queryFn: () => listTrash(scope!)
   });
   // Topics / AI suggestions are space-scoped in the backend, so they stay
   // bound to the current space and are labelled as such in the UI.
@@ -154,6 +166,20 @@ export function ArchiveCenter({
     },
     onError: (e) => toast.error(`恢复失败：${(e as Error).message}`)
   });
+  const restoreUnified = useMutation({
+    mutationFn: (item: TrashItem) => restoreTrashItem({
+      entityType: item.entityType, id: item.id, workspaceId: scope!
+    }),
+    onSuccess: (_r, item) => {
+      qc.invalidateQueries({ queryKey: ['trash', scope] });
+      qc.invalidateQueries({ queryKey: ['deleted-pages'] });
+      qc.invalidateQueries({ queryKey: ['page-tree'] });
+      qc.invalidateQueries({ queryKey: ['spaces'] });
+      qc.invalidateQueries({ queryKey: ['tasks-all', scope] });
+      toast.success(`${TRASH_TYPE_LABEL[item.entityType]}已恢复`);
+    },
+    onError: (e) => toast.error(`恢复失败：${(e as Error).message}`)
+  });
 
   const suggestions = suggestionsQ.data?.suggestions ?? [];
   const grouped = useMemo(() => {
@@ -166,6 +192,7 @@ export function ArchiveCenter({
   const activeSpaces = (activeSpacesQ.data?.spaces ?? []).filter((s) => s.lifecycleStatus !== 'archived');
   const archivedPages: ArchivedPage[] = archivedPagesQ.data?.pages ?? [];
   const deletedPages: ArchivedPage[] = deletedPagesQ.data?.pages ?? [];
+  const trashItems: TrashItem[] = trashQ.data?.items ?? [];
 
   return (
     <div className="archive-page">
@@ -186,7 +213,8 @@ export function ArchiveCenter({
 
       <div className="archive-tabs">
         <TabButton active={tab === 'notes'} onClick={() => setTab('notes')}>已归档笔记 ({archivedPages.length})</TabButton>
-        <TabButton active={tab === 'trash'} onClick={() => setTab('trash')}>回收站 ({deletedPages.length})</TabButton>
+        <TabButton active={tab === 'all-trash'} onClick={() => setTab('all-trash')}>回收站 ({trashItems.length})</TabButton>
+        <TabButton active={tab === 'trash'} onClick={() => setTab('trash')}>笔记回收站 ({deletedPages.length})</TabButton>
         <TabButton active={tab === 'spaces'} onClick={() => setTab('spaces')}>空间归档 ({activeSpaces.length + archivedSpaces.length})</TabButton>
         <TabButton active={tab === 'topics'} onClick={() => setTab('topics')}>已归档主题 ({archivedTopics.length})</TabButton>
         <TabButton active={tab === 'suggestions'} onClick={() => setTab('suggestions')}>归档建议 ({suggestions.length})</TabButton>
@@ -206,6 +234,32 @@ export function ArchiveCenter({
                 <div className="muted small">所属空间：{p.spaceName}</div>
               </div>
               <button className="primary sm" disabled={restoreNote.isPending} onClick={() => restoreNote.mutate(p.id)}>
+                <ArchiveRestore size={14} /> 恢复
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'all-trash' && (
+        <div>
+          <p className="archive-subhead">属于「{scopeName}」的全部软删除内容（知识库 / 空间 / 笔记 / 任务 / 项目），按删除时间倒序。恢复后回到对应位置。</p>
+          {trashQ.isLoading && <div className="muted small">加载中…</div>}
+          {trashQ.isError && <div className="muted small">加载失败：{(trashQ.error as Error).message}</div>}
+          {!trashQ.isLoading && !trashQ.isError && trashItems.length === 0 && (
+            <div className="muted small">回收站是空的。</div>
+          )}
+          {trashItems.map((item) => (
+            <div key={`${item.entityType}-${item.id}`} className="archive-row">
+              <div className="archive-item-main">
+                <div><Trash2 size={14} /> <b>{item.title || '未命名'}</b></div>
+                <div className="muted small">
+                  {TRASH_TYPE_LABEL[item.entityType]}
+                  {item.deletedAt ? ` · 删除于 ${new Date(item.deletedAt).toLocaleString()}` : ''}
+                </div>
+              </div>
+              <button className="primary sm" disabled={restoreUnified.isPending}
+                onClick={() => restoreUnified.mutate(item)}>
                 <ArchiveRestore size={14} /> 恢复
               </button>
             </div>

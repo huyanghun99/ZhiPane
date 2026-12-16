@@ -22,6 +22,7 @@ import { EditorKeymap } from './editor-keymap';
 import { AiPopover, type AiRequest } from './AiPopover';
 import { AI_ACTIONS, type AiActionKind } from './ai-actions';
 import { Mermaid } from './Mermaid';
+import { HtmlBlock } from './HtmlBlock';
 import { Video, Audio, Pdf, FileCard } from './Media';
 import { Callout } from './Callout';
 import { Toggle } from './Toggle';
@@ -191,6 +192,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       Embed,
       Drawio,
       Excalidraw,
+      HtmlBlock,
       SlashCommand.configure({
         onPickFile: (kind) => openFilePicker(kind),
         onPickWikiLink: (range) => {

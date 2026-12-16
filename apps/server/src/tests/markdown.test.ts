@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { docToPlainText, markdownToProseMirror } from '../utils/markdown';
+import { docToMarkdown } from '../routes/import-export';
 
 describe('markdownToProseMirror', () => {
   it('converts GFM tables into editor table nodes', () => {
@@ -67,5 +68,65 @@ describe('markdownToProseMirror', () => {
   it('extracts plain text without Markdown markers', () => {
     const doc = markdownToProseMirror('# 标题\n\n**加粗** 文本');
     expect(docToPlainText(doc)).toBe('标题\n\n加粗 文本');
+  });
+
+  it('converts html fences into htmlBlock nodes using the preceding title comment', () => {
+    const doc = markdownToProseMirror([
+      '<!-- 季度图表 -->',
+      '```html',
+      '<h1>营收</h1><p>100 万</p>',
+      '```',
+      '',
+      '正文'
+    ].join('\n'));
+
+    expect(doc.content.map((n: any) => n.type)).toEqual(['htmlBlock', 'paragraph']);
+    const block = doc.content[0] as any;
+    expect(block.attrs.title).toBe('季度图表');
+    expect(block.attrs.html).toBe('<h1>营收</h1><p>100 万</p>');
+    expect(block.attrs.height).toBe(480);
+    expect(block.attrs.filename).toBeNull();
+    expect(block.attrs.id).toMatch(/^[0-9a-f-]{36}$/i);
+  });
+
+  it('infers htmlBlock titles and keeps non-html fences as code blocks', () => {
+    const doc = markdownToProseMirror([
+      '```HTML',
+      '<title>站点概览</title><p>内容</p>',
+      '```',
+      '',
+      '```js',
+      'const a = 1;',
+      '```'
+    ].join('\n'));
+
+    expect(doc.content.map((n: any) => n.type)).toEqual(['htmlBlock', 'codeBlock']);
+    expect((doc.content[0] as any).attrs.title).toBe('站点概览');
+    expect((doc.content[1] as any).attrs.language).toBe('js');
+  });
+});
+
+describe('docToMarkdown htmlBlock', () => {
+  it('emits an html code fence with the block title instead of dropping the node', () => {
+    const doc = {
+      type: 'doc',
+      content: [
+        { type: 'paragraph', content: [{ type: 'text', text: '正文' }] },
+        {
+          type: 'htmlBlock',
+          attrs: { title: '季度图表', html: '<h1>营收</h1><p>100</p>', height: 480 }
+        }
+      ]
+    };
+    const md = docToMarkdown('测试页', doc, '正文 营收 100');
+    expect(md).toContain('<!-- 季度图表 -->');
+    expect(md).toContain('```html');
+    expect(md).toContain('<h1>营收</h1>');
+    expect(md).toContain('正文');
+
+    const roundTrip = markdownToProseMirror(md);
+    expect(roundTrip.content.map((n: any) => n.type)).toEqual(['heading', 'paragraph', 'htmlBlock']);
+    expect((roundTrip.content[2] as any).attrs.title).toBe('季度图表');
+    expect((roundTrip.content[2] as any).attrs.html).toContain('<h1>营收</h1>');
   });
 });

@@ -1,7 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Copy, Download, FileText, FilePlus, FolderInput, Share2, Trash2, Pencil
 } from 'lucide-react';
+import { api } from '../api';
 import type { TreeNode } from '../types';
 
 export type PageAction = 'rename' | 'move' | 'copy' | 'share' | 'export' | 'delete' | 'createChild';
@@ -44,9 +46,8 @@ export function PageActionMenu({
     };
   }, [onClose]);
 
-  // Keep the menu on-screen.
   const left = Math.min(x, window.innerWidth - 210);
-  const top = Math.min(y, window.innerHeight - 260);
+  const top = Math.min(y, window.innerHeight - 280);
 
   const item = (action: PageAction, icon: React.ReactNode, label: string, danger = false) => (
     <button
@@ -71,33 +72,66 @@ export function PageActionMenu({
   );
 }
 
-/** "移动到" target picker (Phase 6 — task 3). */
+/** "移动到" target picker — supports cross-space and cross-workspace moves. */
 export function MovePageDialog({
   page,
   tree,
+  workspaces,
   onClose,
   onMove
 }: {
   page: TreeNode;
   tree: TreeNode[];
+  workspaces: Array<{ id: string; name: string }>;
   onClose: () => void;
-  onMove: (parentPageId: string | null) => void;
+  onMove: (parentPageId: string | null, spaceId: string) => void;
 }) {
-  // Collect descendants of `page` so we can't move it into its own subtree.
-  const banned = new Set<string>([page.id]);
-  const collect = (nodes: TreeNode[]) => {
-    for (const n of nodes) { banned.add(n.id); collect(n.children); }
-  };
-  collect(page.children);
+  const [workspaceId, setWorkspaceId] = useState(page.workspaceId);
+  const [spaceId, setSpaceId] = useState(page.spaceId);
 
-  const flat: { node: TreeNode; depth: number }[] = [];
-  const walk = (nodes: TreeNode[], depth: number) => {
-    for (const n of nodes) {
-      if (!banned.has(n.id)) flat.push({ node: n, depth });
-      walk(n.children, depth + 1);
-    }
-  };
-  walk(tree, 0);
+  const { data: spacesData, isLoading: spacesLoading } = useQuery<{
+    spaces: Array<{ id: string; name: string }>;
+  }>({
+    queryKey: ['spaces', workspaceId],
+    queryFn: () => api(`/api/spaces?workspaceId=${workspaceId}`),
+    enabled: !!workspaceId
+  });
+  const spaces = spacesData?.spaces ?? [];
+
+  useEffect(() => {
+    if (spaces.length && !spaces.some((s) => s.id === spaceId)) setSpaceId(spaces[0].id);
+  }, [spaces, spaceId]);
+
+  const { data: targetTreeData, isLoading: treeLoading } = useQuery<{ tree: TreeNode[] }>({
+    queryKey: ['page-tree', spaceId],
+    queryFn: () => api(`/api/pages/tree?spaceId=${spaceId}`),
+    enabled: !!spaceId
+  });
+
+  // Only ban the source subtree when staying in the same space; in another
+  // space every target page is a legal parent.
+  const banned = useMemo(() => {
+    const set = new Set<string>();
+    if (spaceId !== page.spaceId) return set;
+    set.add(page.id);
+    const collect = (nodes: TreeNode[]) => {
+      for (const n of nodes) { set.add(n.id); collect(n.children); }
+    };
+    collect(page.children);
+    return set;
+  }, [page, spaceId]);
+
+  const flat = useMemo(() => {
+    const out: { node: TreeNode; depth: number }[] = [];
+    const walk = (nodes: TreeNode[], depth: number) => {
+      for (const n of nodes) {
+        if (!banned.has(n.id)) out.push({ node: n, depth });
+        walk(n.children, depth + 1);
+      }
+    };
+    walk(targetTreeData?.tree ?? tree, 0);
+    return out;
+  }, [banned, targetTreeData, tree]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -105,6 +139,7 @@ export function MovePageDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const busy = spacesLoading || treeLoading;
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal move-modal" onClick={(e) => e.stopPropagation()}>
@@ -113,22 +148,37 @@ export function MovePageDialog({
           <button className="modal-close" onClick={onClose}>×</button>
         </div>
         <div className="modal-body">
-          <button className="move-target root" onClick={() => onMove(null)}>
-            <FileText size={14} /> （移至根级）
+          <div className="move-scope-row">
+            <label>
+              知识库
+              <select value={workspaceId} onChange={(e) => { setWorkspaceId(e.target.value); setSpaceId(''); }}>
+                {workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+              </select>
+            </label>
+            <label>
+              空间
+              <select value={spaceId} onChange={(e) => setSpaceId(e.target.value)} disabled={!spaces.length}>
+                {spaces.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            </label>
+          </div>
+          <button className="move-target root" disabled={busy || !spaceId} onClick={() => onMove(null, spaceId)}>
+            <FileText size={14} /> （移至该空间根级）
           </button>
           <div className="move-list">
-            {flat.map(({ node: n, depth }) => (
+            {busy && <div className="muted small">加载目标空间目录…</div>}
+            {!busy && flat.map(({ node: n, depth }) => (
               <button
                 key={n.id}
                 className="move-target"
                 style={{ paddingLeft: 12 + depth * 16 }}
-                onClick={() => onMove(n.id)}
+                onClick={() => onMove(n.id, spaceId)}
               >
                 {depth > 0 && <span className="move-indent" aria-hidden />}
                 <FileText size={14} /> {n.title || '未命名笔记'}
               </button>
             ))}
-            {flat.length === 0 && <div className="muted small">没有其他可用位置</div>}
+            {!busy && flat.length === 0 && <div className="muted small">该空间没有其他可用位置</div>}
           </div>
         </div>
       </div>

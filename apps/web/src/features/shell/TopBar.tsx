@@ -111,7 +111,7 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
     if (!workspace) return;
     const ok = await dialog.confirm({
       title: `删除知识库「${workspace.name}」？`,
-      message: '其中所有空间与笔记都会被删除，此操作不可撤销。',
+      message: '其中所有空间与笔记都会被删除，删除后可在回收站恢复。',
       confirmText: '删除', danger: true
     });
     if (ok) deleteWs.mutate();
@@ -178,13 +178,13 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
         <div className="topbar-mods segmented active-pill" role="tablist" aria-label="模块切换" ref={modulePill.containerRef}>
           <span className="segmented-pill" style={modulePill.pillStyle} aria-hidden="true" />
           <button className={`mod-tab${module === 'kb' ? ' active' : ''}`} title="知识库" aria-label="知识库" onClick={() => onNavigate('home')}>
-            <BookOpen size={18} />
+            <BookOpen size={18} /><span className="mod-tab-label">知识库</span>
           </button>
           <button className={`mod-tab${module === 'tasks' ? ' active' : ''}`} title="任务" aria-label="任务" onClick={() => onNavigate('tasks')}>
-            <CheckSquare size={18} />
+            <CheckSquare size={18} /><span className="mod-tab-label">任务</span>
           </button>
           <button className={`mod-tab${module === 'nav' ? ' active' : ''}`} title="导航" aria-label="导航" onClick={() => onNavigate('nav')}>
-            <Compass size={18} />
+            <Compass size={18} /><span className="mod-tab-label">导航</span>
           </button>
         </div>
 

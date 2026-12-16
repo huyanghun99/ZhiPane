@@ -105,29 +105,28 @@ export const RECURRENCE_LABELS: Record<string, string> = {
   year: '每年'
 };
 
-// The shell owns the active workspace and injects it here on every change.
-let activeWorkspaceId = '';
-export function setTaskWorkspaceId(id: string) { activeWorkspaceId = id; }
-function wsParams(base: URLSearchParams = new URLSearchParams()): URLSearchParams {
-  if (activeWorkspaceId) base.set('workspaceId', activeWorkspaceId);
+// Every request carries the workspace explicitly so a first paint or a fast
+// workspace switch can never send a stale / empty scope from module state.
+function wsParams(workspaceId: string, base: URLSearchParams = new URLSearchParams()): URLSearchParams {
+  base.set('workspaceId', workspaceId);
   return base;
 }
-function wsBody<T extends object>(body: T): T & { workspaceId?: string } {
-  return activeWorkspaceId ? { ...body, workspaceId: activeWorkspaceId } : body;
+function wsBody<T extends object>(workspaceId: string, body: T): T & { workspaceId: string } {
+  return { ...body, workspaceId };
 }
 
 // ------------------------------------------------------------- projects
-export function listProjects(): Promise<{ projects: Project[] }> {
-  return api(`/api/tasks/projects?${wsParams()}`);
+export function listProjects(workspaceId: string): Promise<{ projects: Project[] }> {
+  return api(`/api/tasks/projects?${wsParams(workspaceId)}`);
 }
-export function createProject(input: Partial<Project>): Promise<{ project: Project }> {
-  return post('/api/tasks/projects', wsBody(input));
+export function createProject(workspaceId: string, input: Partial<Project>): Promise<{ project: Project }> {
+  return post('/api/tasks/projects', wsBody(workspaceId, input));
 }
-export function updateProject(id: string, input: Partial<Project>): Promise<{ project: Project }> {
-  return patch(`/api/tasks/projects/${id}`, wsBody(input));
+export function updateProject(workspaceId: string, id: string, input: Partial<Project>): Promise<{ project: Project }> {
+  return patch(`/api/tasks/projects/${id}`, wsBody(workspaceId, input));
 }
-export function deleteProject(id: string): Promise<{ ok: boolean }> {
-  return del(`/api/tasks/projects/${id}?${wsParams()}`);
+export function deleteProject(workspaceId: string, id: string): Promise<{ ok: boolean }> {
+  return del(`/api/tasks/projects/${id}?${wsParams(workspaceId)}`);
 }
 
 // ---------------------------------------------------------------- tasks
@@ -139,39 +138,88 @@ export interface TaskQuery {
   to?: string;
 }
 
-export function listTasks(q: TaskQuery = {}): Promise<{ tasks: Task[] }> {
-  const p = wsParams();
+export function listTasks(workspaceId: string, q: TaskQuery = {}): Promise<{ tasks: Task[] }> {
+  const p = wsParams(workspaceId);
   if (q.status) p.set('status', q.status);
   if (q.projectId) p.set('projectId', q.projectId);
   if (q.from) p.set('from', q.from);
   if (q.to) p.set('to', q.to);
   return api(`/api/tasks?${p}`);
 }
-export function createTask(input: Partial<Task>): Promise<{ task: Task }> {
-  return post('/api/tasks', wsBody(input));
+export function createTask(workspaceId: string, input: Partial<Task>): Promise<{ task: Task }> {
+  return post('/api/tasks', wsBody(workspaceId, input));
 }
-export function updateTask(id: string, input: Partial<Task>): Promise<{ task: Task }> {
-  return patch(`/api/tasks/${id}`, wsBody(input));
+export function updateTask(workspaceId: string, id: string, input: Partial<Task>): Promise<{ task: Task }> {
+  return patch(`/api/tasks/${id}`, wsBody(workspaceId, input));
 }
-export function deleteTask(id: string): Promise<{ ok: boolean }> {
-  return del(`/api/tasks/${id}?${wsParams()}`);
+export function deleteTask(workspaceId: string, id: string): Promise<{ ok: boolean }> {
+  return del(`/api/tasks/${id}?${wsParams(workspaceId)}`);
 }
 /** Copy a task, applying overrides (ctrl-drag on calendar, session splitting). */
-export function duplicateTask(id: string, overrides: Partial<Task> = {}): Promise<{ task: Task }> {
-  return post(`/api/tasks/${id}/duplicate`, wsBody(overrides));
+export function duplicateTask(workspaceId: string, id: string, overrides: Partial<Task> = {}): Promise<{ task: Task }> {
+  return post(`/api/tasks/${id}/duplicate`, wsBody(workspaceId, overrides));
+}
+
+// ------------------------------------------------------- task ↔ page links
+/** The role a page plays for a task. Mirrors the backend's task_page_links. */
+export type TaskPageRelation = 'source' | 'reference' | 'output';
+
+export interface TaskPageLink {
+  linkId: string;
+  pageId: string;
+  title: string;
+  spaceId: string;
+  relationType: TaskPageRelation;
+  updatedAt: string;
+}
+
+/** A task attached to a note (the note-side view of the same link table). */
+export interface PageTaskLink {
+  linkId: string;
+  taskId: string;
+  title: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  dueDate: string | null;
+  projectId: string | null;
+  relationType: TaskPageRelation;
+}
+
+export function listTaskLinks(workspaceId: string, taskId: string): Promise<{ links: TaskPageLink[] }> {
+  return api(`/api/tasks/${taskId}/links?${wsParams(workspaceId)}`);
+}
+export function linkTaskPage(
+  workspaceId: string,
+  taskId: string,
+  input: { pageId: string; relationType: TaskPageRelation }
+): Promise<{ link: TaskPageLink }> {
+  return post(`/api/tasks/${taskId}/links`, wsBody(workspaceId, input));
+}
+export function unlinkTaskPage(workspaceId: string, taskId: string, linkId: string): Promise<{ ok: boolean }> {
+  return del(`/api/tasks/${taskId}/links/${linkId}?${wsParams(workspaceId)}`);
+}
+export function listPageTasks(workspaceId: string, pageId: string): Promise<{ tasks: PageTaskLink[] }> {
+  return api(`/api/pages/${pageId}/tasks?${wsParams(workspaceId)}`);
+}
+export function createTaskFromPage(
+  workspaceId: string,
+  pageId: string,
+  input: { title: string; status?: TaskStatus; priority?: TaskPriority; projectId?: string; dueDate?: string }
+): Promise<{ task: Task }> {
+  return post(`/api/pages/${pageId}/tasks`, wsBody(workspaceId, input));
 }
 
 // -------------------------------------------------------- focus sessions
-export function logFocusSession(input: {
+export function logFocusSession(workspaceId: string, input: {
   taskId?: string | null;
   kind?: FocusKind;
   durationSeconds?: number;
   startedAt?: string;
 }): Promise<{ session: FocusSession }> {
-  return post('/api/tasks/focus', wsBody(input));
+  return post('/api/tasks/focus', wsBody(workspaceId, input));
 }
-export function listFocusSessions(taskId?: string): Promise<{ sessions: FocusSession[] }> {
-  const p = wsParams();
+export function listFocusSessions(workspaceId: string, taskId?: string): Promise<{ sessions: FocusSession[] }> {
+  const p = wsParams(workspaceId);
   if (taskId) p.set('taskId', taskId);
   return api(`/api/tasks/focus?${p}`);
 }
@@ -179,11 +227,11 @@ export function listFocusSessions(taskId?: string): Promise<{ sessions: FocusSes
 // ------------------------------------------------------------------- AI
 // Backed by ZhiPane's unified (encrypted) AI configuration rather than
 // ZenithFlow's localStorage settings.
-export function aiBreakdown(input: { title: string; notes?: string; count?: number }): Promise<{
+export function aiBreakdown(workspaceId: string, input: { title: string; notes?: string; count?: number }): Promise<{
   subtasks: { title: string; estimatedDuration: number }[];
 }> {
-  return post('/api/tasks/ai/breakdown', wsBody(input));
+  return post('/api/tasks/ai/breakdown', wsBody(workspaceId, input));
 }
-export function aiPrioritize(taskIds?: string[]): Promise<{ ranking: { id: string; reason: string }[] }> {
-  return post('/api/tasks/ai/prioritize', wsBody(taskIds ? { taskIds } : {}));
+export function aiPrioritize(workspaceId: string, taskIds?: string[]): Promise<{ ranking: { id: string; reason: string }[] }> {
+  return post('/api/tasks/ai/prioritize', wsBody(workspaceId, taskIds ? { taskIds } : {}));
 }

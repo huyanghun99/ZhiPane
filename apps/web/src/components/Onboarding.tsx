@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Brain, Check, FileText, Plus, Sparkles } from 'lucide-react';
 
 const STEPS = [
-  { icon: <Sparkles size={22} />, title: '创建空间', desc: '在左侧新建一个空间（项目 / 领域 / 资料），把相关笔记归拢在一起。' },
+  { icon: <Sparkles size={22} />, title: '创建空间', desc: '在左侧新建一个空间（项目 / 资料分类），把相关笔记归拢在一起。' },
   { icon: <FileText size={22} />, title: '写第一篇笔记', desc: '在空间中新建笔记并输入内容；保存后 AI 会自动整理成主题与标签。' },
   { icon: <Brain size={22} />, title: '查看 Wiki 主题', desc: '进入「智能整理」审阅 AI 生成的主题与建议，逐步构建你的知识库。' }
 ];

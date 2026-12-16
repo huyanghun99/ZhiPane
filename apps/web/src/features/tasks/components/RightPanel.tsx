@@ -1,17 +1,26 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Sparkles, Clock, Bot, Calendar, PlusCircle, Repeat, History,
-  Briefcase, ExternalLink, Trash2, ArrowRight, Flag, Link2
+  Briefcase, ExternalLink, Trash2, ArrowRight, Flag, Link2, FileText, X
 } from 'lucide-react';
-import type { Task, Project, TaskStatus, TaskPriority, RecurrenceUnit } from '../api';
-import { GTD_COLUMNS, PRIORITY_META, aiBreakdown, aiPrioritize } from '../api';
+import type { Task, Project, TaskStatus, TaskPriority, RecurrenceUnit, TaskPageRelation } from '../api';
+import {
+  GTD_COLUMNS, PRIORITY_META, aiBreakdown, aiPrioritize,
+  listTaskLinks, linkTaskPage, unlinkTaskPage
+} from '../api';
+import { api, listSpaces } from '../../../api';
+import { useToast } from '../../../components/Toast';
+import { urls } from '../../../nav';
+import type { Space } from '../../../types';
 import { addDays, format } from '../dateUtils';
 
 interface RightPanelProps {
+  workspaceId: string;
   task: Task | null;
   tasks: Task[];
   projects: Project[];
-  pages?: { id: string; title: string }[];
   onUpdateTask: (id: string, updates: Partial<Task>) => void;
   onAddTask: (title: string, overrides: Partial<Task>) => void;
   onDeleteTask: (id: string) => void;
@@ -20,6 +29,130 @@ interface RightPanelProps {
 }
 
 const URL_RE = /(https?:\/\/[^\s]+)/g;
+
+const RELATION_GROUPS: { key: TaskPageRelation; label: string }[] = [
+  { key: 'source', label: '来源' },
+  { key: 'reference', label: '参考' },
+  { key: 'output', label: '成果' }
+];
+
+type PageGroup = { spaceId: string; spaceName: string; pages: { id: string; title: string }[] };
+
+/**
+ * Multi-select task ↔ note links. The picker lists pages from *every* active
+ * space of the current workspace (grouped by space); it never falls back to a
+ * hard-coded "first space" when the task has no explicit space.
+ */
+function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: string }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [relation, setRelation] = useState<TaskPageRelation>('reference');
+  const [pageId, setPageId] = useState('');
+
+  const linksQ = useQuery({
+    queryKey: ['task-links', workspaceId, taskId],
+    queryFn: () => listTaskLinks(workspaceId, taskId)
+  });
+  const links = linksQ.data?.links ?? [];
+
+  // Listing pages needs one request per space, so only load them when the
+  // picker is actually opened instead of on every task selection.
+  const pagesQ = useQuery<PageGroup[]>({
+    queryKey: ['workspace-page-groups', workspaceId],
+    enabled: pickerOpen,
+    queryFn: async () => {
+      const { spaces } = await listSpaces(workspaceId);
+      const active: Space[] = spaces.filter((s: Space) => s.lifecycleStatus !== 'archived');
+      const groups: PageGroup[] = await Promise.all(active.map(async (s: Space) => {
+        const { pages } = await api<{ pages: { id: string; title: string }[] }>(`/api/pages?spaceId=${s.id}`);
+        return { spaceId: s.id, spaceName: s.name, pages };
+      }));
+      return groups.filter((g: PageGroup) => g.pages.length > 0);
+    }
+  });
+
+  const invalidate = useCallback(() => {
+    qc.invalidateQueries({ queryKey: ['task-links', workspaceId, taskId] });
+    // The note-side panel renders the same links from a different endpoint.
+    qc.invalidateQueries({ queryKey: ['page-tasks'] });
+  }, [qc, workspaceId, taskId]);
+
+  const addMut = useMutation({
+    mutationFn: ({ pageId: pid, relationType }: { pageId: string; relationType: TaskPageRelation }) =>
+      linkTaskPage(workspaceId, taskId, { pageId: pid, relationType }),
+    onSuccess: () => { setPageId(''); invalidate(); toast.success('已关联笔记'); },
+    onError: (e: Error) => toast.error(`关联失败：${e.message}`)
+  });
+  const removeMut = useMutation({
+    mutationFn: (linkId: string) => unlinkTaskPage(workspaceId, taskId, linkId),
+    onSuccess: invalidate,
+    onError: (e: Error) => toast.error(`移除失败：${e.message}`)
+  });
+
+  const add = () => {
+    if (!pageId) return;
+    addMut.mutate({ pageId, relationType: relation });
+  };
+
+  return (
+    <div className="rp-section rp-links">
+      <div className="rp-section-head">
+        <label><Link2 size={12} /> 关联笔记</label>
+        <button className="ghost sm" onClick={() => setPickerOpen((v) => !v)}>+ 添加关联笔记</button>
+      </div>
+
+      {pickerOpen && (
+        <div className="rp-link-picker">
+          <div className="rp-link-picker-row">
+            <select value={relation} onChange={(e) => setRelation(e.target.value as TaskPageRelation)}>
+              {RELATION_GROUPS.map((g) => <option key={g.key} value={g.key}>{g.label}</option>)}
+            </select>
+            <button className="btn-secondary sm" disabled={!pageId || addMut.isPending} onClick={add}>添加</button>
+          </div>
+          <select value={pageId} onChange={(e) => setPageId(e.target.value)} disabled={pagesQ.isLoading}>
+            <option value="">{pagesQ.isLoading ? '加载笔记…' : '从当前工作区选择笔记…'}</option>
+            {pagesQ.data?.map((g) => (
+              <optgroup key={g.spaceId} label={g.spaceName}>
+                {g.pages.map((p) => <option key={p.id} value={p.id}>{p.title || '未命名笔记'}</option>)}
+              </optgroup>
+            ))}
+          </select>
+          {pagesQ.isError && <div className="rp-ai-error">笔记列表加载失败：{(pagesQ.error as Error).message}</div>}
+        </div>
+      )}
+
+      {linksQ.isLoading && <div className="muted small">加载关联…</div>}
+      {linksQ.isError && <div className="rp-ai-error">关联加载失败：{(linksQ.error as Error).message}</div>}
+      {!linksQ.isLoading && !linksQ.isError && links.length === 0 && (
+        <div className="muted small">还没有关联笔记。</div>
+      )}
+
+      {RELATION_GROUPS.map((g) => {
+        const group = links.filter((l) => l.relationType === g.key);
+        return (
+          <div key={g.key} className="rp-link-group">
+            <div className="rp-link-group-head">{g.label}<span>{group.length}</span></div>
+            {group.map((l) => (
+              <div key={l.linkId} className="rp-link-row">
+                <button className="rp-link-open" onClick={() => navigate(urls.page(l.pageId))}>
+                  <FileText size={12} />
+                  <span>{l.title || '未命名笔记'}</span>
+                </button>
+                <button className="rp-link-remove" title="移除关联" disabled={removeMut.isPending}
+                  onClick={() => removeMut.mutate(l.linkId)}>
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+            {group.length === 0 && <div className="rp-link-empty">暂无{g.label}笔记</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 /** Read-only notes view that linkifies URLs; click to switch to editing. */
 function NotesView({ text, onClick }: { text: string; onClick: () => void }) {
@@ -48,7 +181,7 @@ function NotesView({ text, onClick }: { text: string; onClick: () => void }) {
 }
 
 export function RightPanel({
-  task, tasks, projects, pages = [], onUpdateTask, onAddTask, onDeleteTask, onAddSubtasks, onSelectTask
+  workspaceId, task, tasks, projects, onUpdateTask, onAddTask, onDeleteTask, onAddSubtasks, onSelectTask
 }: RightPanelProps) {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -127,7 +260,7 @@ export function RightPanel({
     setAiLoading(true);
     setAiError(null);
     try {
-      const { subtasks } = await aiBreakdown({ title: task.title, notes: task.notes ?? undefined });
+      const { subtasks } = await aiBreakdown(workspaceId, { title: task.title, notes: task.notes ?? undefined });
       if (subtasks.length) {
         onAddSubtasks(subtasks.map((s) => ({
           title: s.title,
@@ -149,7 +282,7 @@ export function RightPanel({
     setAiLoading(true);
     setAiError(null);
     try {
-      const { ranking } = await aiPrioritize();
+      const { ranking } = await aiPrioritize(workspaceId);
       setAdvice(ranking);
     } catch (e) {
       setAiError((e as Error).message);
@@ -311,18 +444,7 @@ export function RightPanel({
               </div>
             )}
 
-            <div className="rp-field">
-              <label><Link2 size={10} /> 关联笔记</label>
-              <select
-                value={task.pageId ?? ''}
-                onChange={(e) => onUpdateTask(task.id, { pageId: e.target.value || null })}
-              >
-                <option value="">不关联</option>
-                {pages.map((p) => (
-                  <option key={p.id} value={p.id}>{p.title || '未命名笔记'}</option>
-                ))}
-              </select>
-            </div>
+            <TaskLinks key={task.id} workspaceId={workspaceId} taskId={task.id} />
 
             <div className="rp-field">
               <label><Briefcase size={10} /> 所属项目</label>

@@ -7,8 +7,8 @@ import { db } from '../db/client';
 import { pages } from '@zhipane/db';
 import { canViewPage, canViewSpace, canEditSpace } from '../services/permission.service';
 import { enqueueJob } from '../services/job-runner';
-import { tokenizeChineseFriendly } from '../utils/text';
-import { docToPlainText, markdownToProseMirror } from '../utils/markdown';
+import { assertHtmlBlockSizes, extractTextFromProseMirrorJson, tokenizeChineseFriendly } from '../utils/text';
+import { markdownToProseMirror } from '../utils/markdown';
 
 export const importExportRoutes = new Hono<AppEnv>();
 importExportRoutes.use('*', authMiddleware);
@@ -31,13 +31,18 @@ function tableRowMarkdown(row: any): string {
   return `| ${(row?.content ?? []).map((cell: unknown) => nodeToMarkdown(cell).replace(/\|/g, '\\|')).join(' | ')} |`;
 }
 
-function docToMarkdown(title: string, contentJson: unknown, textContent: string): string {
+export function docToMarkdown(title: string, contentJson: unknown, textContent: string): string {
   const lines: string[] = [`# ${title}`, ''];
   if (contentJson && typeof contentJson === 'object' && 'content' in (contentJson as Record<string, unknown>)) {
     const doc = contentJson as { content?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }> };
     for (const block of doc.content ?? []) {
       if (block.type === 'heading') {
         lines.push(`## ${(block.content ?? []).map(nodeToMarkdown).join('')}`, '');
+      } else if (block.type === 'htmlBlock') {
+        const attrs = (block as unknown as { attrs?: Record<string, unknown> }).attrs ?? {};
+        const title = String(attrs.title ?? '') || 'HTML 预览';
+        const source = String(attrs.html ?? '');
+        lines.push(`<!-- ${title} -->`, '```html', source, '```', '');
       } else if (block.type === 'codeBlock') {
         lines.push('```', (block.content ?? []).map((n) => n.text ?? '').join(''), '```', '');
       } else if (block.type === 'table') {
@@ -87,7 +92,12 @@ importExportRoutes.post('/import/markdown', zValidator('json', importMarkdownSch
   const input = c.req.valid('json');
   if (!(await canEditSpace(user.id, input.spaceId))) return c.json({ error: 'Forbidden' }, 403);
   const contentJson = markdownToProseMirror(input.content);
-  const textContent = docToPlainText(contentJson);
+  try {
+    assertHtmlBlockSizes(contentJson);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+  const textContent = extractTextFromProseMirrorJson(contentJson);
   const [page] = await db.insert(pages).values({
     workspaceId: input.workspaceId, spaceId: input.spaceId, title: input.title,
     contentJson,

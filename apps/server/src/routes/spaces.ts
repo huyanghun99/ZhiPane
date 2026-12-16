@@ -21,7 +21,8 @@ spaceRoutes.get('/', async (c) => {
   const kind = (['project', 'area', 'resource', 'inbox'] as const).includes(kindParam as never) ? kindParam : null;
   const clauses = [
     sql`s.workspace_id = ${workspaceId}`,
-    sql`sm.user_id = ${user.id}`
+    sql`sm.user_id = ${user.id}`,
+    sql`s.deleted_at IS NULL`
   ];
   if (lifecycle) clauses.push(sql`s.lifecycle_status = ${lifecycle}`);
   if (kind) clauses.push(sql`s.space_kind = ${kind}`);
@@ -97,6 +98,23 @@ spaceRoutes.delete('/:id', async (c) => {
   const [space] = await db.select().from(spaces).where(eq(spaces.id, id)).limit(1);
   if (!space) return c.json({ error: 'Not found' }, 404);
   if (!(await canManageWorkspace(user.id, space.workspaceId))) return c.json({ error: 'Forbidden' }, 403);
-  await db.delete(spaces).where(eq(spaces.id, id));
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`
+      UPDATE pages SET status = 'deleted', deleted_at = now(), updated_at = now()
+      WHERE space_id = ${id} AND deleted_at IS NULL
+    `);
+    await tx.execute(sql`
+      UPDATE tasks SET deleted_at = now(), updated_at = now()
+      WHERE space_id = ${id} AND deleted_at IS NULL
+    `);
+    await tx.execute(sql`
+      UPDATE projects SET deleted_at = now(), updated_at = now()
+      WHERE space_id = ${id} AND deleted_at IS NULL
+    `);
+    await tx.execute(sql`
+      UPDATE spaces SET deleted_at = now(), updated_at = now()
+      WHERE id = ${id} AND deleted_at IS NULL
+    `);
+  });
   return c.json({ ok: true });
 });

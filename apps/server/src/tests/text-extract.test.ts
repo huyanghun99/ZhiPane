@@ -30,4 +30,15 @@ describe('ProseMirror text extraction', () => {
     const doc = { type: 'doc', content: [{ type: 'math', attrs: { text: 'x^2 + y^2' } }] };
     expect(extractTextFromProseMirrorJson(doc)).toBe('x^2 + y^2');
   });
+
+  it('extracts title and visible text from htmlBlock nodes', () => {
+    const doc = {
+      type: 'doc',
+      content: [{
+        type: 'htmlBlock',
+        attrs: { title: '季度图表', html: '<style>.a{color:red}</style><h1>营收</h1><p>100 万</p>' }
+      }]
+    };
+    expect(extractTextFromProseMirrorJson(doc)).toBe('季度图表\n营收 100 万');
+  });
 });

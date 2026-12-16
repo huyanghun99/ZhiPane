@@ -1,3 +1,5 @@
+import { extractHtmlText } from './htmlText';
+
 // Derive the searchable/LLM-facing plain text from a ProseMirror document.
 // The editor's source of truth is `contentJson`; `textContent` is derived.
 export type PMNode = {
@@ -25,7 +27,8 @@ const BLOCK_TYPES = new Set([
   'tableCell',
   'horizontalRule',
   'callout',
-  'toggle'
+  'toggle',
+  'htmlBlock'
 ]);
 
 /**
@@ -69,6 +72,12 @@ export function extractText(node: PMNode | null | undefined): string {
       const latex = String(n.attrs.latex ?? '');
       if (latex) out.push(latex);
     }
+    if (n.type === 'htmlBlock' && n.attrs) {
+      const title = String(n.attrs.title ?? '');
+      const text = extractHtmlText(String(n.attrs.html ?? ''));
+      if (title) out.push(title);
+      if (text) out.push(text);
+    }
     if (n.type === 'drawio') out.push('[Draw.io 流程图]');
     if (n.type === 'excalidraw') out.push('[Excalidraw 白板]');
     if (n.type === 'toggle' && n.attrs?.summary) {
@@ -106,7 +115,8 @@ export const emptyDoc: PMNode = { type: 'doc', content: [{ type: 'paragraph' }] 
 // ---- ProseMirror JSON -> HTML (read-only render for share / print) ----
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 type Mark = { type: string; attrs?: Record<string, unknown> };
@@ -158,6 +168,15 @@ function renderBlock(node: PMNode): string {
     case 'toggle': return `<details><summary>${escapeHtml(String(a.summary ?? ''))}</summary>${renderContent(node)}</details>`;
     case 'mathBlock': return `<div class="math-block">\\[${escapeHtml(String(a.latex ?? ''))}\\]</div>`;
     case 'mermaid': return `<pre class="mermaid-block">${escapeHtml(String(a.code ?? ''))}</pre>`;
+    case 'htmlBlock': {
+      const title = String(a.title ?? '') || 'HTML 预览';
+      const src = String(a.html ?? '');
+      if (!src) return `<div class="embed-placeholder">[HTML 预览：${escapeHtml(title)}]</div>`;
+      return `<div class="html-block-share">
+        <div class="html-block-share-bar"><span>${escapeHtml(title)}</span><button type="button" class="html-block-share-zoom" data-html-block-fullscreen>全屏</button></div>
+        <iframe class="html-block-frame" title="${escapeHtml(title)}" srcDoc="${escapeHtml(src)}" sandbox="allow-scripts allow-forms allow-popups allow-downloads" referrerPolicy="no-referrer"></iframe>
+      </div>`;
+    }
     case 'drawio': return `<div class="embed-placeholder">[Draw.io 流程图]</div>`;
     case 'excalidraw': {
       // Shared/read-only pages used to show a bare "[Excalidraw 白板]" label

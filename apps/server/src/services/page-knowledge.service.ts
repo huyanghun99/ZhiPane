@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { claimEvidence, documentChunks, knowledgeClaims, pageKnowledgeMaps, pages } from '@zhipane/db';
 import { db } from '../db/client';
 import { recordKnowledgeStage } from './knowledge-metrics';
@@ -57,7 +57,11 @@ export function clearPageKnowledgeCache(): void { mapCache.clear(); }
 
 export async function generatePageKnowledgeArtifacts(pageId: string): Promise<PageKnowledgeMap | null> {
   const startedAt = Date.now();
-  const [page] = await db.select().from(pages).where(eq(pages.id, pageId)).limit(1);
+  const [page] = await db.select().from(pages).where(and(
+    eq(pages.id, pageId),
+    isNull(pages.deletedAt),
+    sql`${pages.status} <> 'deleted'`
+  )).limit(1);
   if (!page) return null;
   const cacheKey = `${page.id}:${page.contentVersion}`;
   const cached = mapCache.get(cacheKey);

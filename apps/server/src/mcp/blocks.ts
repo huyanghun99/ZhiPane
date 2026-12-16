@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import {
+  HTML_BLOCK_MAX_BYTES, deriveHtmlTitle, htmlBlockBytes, stripHtmlTags
+} from '../utils/text';
 
 /**
  * High-level block vocabulary for Agent/MCP writes.
@@ -63,6 +66,16 @@ export const blockSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('mathBlock'), latex: z.string().min(1).max(20_000) }),
   z.object({
+    type: z.literal('htmlBlock'),
+    html: z.string().refine(
+      (v) => htmlBlockBytes(v) <= HTML_BLOCK_MAX_BYTES,
+      `HTML source exceeds the 1MB per-block limit (${HTML_BLOCK_MAX_BYTES} bytes)`
+    ),
+    title: z.string().max(500).default(''),
+    height: z.number().int().min(200).max(1600).default(480),
+    filename: z.string().max(500).optional()
+  }),
+  z.object({
     type: z.literal('media'), kind: z.enum(['video', 'audio', 'pdf', 'file']),
     src: assetUrl, attachmentId: z.string().uuid().optional(),
     fileName: z.string().max(500).default(''), mimeType: z.string().max(120).default(''),
@@ -75,7 +88,7 @@ export type PMNode = Record<string, unknown>;
 
 export const BLOCK_TYPES = [
   'paragraph', 'heading', 'bulletList', 'codeBlock', 'table', 'image',
-  'excalidraw', 'drawio', 'mermaid', 'embed', 'mathBlock', 'media'
+  'excalidraw', 'drawio', 'mermaid', 'embed', 'mathBlock', 'htmlBlock', 'media'
 ] as const;
 
 /** Shown in the MCP tool descriptor so an LLM can build valid arguments. */
@@ -86,7 +99,9 @@ export const BLOCKS_DESCRIPTION = [
   'image{src,alt,title,width,align:left|center|right};',
   'excalidraw{elements:ExcalidrawElement[],appState,files,preview,width};',
   'drawio{xml:mxGraph XML,preview,width}; mermaid{code}; embed{url,title};',
-  'mathBlock{latex}; media{kind:video|audio|pdf|file,src,attachmentId,fileName,mimeType,size}.',
+  'mathBlock{latex}; htmlBlock{html,title,height:200-1600,filename};',
+  'media{kind:video|audio|pdf|file,src,attachmentId,fileName,mimeType,size}.',
+  'htmlBlock renders in a sandboxed iframe; html is capped at 1MB per block;',
   'image/media src must be an http(s) URL or /api/attachments/<id>/download',
   '(use kb_upload_asset first for binary files). preview may also be an image data URL;',
   'for draw.io/excalidraw pass a preview SVG so the diagram is visible without opening the editor.'
@@ -109,6 +124,9 @@ export const BLOCKS_JSON_SCHEMA = {
       appState: { type: 'object' }, files: { type: 'object' },
       preview: { type: 'string' }, xml: { type: 'string' },
       url: { type: 'string' }, latex: { type: 'string' },
+      html: { type: 'string', maxLength: HTML_BLOCK_MAX_BYTES, description: 'Single-file HTML preview (UTF-8 ≤ 1MB)' },
+      height: { type: 'number', minimum: 200, maximum: 1600 },
+      filename: { type: 'string' },
       kind: { type: 'string', enum: ['video', 'audio', 'pdf', 'file'] },
       attachmentId: { type: 'string' }, fileName: { type: 'string' },
       mimeType: { type: 'string' }, size: { type: 'number' }
@@ -184,6 +202,17 @@ export function toProseMirrorNodes(blocks: BlockInput[]): PMNode[] {
         return { type: 'embed', attrs: { id: blockId(), url: b.url, title: b.title } };
       case 'mathBlock':
         return { type: 'mathBlock', attrs: { id: blockId(), latex: b.latex } };
+      case 'htmlBlock':
+        return {
+          type: 'htmlBlock',
+          attrs: {
+            id: blockId(),
+            html: b.html,
+            title: b.title || deriveHtmlTitle(b.html) || 'HTML 预览',
+            height: b.height,
+            filename: b.filename ?? null
+          }
+        };
       case 'media':
         return {
           type: b.kind,
@@ -212,6 +241,12 @@ export function blocksText(blocks: BlockInput[]): string {
       case 'mermaid': chunks.push(b.code); break;
       case 'drawio': chunks.push(b.xml.replace(/<[^>]+>/g, ' ').slice(0, 2000)); break;
       case 'mathBlock': chunks.push(b.latex); break;
+      case 'htmlBlock': {
+        chunks.push(b.title || deriveHtmlTitle(b.html) || b.filename || 'HTML 预览');
+        const text = stripHtmlTags(b.html).slice(0, 20_000);
+        if (text) chunks.push(text);
+        break;
+      }
       case 'embed': chunks.push(b.title || b.url); break;
       case 'media': if (b.fileName) chunks.push(b.fileName); break;
       case 'excalidraw':

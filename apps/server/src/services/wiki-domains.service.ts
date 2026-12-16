@@ -72,7 +72,9 @@ export async function rebuildWikiDomains(spaceId: string): Promise<{ domains: nu
   const r = await db.execute(sql`
     SELECT id::text, title, ai_summary, text_content, page_type
     FROM wiki_topics
-    WHERE space_id = ${spaceId}::uuid AND lifecycle_status = 'active'
+    WHERE space_id = ${spaceId}::uuid
+      AND lifecycle_status = 'active'
+      AND deleted_at IS NULL
     ORDER BY title
   `);
   const topics = r.rows as unknown as Topic[];

@@ -31,6 +31,42 @@ export interface PromptSpec<TContext> {
 }
 
 // ---------------------------------------------------------------------------
+// T13: 文档类型前置分类（六级）
+// ---------------------------------------------------------------------------
+
+/** T13: extraction / routing / synthesis 共用的文档类型枚举。 */
+export type WikiDocumentType =
+  | 'system_design'
+  | 'prd'
+  | 'meeting'
+  | 'study_note'
+  | 'task_output'
+  | 'snippet';
+
+export const WIKI_DOCUMENT_TYPES = [
+  'system_design', 'prd', 'meeting', 'study_note', 'task_output', 'snippet'
+] as const;
+
+/**
+ * T13: 前置分类规则。system_design / prd 具有强整体性，禁止按章节机械拆成
+ * 多个独立主题；优先整体摘要 + Lint + 可执行任务建议。保持与 PromptSpec<T>
+ * 兼容：只扩充 system 文案与可选 context 字段，不改动 JSON 输出契约。
+ */
+export const DOCUMENT_TYPE_CLASSIFICATION =
+  '【文档类型前置分类】先判断文档属于下列且仅一种类型：' +
+  'system_design（系统设计/架构方案）、prd（产品需求文档）、meeting（会议纪要/讨论）、' +
+  'study_note（学习笔记/研究笔记）、task_output（任务产出/交付物）、snippet（片段/摘录）。' +
+  '若上下文已给出 documentType 则沿用它，不要改判，并在输出中回显。' +
+  'system_design 与 prd 必须保持整体性：禁止按章节机械拆成多个独立主题；' +
+  '优先产出一个整体摘要 + Lint 检查结果 + 可执行任务建议，章节仅作为该整体的 Facets 证据。' +
+  'meeting / study_note 可按议题聚合；task_output / snippet 仅作为证据或补充，不单独升级为独立主题。';
+
+/** buildUser 复用的前置分类前缀。 */
+export function documentTypeLine(type: WikiDocumentType | undefined): string {
+  return `文档类型（前置分类）：${type ?? '待判定，请先按规则判定'}\n`;
+}
+
+// ---------------------------------------------------------------------------
 // 1. page-map
 // ---------------------------------------------------------------------------
 
@@ -116,6 +152,8 @@ export interface TopicExtractionContext {
   pageTitle: string;
   facets: Array<{ label: string; sectionAnchor: string }>;
   claims: Array<{ text: string; sectionAnchor: string }>;
+  /** T13: 文档类型前置分类结果（可选，保持向后兼容）。 */
+  documentType?: WikiDocumentType;
 }
 
 /**
@@ -132,15 +170,18 @@ export const TOPIC_EXTRACTION_PROMPT: PromptSpec<TopicExtractionContext> = {
   system:
     '你是知识库候选主题提取助手（topic-extraction）。给定页面的 Facets（章节）与 Claims（知识陈述），' +
     '将相关 Facet 聚合为少量核心候选 Topic（1-3 个），每个 Topic 必须有清晰边界与长期复用价值。' +
-    '优先以页面主标题作为第一个候选 Topic（如果它代表一个独立知识概念）。' +
+    '优先以正文的有效 H1 / 核心知识概念命名候选 Topic；' +
+    '仅当页面标题本身表达独立知识概念（不是 P1、未命名、周报等泛化标签）时，才沿用页面标题。' +
     '不得为每个 Facet 单独创建 Topic（章节性内容应聚合）。' +
     '只输出 JSON，严格符合结构：' +
     '{"topics":[{"title":string,"summary":string}]}。' +
-    'title 长度 2-80 字符；summary 长度 <=500 字符，简述该候选的知识边界。',
+    'title 长度 2-80 字符；summary 长度 <=500 字符，简述该候选的知识边界。' +
+    DOCUMENT_TYPE_CLASSIFICATION,
   buildUser: (ctx) => {
     const facetList = ctx.facets.map((f, i) => `${i + 1}. [Facet] ${f.label}`).join('\n');
     const claimList = ctx.claims.slice(0, 30).map((c, i) => `${i + 1}. [Claim] ${c.text}`).join('\n');
-    return `页面标题：${ctx.pageTitle}\n\nFacets（章节）：\n${facetList}\n\nClaims（知识陈述）：\n${claimList}`;
+    return documentTypeLine(ctx.documentType) +
+      `页面标题：${ctx.pageTitle}\n\nFacets（章节）：\n${facetList}\n\nClaims（知识陈述）：\n${claimList}`;
   }
 };
 
@@ -155,6 +196,8 @@ export interface TopicRoutingContext {
   existingTopics: Array<{ id: string; title: string; aliases: string[]; normalizedTitle: string }>;
   /** 当前页面标题，用于判断是否仅为本页 Facet。 */
   pageTitle: string;
+  /** T13: 文档类型前置分类结果（可选，保持向后兼容）。 */
+  documentType?: WikiDocumentType;
 }
 
 export interface TopicRoutingDecision {
@@ -183,7 +226,8 @@ export const TOPIC_ROUTING_PROMPT: PromptSpec<TopicRoutingContext> = {
     '  request_review       - 冲突或边界不明确，需人工复核\n' +
     '默认优先 update_existing 而非 create_emerging。只输出 JSON，严格符合结构：' +
     '{"decisions":[{"claimId":string,"routingAction":string,"targetTopicId"?:string,"newTopicTitle"?:string,"reason":string}]}。' +
-    'claimId 必须来自输入；targetTopicId 必须来自已有 Topic 列表；不得编造来源不存在的 Topic。',
+    'claimId 必须来自输入；targetTopicId 必须来自已有 Topic 列表；不得编造来源不存在的 Topic。' +
+    DOCUMENT_TYPE_CLASSIFICATION,
   buildUser: (ctx) => {
     const claimList = ctx.incomingClaims
       .map((c, i) => `${i + 1}. [${c.id}] (section ${c.sectionAnchor}) ${c.text}`)
@@ -191,7 +235,8 @@ export const TOPIC_ROUTING_PROMPT: PromptSpec<TopicRoutingContext> = {
     const topicList = ctx.existingTopics.length
       ? ctx.existingTopics.map((t) => `[${t.id}] ${t.title}（别名：${t.aliases.join(', ') || '无'}）`).join('\n')
       : '（无已有 Topic）';
-    return `页面标题：${ctx.pageTitle}\n\n新进入的 Claim：\n${claimList}\n\n已有 Topic：\n${topicList}`;
+    return documentTypeLine(ctx.documentType) +
+      `页面标题：${ctx.pageTitle}\n\n新进入的 Claim：\n${claimList}\n\n已有 Topic：\n${topicList}`;
   }
 };
 
@@ -207,6 +252,8 @@ export interface TopicSynthesisContext {
     sectionAnchor: string;
     evidence: Array<{ chunkId: string; pageId: string; content: string }>;
   }>;
+  /** T13: 文档类型前置分类结果（可选，保持向后兼容）。 */
+  documentType?: WikiDocumentType;
 }
 
 export const TOPIC_SYNTHESIS_PROMPT: PromptSpec<TopicSynthesisContext> = {
@@ -220,7 +267,8 @@ export const TOPIC_SYNTHESIS_PROMPT: PromptSpec<TopicSynthesisContext> = {
     '"subtopics":[],"conflicts":[],"decisions":[],"openQuestions":[],"relatedTopicIds":[],"generatedFromContentVersions":[]}。' +
     'definition 和 overview 不得重复；不得复制原文长段；不得出现 HTML 标签；' +
     '每个 keyPoint 必须有真实引用，citations 中 chunkId 必须来自输入的 CID，claimId 必须来自输入的 CLID；' +
-    '同一条 keyPoint 可引用多个 Claim，但不能引用未在 Evidence 中出现的内容。',
+    '同一条 keyPoint 可引用多个 Claim，但不能引用未在 Evidence 中出现的内容。' +
+    DOCUMENT_TYPE_CLASSIFICATION,
   buildUser: (ctx) => {
     const sections = ctx.claims.map((claim) => {
       const evBlocks = claim.evidence
@@ -228,7 +276,47 @@ export const TOPIC_SYNTHESIS_PROMPT: PromptSpec<TopicSynthesisContext> = {
         .join('\n');
       return `[CLID:${claim.claimId}] (section ${claim.sectionAnchor || '-'})\n${claim.text}\nEvidence:\n${evBlocks}`;
     });
-    return sections.join('\n\n').slice(0, 8000);
+    return documentTypeLine(ctx.documentType) + sections.join('\n\n').slice(0, 8000);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// 5b. output-knowledge-review (T14: 任务产出知识复核)
+// ---------------------------------------------------------------------------
+
+export interface OutputKnowledgeReviewContext {
+  taskTitle: string;
+  outputTitle: string;
+  outputText: string;
+  sourceNotes: Array<{ id: string; title: string; text: string }>;
+  topics: Array<{ id: string; title: string; excerpt: string }>;
+}
+
+/**
+ * T14: 判断任务产出是否修正了原设计 / 补充了新结论 / 与原资料矛盾。
+ * 只产出建议（JSON），绝不覆写来源笔记。字段稳定，供前端直接渲染。
+ */
+export const OUTPUT_KNOWLEDGE_REVIEW_PROMPT: PromptSpec<OutputKnowledgeReviewContext> = {
+  version: 'output-knowledge-review-v1',
+  modelParams: { temperature: 0.2 },
+  system:
+    '你是任务产出知识复核助手（output-knowledge-review）。对比「任务产出笔记」与同一任务的来源/参考笔记及相关主题，' +
+    '只判断是否需要修正原设计、补充新结论或标记矛盾；不得编造来源不存在的结论。' +
+    '只输出 JSON，严格符合结构：' +
+    '{"hasChange":boolean,"kind":"correct_design"|"new_conclusion"|"contradiction"|"none",' +
+    '"targetPageId":string|null,"targetTopicId":string|null,"beforeExcerpt":string,"afterExcerpt":string,"reason":string}。' +
+    'hasChange=false 时 kind 必须为 none，beforeExcerpt / afterExcerpt 可为空字符串；' +
+    'hasChange=true 时 beforeExcerpt 必须来自来源笔记或相关主题，afterExcerpt 必须来自产出笔记，' +
+    'targetPageId / targetTopicId 必须来自输入且至少填一个；reason 用中文，<=240 字。' +
+    DOCUMENT_TYPE_CLASSIFICATION,
+  buildUser: (ctx) => {
+    const src = ctx.sourceNotes.length
+      ? ctx.sourceNotes.map((n) => `[来源笔记 ${n.id}] ${n.title}\n${n.text.slice(0, 1200)}`).join('\n\n')
+      : '（无来源笔记）';
+    const topics = ctx.topics.length
+      ? ctx.topics.map((t) => `[主题 ${t.id}] ${t.title}\n${t.excerpt.slice(0, 600)}`).join('\n\n')
+      : '（无相关主题）';
+    return `任务：${ctx.taskTitle}\n\n产出笔记：${ctx.outputTitle}\n${ctx.outputText.slice(0, 4000)}\n\n来源/参考笔记：\n${src}\n\n相关主题：\n${topics}`.slice(0, 12000);
   }
 };
 
@@ -305,8 +393,10 @@ export const ALL_PROMPTS = [
   PAGE_MAP_PROMPT,
   CLAIM_EXTRACTION_PROMPT,
   CLAIM_RELATION_PROMPT,
+  TOPIC_EXTRACTION_PROMPT,
   TOPIC_ROUTING_PROMPT,
   TOPIC_SYNTHESIS_PROMPT,
+  OUTPUT_KNOWLEDGE_REVIEW_PROMPT,
   QUALITY_REVIEW_PROMPT,
   TOPIC_REPAIR_PROMPT
 ] as const;
@@ -318,6 +408,7 @@ export type PromptName =
   | 'topic-extraction'
   | 'topic-routing'
   | 'topic-synthesis'
+  | 'output-knowledge-review'
   | 'quality-review'
   | 'topic-repair';
 
@@ -329,6 +420,7 @@ export const PROMPT_REGISTRY: Record<PromptName, PromptSpec<unknown>> = {
   'topic-extraction': TOPIC_EXTRACTION_PROMPT as PromptSpec<unknown>,
   'topic-routing': TOPIC_ROUTING_PROMPT as PromptSpec<unknown>,
   'topic-synthesis': TOPIC_SYNTHESIS_PROMPT as PromptSpec<unknown>,
+  'output-knowledge-review': OUTPUT_KNOWLEDGE_REVIEW_PROMPT as PromptSpec<unknown>,
   'quality-review': QUALITY_REVIEW_PROMPT as PromptSpec<unknown>,
   'topic-repair': TOPIC_REPAIR_PROMPT as PromptSpec<unknown>
 };

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { OpenAICompatibleProvider } from './provider';
+import {
+  MockAiProvider, OpenAICompatibleProvider, mockKeyPointTitle, mockTopicTitle
+} from './provider';
 
 // Phase G (S2): the OpenAI-compatible provider must never hang forever and
 // must tolerate a single transient upstream failure (5xx / 429 / network)
@@ -74,5 +76,64 @@ describe('OpenAICompatibleProvider fetchWithRetry (Phase G S2)', () => {
     const vec = await makeProvider().embed('hello');
     expect(vec).toHaveLength(8);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('MockAiProvider topic naming regressions', () => {
+  const mock = new MockAiProvider();
+
+  it('uses the effective H1 instead of a generic page title', async () => {
+    const output = await mock.generateText([
+      { role: 'system', content: '[PROMPT_VERSION:topic-extraction-v1] topic-extraction' },
+      {
+        role: 'user',
+        content: [
+          '页面标题：P1',
+          '',
+          'Facets（章节）：',
+          '1. [Facet] 机器学习',
+          '',
+          'Claims（知识陈述）：',
+          '1. [Claim] 机器学习是人工智能的一个分支。'
+        ].join('\n')
+      }
+    ]);
+    const parsed = JSON.parse(output) as { topics: Array<{ title: string }> };
+    expect(parsed.topics).toHaveLength(1);
+    expect(parsed.topics[0].title).toBe('机器学习');
+    expect(mockTopicTitle('未命名页面', '1. [Facet] 深度学习')).toBe('深度学习');
+  });
+
+  it('keeps synonym H1 wording before server-side normalization', () => {
+    expect(mockTopicTitle('P2', '1. [Facet] ML')).toBe('ML');
+    expect(mockTopicTitle('P1', '1. [Facet] 机器学习')).toBe('机器学习');
+  });
+
+  it('derives stable key-point titles from claims with different wording', async () => {
+    expect(mockKeyPointTitle('Alpha is the first concept.', '')).toBe('Alpha');
+    expect(mockKeyPointTitle('Beta — the second concept.', '')).toBe('Beta');
+    expect(mockKeyPointTitle('机器学习是人工智能的一个分支。', '')).toBe('机器学习');
+
+    const output = await mock.generateText([
+      { role: 'system', content: '[PROMPT_VERSION:topic-synthesis-v1] Claim-Evidence 模型' },
+      {
+        role: 'user',
+        content: [
+          '[CLID:c1] (section -)',
+          '# Alpha Alpha is the first concept. It is important.',
+          'Evidence:',
+          '  [CID:chunk-1] (page page-1)',
+          '  Alpha is the first concept. It is important.',
+          '',
+          '[CLID:c2] (section -)',
+          '# Beta Beta is the second concept. It is also important.',
+          'Evidence:',
+          '  [CID:chunk-2] (page page-2)',
+          '  Beta is the second concept. It is also important.'
+        ].join('\n')
+      }
+    ]);
+    const parsed = JSON.parse(output) as { keyPoints: Array<{ title: string }> };
+    expect(parsed.keyPoints.map((kp) => kp.title)).toEqual(['Alpha', 'Beta']);
   });
 });

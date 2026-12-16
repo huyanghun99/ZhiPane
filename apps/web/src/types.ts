@@ -2,7 +2,7 @@ export type User = { id: string; email: string; name: string; isInstanceOwner: b
 export type Workspace = { id: string; name: string; role?: string };
 export type Space = {
   id: string; name: string; workspaceId: string; role?: string;
-  // Phase B3 (领域/项目分类): Space kind + lifecycle, returned by GET /spaces.
+  // Phase B3 (空间分类): Space kind + lifecycle, returned by GET /spaces.
   kind?: 'project' | 'area' | 'resource' | 'inbox';
   lifecycleStatus?: 'active' | 'on_hold' | 'completed' | 'archived';
 };

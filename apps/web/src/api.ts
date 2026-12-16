@@ -318,6 +318,26 @@ export function purgeDeletedPage(pageId: string): Promise<{ ok: boolean }> {
   return post(`/api/pages/deleted/${pageId}/purge`, {});
 }
 
+/* -------------------------- unified recycle bin (soft delete) ------------ */
+export type TrashEntityType = 'workspace' | 'space' | 'page' | 'task' | 'project';
+export interface TrashItem {
+  entityType: TrashEntityType;
+  id: string;
+  title: string;
+  deletedAt: string;
+  spaceId?: string | null;
+}
+/** All soft-deleted entities of a workspace, newest first. */
+export function listTrash(workspaceId: string): Promise<{ items: TrashItem[] }> {
+  return api(`/api/trash?${new URLSearchParams({ workspaceId })}`);
+}
+/** Restore one entity. workspaceId is always sent explicitly (never module state). */
+export function restoreTrashItem(input: { entityType: TrashEntityType; id: string; workspaceId: string }): Promise<{
+  ok: boolean; entityType: TrashEntityType; id: string;
+}> {
+  return post('/api/trash/restore', input);
+}
+
 /* ----------------------------------- Phase 6: closure / promotion --------- */
 
 import type { ClosurePackage } from './types';
@@ -380,10 +400,10 @@ export function updatePageIcon(pageId: string, icon: string | null): Promise<{ p
   return put(`/api/pages/${pageId}`, { icon });
 }
 
-/** Move / reorder a page within the tree (lightweight — see backend). */
+/** Move / reorder a page. `spaceId` enables cross-space / cross-workspace moves. */
 export function movePage(
   pageId: string,
-  body: { parentPageId?: string | null; position?: number }
+  body: { parentPageId?: string | null; position?: number; spaceId?: string }
 ): Promise<{ page: PageDetail }> {
   return put(`/api/pages/${pageId}`, body);
 }

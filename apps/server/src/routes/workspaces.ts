@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { createWorkspaceSchema, updateWorkspaceSchema } from '@zhipane/shared';
 import { db } from '../db/client';
 import { workspaces, workspaceMembers, spaces, spaceMembers } from '@zhipane/db';
@@ -18,7 +18,7 @@ workspaceRoutes.get('/', async (c) => {
     SELECT w.*, wm.role
     FROM workspaces w
     JOIN workspace_members wm ON wm.workspace_id = w.id
-    WHERE wm.user_id = ${user.id}
+    WHERE wm.user_id = ${user.id} AND w.deleted_at IS NULL
     ORDER BY w.created_at DESC
   `);
   return c.json({ workspaces: result.rows });
@@ -68,7 +68,10 @@ workspaceRoutes.get('/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
   if (!(await canViewWorkspace(user.id, id))) return c.json({ error: 'Forbidden' }, 403);
-  const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, id)).limit(1);
+  const [workspace] = await db.select().from(workspaces).where(and(
+    eq(workspaces.id, id),
+    isNull(workspaces.deletedAt)
+  )).limit(1);
   if (!workspace) return c.json({ error: 'Not found' }, 404);
   return c.json({ workspace });
 });
@@ -88,29 +91,27 @@ workspaceRoutes.delete('/:id', async (c) => {
   const id = c.req.param('id');
   if (!(await canManageWorkspace(user.id, id))) return c.json({ error: 'Forbidden' }, 403);
   await db.transaction(async (tx) => {
+    // Soft-delete the whole workspace tree so /api/trash can restore it.
     await tx.execute(sql`
-      UPDATE pages SET status = 'deleted', updated_at = now()
-      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+      UPDATE pages SET status = 'deleted', deleted_at = now(), updated_at = now()
+      WHERE workspace_id = ${id} AND deleted_at IS NULL
     `);
     await tx.execute(sql`
-      UPDATE projects SET space_id = NULL
-      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+      UPDATE spaces SET deleted_at = now(), updated_at = now()
+      WHERE workspace_id = ${id} AND deleted_at IS NULL
     `);
     await tx.execute(sql`
-      UPDATE tasks SET space_id = NULL
-      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+      UPDATE tasks SET deleted_at = now(), updated_at = now()
+      WHERE workspace_id = ${id} AND deleted_at IS NULL
     `);
     await tx.execute(sql`
-      UPDATE wiki_topics SET origin_space_id = NULL
-      WHERE origin_space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+      UPDATE projects SET deleted_at = now(), updated_at = now()
+      WHERE workspace_id = ${id} AND deleted_at IS NULL
     `);
     await tx.execute(sql`
-      DELETE FROM space_members
-      WHERE space_id IN (SELECT id FROM spaces WHERE workspace_id = ${id})
+      UPDATE workspaces SET deleted_at = now(), updated_at = now()
+      WHERE id = ${id} AND deleted_at IS NULL
     `);
-    await tx.execute(sql`DELETE FROM spaces WHERE workspace_id = ${id}`);
-    await tx.execute(sql`DELETE FROM workspace_members WHERE workspace_id = ${id}`);
-    await tx.execute(sql`DELETE FROM workspaces WHERE id = ${id}`);
   });
   return c.json({ ok: true });
 });

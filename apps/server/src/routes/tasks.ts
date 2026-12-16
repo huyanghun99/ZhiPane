@@ -1,18 +1,24 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { zValidator } from '@hono/zod-validator';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
-import { tasks, projects, focusSessions } from '@zhipane/db';
+import {
+  tasks, projects, focusSessions, spaces, spaceMembers
+} from '@zhipane/db';
 import { createAiProviderForContext, isAiDisabledError } from '../services/ai.service';
 import {
   taskCreateSchema, taskPatchSchema, createTask, patchTask, deleteTask, listTasks,
   TASK_SCALARS, TASK_DATES
 } from '../services/task-write.service';
-import { canViewWorkspace } from '../services/permission.service';
+import { canManageWorkspace, canViewWorkspace } from '../services/permission.service';
+import { getProjectContext } from '../services/project-context.service';
+import {
+  listLinksByTask, linkTaskPage, unlinkTaskPage, syncTaskPageIdLink, TaskLinkError
+} from '../services/task-link.service';
 
 export const taskRoutes = new Hono<AppEnv>();
 taskRoutes.use('*', authMiddleware);
@@ -35,6 +41,11 @@ async function resolveWorkspace(c: Context, userId: string): Promise<string> {
   return raw;
 }
 
+function linkErrorResponse(c: Context, err: unknown) {
+  if (err instanceof TaskLinkError) return c.json({ error: err.message }, err.status);
+  throw err;
+}
+
 // ---------------------------------------------------------------- projects
 const projectInput = z.object({
   name: z.string().min(1).max(200),
@@ -48,9 +59,22 @@ taskRoutes.get('/projects', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   const rows = await db
-    .select()
+    .select({
+      id: projects.id,
+      workspaceId: projects.workspaceId,
+      spaceId: projects.spaceId,
+      name: projects.name,
+      color: projects.color,
+      description: projects.description,
+      position: projects.position,
+      archived: projects.archived,
+      createdAt: projects.createdAt,
+      updatedAt: projects.updatedAt,
+      spaceName: spaces.name
+    })
     .from(projects)
-    .where(eq(projects.workspaceId, workspaceId))
+    .leftJoin(spaces, and(eq(spaces.id, projects.spaceId), isNull(spaces.deletedAt)))
+    .where(and(eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)))
     .orderBy(projects.position, projects.name);
   return c.json({ projects: rows });
 });
@@ -81,18 +105,111 @@ taskRoutes.patch('/projects/:id', zValidator('json', projectInput.partial()), as
   const [row] = await db
     .update(projects)
     .set({ ...body, updatedAt: new Date() })
-    .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId)))
+    .where(and(
+      eq(projects.id, id),
+      eq(projects.workspaceId, workspaceId),
+      isNull(projects.deletedAt)
+    ))
     .returning();
   if (!row) return c.json({ error: 'project not found' }, 404);
   return c.json({ project: row });
+});
+
+taskRoutes.post('/projects/:id/bind-space', zValidator('json', z.object({
+  spaceId: z.string().uuid().optional(),
+  createNew: z.boolean().optional(),
+  name: z.string().min(1).max(200).optional()
+})), async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  if (!(await canManageWorkspace(user.id, workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  const id = c.req.param('id');
+  const body = c.req.valid('json');
+  const [project] = await db.select().from(projects).where(and(
+    eq(projects.id, id),
+    eq(projects.workspaceId, workspaceId),
+    isNull(projects.deletedAt)
+  )).limit(1);
+  if (!project) return c.json({ error: 'project not found' }, 404);
+
+  let spaceId: string | null = body.spaceId ?? null;
+  if (body.createNew) {
+    const [space] = await db.insert(spaces).values({
+      workspaceId,
+      name: body.name?.trim() || `${project.name} 知识空间`,
+      spaceKind: 'project',
+      lifecycleStatus: 'active'
+    }).returning();
+    await db.insert(spaceMembers).values({ spaceId: space.id, userId: user.id, role: 'admin' });
+    spaceId = space.id;
+  } else if (spaceId) {
+    const [space] = await db.select({ id: spaces.id }).from(spaces).where(and(
+      eq(spaces.id, spaceId),
+      eq(spaces.workspaceId, workspaceId),
+      isNull(spaces.deletedAt)
+    )).limit(1);
+    if (!space) return c.json({ error: 'spaceId does not belong to this workspace' }, 400);
+  } else {
+    return c.json({ error: 'spaceId or createNew is required' }, 400);
+  }
+
+  const [row] = await db.update(projects)
+    .set({ spaceId, updatedAt: new Date() })
+    .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId)))
+    .returning();
+  return c.json({ project: row });
+});
+
+taskRoutes.get('/projects/:id/context', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  const context = await getProjectContext(workspaceId, c.req.param('id'));
+  if (!context) return c.json({ error: 'project not found' }, 404);
+  return c.json(context);
 });
 
 taskRoutes.delete('/projects/:id', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
-  await db.delete(projects).where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId)));
+  const [row] = await db.update(projects)
+    .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
+    .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)))
+    .returning({ id: projects.id });
+  if (!row) return c.json({ error: 'project not found' }, 404);
   return c.json({ ok: true });
+});
+
+// ------------------------------------------------------- task ↔ page links
+taskRoutes.get('/:id/links', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  try {
+    const links = await listLinksByTask(workspaceId, c.req.param('id'));
+    return c.json({ links });
+  } catch (err) { return linkErrorResponse(c, err); }
+});
+
+taskRoutes.post('/:id/links', zValidator('json', z.object({
+  pageId: z.string().uuid(),
+  relationType: z.enum(['source', 'reference', 'output'])
+})), async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  const body = c.req.valid('json');
+  try {
+    const link = await linkTaskPage(workspaceId, c.req.param('id'), body.pageId, body.relationType, user.id);
+    return c.json({ link }, 201);
+  } catch (err) { return linkErrorResponse(c, err); }
+});
+
+taskRoutes.delete('/:id/links/:linkId', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  try {
+    await unlinkTaskPage(workspaceId, { linkId: c.req.param('linkId') });
+    return c.json({ ok: true });
+  } catch (err) { return linkErrorResponse(c, err); }
 });
 
 // ------------------------------------------------------------------- tasks
@@ -154,7 +271,7 @@ taskRoutes.get('/:id', async (c) => {
   const [row] = await db
     .select()
     .from(tasks)
-    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, workspaceId)))
+    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, workspaceId), isNull(tasks.deletedAt)))
     .limit(1);
   if (!row) return c.json({ error: 'task not found' }, 404);
   return c.json({ task: row });
@@ -163,8 +280,14 @@ taskRoutes.get('/:id', async (c) => {
 taskRoutes.patch('/:id', zValidator('json', taskPatchSchema.omit({ workspaceId: true })), async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
-  const row = await patchTask(c.req.param('id'), { userId: user.id, workspaceId }, c.req.valid('json'));
+  const body = c.req.valid('json');
+  const row = await patchTask(c.req.param('id'), { userId: user.id, workspaceId }, body);
   if (!row) return c.json({ error: 'task not found' }, 404);
+  if (body.pageId) {
+    try {
+      await syncTaskPageIdLink(workspaceId, row.id, body.pageId, user.id);
+    } catch (err) { return linkErrorResponse(c, err); }
+  }
   return c.json({ task: row });
 });
 
@@ -188,7 +311,7 @@ taskRoutes.post('/:id/duplicate', zValidator('json', taskInput.partial()), async
   const [src] = await db
     .select()
     .from(tasks)
-    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, workspaceId)))
+    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, workspaceId), isNull(tasks.deletedAt)))
     .limit(1);
   if (!src) return c.json({ error: 'task not found' }, 404);
 

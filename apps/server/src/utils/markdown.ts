@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { deriveHtmlTitle, stripHtmlTags } from './text';
+
 type PMNode = Record<string, unknown>;
 
 function textNode(text: string): PMNode {
@@ -39,6 +42,10 @@ export function inlineNodes(text: string): PMNode[] {
 export function docToPlainText(doc: { content: PMNode[] }): string {
   const collect = (node: PMNode): string => {
     if (typeof node.text === 'string') return node.text;
+    const attrs = node.attrs as { html?: unknown } | undefined;
+    if (node.type === 'htmlBlock' && typeof attrs?.html === 'string') {
+      return stripHtmlTags(attrs.html);
+    }
     return ((node.content as PMNode[] | undefined) ?? []).map(collect).join('');
   };
   return doc.content.map(collect).filter(Boolean).join('\n\n');
@@ -82,14 +89,23 @@ export function markdownToProseMirror(markdown: string): { type: 'doc'; content:
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
   const content: PMNode[] = [];
   let i = 0;
+  let htmlTitle: string | null = null;
 
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
     if (!trimmed) { i++; continue; }
 
+    const comment = /^<!--\s*([\s\S]*?)\s*-->$/.exec(trimmed);
+    if (comment && /^```(?:html|htm)\s*$/i.test(lines[i + 1]?.trim() ?? '')) {
+      htmlTitle = comment[1].trim().slice(0, 500);
+      i++;
+      continue;
+    }
+
     if (/^```/.test(trimmed)) {
       const language = trimmed.slice(3).trim();
+      const html = /^(?:html|htm)$/i.test(language);
       const code: string[] = [];
       i++;
       while (i < lines.length && !/^```/.test(lines[i].trim())) {
@@ -97,11 +113,26 @@ export function markdownToProseMirror(markdown: string): { type: 'doc'; content:
         i++;
       }
       if (i < lines.length) i++;
-      content.push({
-        type: 'codeBlock',
-        attrs: { language: language || 'plaintext' },
-        content: [textNode(code.join('\n'))]
-      });
+      const source = code.join('\n');
+      if (html) {
+        content.push({
+          type: 'htmlBlock',
+          attrs: {
+            id: randomUUID(),
+            html: source,
+            title: htmlTitle || deriveHtmlTitle(source) || 'HTML 预览',
+            height: 480,
+            filename: null
+          }
+        });
+      } else {
+        content.push({
+          type: 'codeBlock',
+          attrs: { language: language || 'plaintext' },
+          content: [textNode(source)]
+        });
+      }
+      htmlTitle = null;
       continue;
     }
 
@@ -191,4 +222,160 @@ export function markdownToProseMirror(markdown: string): { type: 'doc'; content:
   }
 
   return { type: 'doc', content };
+}
+
+// ------------------------------------------------------------------ ProseMirror → Markdown
+
+/** Rich blocks that a plain Markdown overwrite cannot express losslessly. */
+const COMPLEX_BLOCK_TYPES = new Set([
+  'excalidraw', 'drawio', 'table', 'mermaid', 'math', 'mathBlock', 'mathInline'
+]);
+
+/** True when a plain-markdown overwrite would destroy rich/complex blocks. */
+export function hasComplexBlocks(contentJson: unknown): boolean {
+  const visit = (node: unknown): boolean => {
+    if (!node || typeof node !== 'object') return false;
+    const n = node as PMNode;
+    if (typeof n.type === 'string' && COMPLEX_BLOCK_TYPES.has(n.type)) return true;
+    if (Array.isArray(n.content)) {
+      for (const child of n.content) if (visit(child)) return true;
+    }
+    return false;
+  };
+  return visit(contentJson);
+}
+
+function blockPlaceholder(node: PMNode): string {
+  const type = typeof node.type === 'string' ? node.type : 'unknown';
+  const attrs = (node.attrs ?? {}) as { id?: unknown };
+  const id = typeof attrs.id === 'string' ? attrs.id : '';
+  return `<!-- zhipane:block type="${type}" id="${id}" -->`;
+}
+
+function inlineToMarkdown(node: PMNode): string {
+  if (node.type === 'mathInline') {
+    return `$${String((node.attrs as { latex?: unknown } | undefined)?.latex ?? '')}$`;
+  }
+  if (node.type === 'hardBreak') return '  \n';
+  if (typeof node.text === 'string') {
+    let text = node.text;
+    for (const mark of ((node.marks ?? []) as Array<{ type?: string; attrs?: { href?: unknown } }>)) {
+      if (mark.type === 'bold') text = `**${text}**`;
+      else if (mark.type === 'italic') text = `*${text}*`;
+      else if (mark.type === 'strike') text = `~~${text}~~`;
+      else if (mark.type === 'code') text = `\`${text}\``;
+      else if (mark.type === 'link') text = `[${text}](${String(mark.attrs?.href ?? '')})`;
+    }
+    return text;
+  }
+  if (Array.isArray(node.content)) return (node.content as PMNode[]).map(inlineToMarkdown).join('');
+  return '';
+}
+
+/** Render a node's inline children, joining paragraph-like children with sep. */
+function contentText(node: PMNode, sep = ''): string {
+  const content = Array.isArray(node.content) ? (node.content as PMNode[]) : [];
+  return content.map(inlineToMarkdown).filter((v) => v !== '').join(sep);
+}
+
+function codeText(node: PMNode): string {
+  const content = Array.isArray(node.content) ? (node.content as PMNode[]) : [];
+  return content.map((n) => (typeof n.text === 'string' ? n.text : inlineToMarkdown(n))).join('');
+}
+
+function tableCellText(cell: PMNode): string {
+  return contentText(cell, ' ').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+}
+
+function tableRowMarkdown(row: PMNode): string {
+  const cells = Array.isArray(row.content) ? (row.content as PMNode[]) : [];
+  return `| ${cells.map(tableCellText).join(' | ')} |`;
+}
+
+function blockToMarkdown(node: PMNode): string {
+  switch (node.type) {
+    case 'heading': {
+      const raw = Number((node.attrs as { level?: unknown } | undefined)?.level ?? 2);
+      const level = Math.min(6, Math.max(1, Number.isFinite(raw) ? raw : 2));
+      return `${'#'.repeat(level)} ${contentText(node)}`.trimEnd();
+    }
+    case 'paragraph':
+      return contentText(node);
+    case 'bulletList': {
+      const items = Array.isArray(node.content) ? (node.content as PMNode[]) : [];
+      return items.map((item) => `- ${contentText(item, ' ')}`).join('\n');
+    }
+    case 'orderedList': {
+      const raw = Number((node.attrs as { start?: unknown } | undefined)?.start ?? 1);
+      const start = Number.isFinite(raw) ? raw : 1;
+      const items = Array.isArray(node.content) ? (node.content as PMNode[]) : [];
+      return items.map((item, i) => `${start + i}. ${contentText(item, ' ')}`).join('\n');
+    }
+    case 'taskList': {
+      const items = Array.isArray(node.content) ? (node.content as PMNode[]) : [];
+      return items.map((item) => {
+        const checked = (item.attrs as { checked?: unknown } | undefined)?.checked === true;
+        return `- [${checked ? 'x' : ' '}] ${contentText(item, ' ')}`;
+      }).join('\n');
+    }
+    case 'listItem':
+      return `- ${contentText(node, ' ')}`;
+    case 'taskItem': {
+      const checked = (node.attrs as { checked?: unknown } | undefined)?.checked === true;
+      return `- [${checked ? 'x' : ' '}] ${contentText(node, ' ')}`;
+    }
+    case 'blockquote':
+      return contentText(node, '\n').split('\n').map((line) => `> ${line}`).join('\n');
+    case 'codeBlock': {
+      const language = String((node.attrs as { language?: unknown } | undefined)?.language ?? '');
+      return `\`\`\`${language}\n${codeText(node)}\n\`\`\``;
+    }
+    case 'mermaid': {
+      const attrs = (node.attrs ?? {}) as { code?: unknown };
+      const code = String(attrs.code ?? codeText(node));
+      return `\`\`\`mermaid\n${code}\n\`\`\``;
+    }
+    case 'mathBlock':
+    case 'math': {
+      const attrs = (node.attrs ?? {}) as { latex?: unknown };
+      return `$$\n${String(attrs.latex ?? codeText(node))}\n$$`;
+    }
+    case 'table': {
+      const rows = Array.isArray(node.content) ? (node.content as PMNode[]) : [];
+      if (!rows.length) return blockPlaceholder(node);
+      const width = Array.isArray(rows[0].content) ? (rows[0].content as PMNode[]).length : 0;
+      return [
+        tableRowMarkdown(rows[0]),
+        `| ${Array.from({ length: width }, () => '---').join(' | ')} |`,
+        ...rows.slice(1).map(tableRowMarkdown)
+      ].join('\n');
+    }
+    case 'htmlBlock': {
+      const attrs = (node.attrs ?? {}) as { title?: unknown; html?: unknown };
+      const title = String(attrs.title ?? '') || 'HTML 预览';
+      return `<!-- ${title} -->\n\`\`\`html\n${String(attrs.html ?? codeText(node))}\n\`\`\``;
+    }
+    case 'image': {
+      const attrs = (node.attrs ?? {}) as { src?: unknown; alt?: unknown; title?: unknown };
+      const src = String(attrs.src ?? '');
+      const alt = String(attrs.alt ?? '');
+      const title = attrs.title ? ` "${String(attrs.title)}"` : '';
+      return `![${alt}](${src}${title})`;
+    }
+    case 'horizontalRule':
+      return '---';
+    default:
+      // excalidraw / drawio / embed / media and any unknown custom node must
+      // never be silently dropped when converting back to markdown.
+      return blockPlaceholder(node);
+  }
+}
+
+/** Convert a ProseMirror doc (or node list) into Markdown without losing blocks. */
+export function proseMirrorToMarkdown(contentJson: unknown): string {
+  const doc = contentJson as { type?: unknown; content?: unknown } | null;
+  const nodes: PMNode[] = doc && doc.type === 'doc' && Array.isArray(doc.content)
+    ? doc.content as PMNode[]
+    : Array.isArray(contentJson) ? contentJson as PMNode[] : [];
+  return nodes.map(blockToMarkdown).filter((s) => s.trim().length > 0).join('\n\n');
 }

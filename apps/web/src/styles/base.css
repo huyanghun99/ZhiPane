@@ -96,7 +96,8 @@ a, button,
 .rp-tab, .tag, .badge, .ml-block, .cite-badge, .home-qa, .sb-section-add, .ss-trigger,
 .slash-item, .callout-emoji, .callout-color,
 .toggle-chevron, .math-act, .embed-act, .drawio-act, .excalidraw-act, .mermaid-act,
-.media-act, .rp-ai-box, .crumb-mid, .wiki-row, .topic-pop, .graph-empty {
+.media-act, .rp-ai-box, .crumb-mid, .wiki-row, .topic-pop, .graph-empty,
+.html-block-action, .html-block-resize, .html-block-share-zoom {
   transition:
     background-color var(--duration-fast) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out),

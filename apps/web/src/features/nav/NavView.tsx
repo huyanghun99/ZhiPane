@@ -108,8 +108,8 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const dialog = useDialog();
   const workspaceId = workspace.id;
 
-  const { data, isLoading } = useQuery({ queryKey: ['nav', workspaceId], queryFn: () => listNav() });
-  const { data: engineData } = useQuery({ queryKey: ['nav-engine', workspaceId], queryFn: () => getSearchEngines() });
+  const { data, isLoading } = useQuery({ queryKey: ['nav', workspaceId], queryFn: () => listNav(workspaceId) });
+  const { data: engineData } = useQuery({ queryKey: ['nav-engine', workspaceId], queryFn: () => getSearchEngines(workspaceId) });
 
   const groups: NavGroup[] = useMemo(() => data?.groups ?? [], [data]);
   const allLinks = useMemo(() => groups.flatMap((g) => g.links), [groups]);
@@ -125,36 +125,60 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const [candidateIndex, setCandidateIndex] = useState(0);
 
   const invalidate = useCallback(() => qc.invalidateQueries({ queryKey: ['nav', workspaceId] }), [qc, workspaceId]);
+  type ReorderPayload = Parameters<typeof reorderNav>[1];
+  type ReorderMutation = { payload: ReorderPayload; snapshot: unknown };
 
   const createGroupMut = useMutation({
-    mutationFn: (title: string) => createGroup(title, groups.length),
+    mutationFn: (title: string) => createGroup(workspaceId, title, groups.length),
     onSuccess: invalidate,
     onError: (e: Error) => toast.error(`新增分组失败：${e.message}`)
   });
-  const updateGroupMut = useMutation({ mutationFn: ({ id, title }: { id: string; title: string }) => updateGroup(id, { title }), onSuccess: invalidate });
-  const deleteGroupMut = useMutation({ mutationFn: (id: string) => deleteGroup(id), onSuccess: invalidate });
+  const updateGroupMut = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) => updateGroup(workspaceId, id, { title }),
+    onSuccess: invalidate,
+    onError: (e: Error) => toast.error(`重命名分组失败：${e.message}`)
+  });
+  const deleteGroupMut = useMutation({
+    mutationFn: (id: string) => deleteGroup(workspaceId, id),
+    onSuccess: invalidate,
+    onError: (e: Error) => toast.error(`删除分组失败：${e.message}`)
+  });
 
   const createLinkMut = useMutation({
     mutationFn: ({ groupId, name, url }: { groupId: string; name: string; url: string }) => {
       const g = groups.find((x) => x.id === groupId);
-      return createLink(groupId, { name, url, iconChar: firstChar(name), position: g ? g.links.length : 0 });
+      return createLink(workspaceId, groupId, { name, url, iconChar: firstChar(name), position: g ? g.links.length : 0 });
     },
     onSuccess: invalidate,
     onError: (e: Error) => toast.error(`新增网址失败：${e.message}`)
   });
   const updateLinkMut = useMutation({
-    mutationFn: ({ id, ...body }: { id: string; name?: string; url?: string; iconChar?: string | null }) => updateLink(id, body),
-    onSuccess: invalidate
+    mutationFn: ({ id, ...body }: { id: string; name?: string; url?: string; iconChar?: string | null }) => updateLink(workspaceId, id, body),
+    onSuccess: invalidate,
+    onError: (e: Error) => toast.error(`保存网址失败：${e.message}`)
   });
-  const deleteLinkMut = useMutation({ mutationFn: (id: string) => deleteLink(id), onSuccess: invalidate });
-  const reorderMut = useMutation({ mutationFn: reorderNav, onSuccess: invalidate });
+  const deleteLinkMut = useMutation({
+    mutationFn: (id: string) => deleteLink(workspaceId, id),
+    onSuccess: invalidate,
+    onError: (e: Error) => toast.error(`删除网址失败：${e.message}`)
+  });
+  const reorderMut = useMutation({
+    mutationFn: ({ payload }: ReorderMutation) => reorderNav(workspaceId, payload),
+    onSuccess: invalidate,
+    onError: (e: Error, vars) => {
+      qc.setQueryData(['nav', workspaceId], vars.snapshot);
+      toast.error(`排序保存失败：${e.message}`);
+    }
+  });
   const engineMut = useMutation({
-    mutationFn: setSearchEngine,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); setEngineModal(false); toast.success('搜索引擎已保存'); }
+    mutationFn: (body: Parameters<typeof setSearchEngine>[1]) => setSearchEngine(workspaceId, body),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); setEngineModal(false); toast.success('搜索引擎已保存'); },
+    onError: (e: Error) => toast.error(`搜索引擎保存失败：${e.message}`)
   });
   const engineDeleteMut = useMutation({
-    mutationFn: deleteSearchEngine,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); toast.success('搜索引擎已删除'); }
+    mutationFn: (id: string) => deleteSearchEngine(workspaceId, id),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['nav-engine', workspaceId] }); toast.success('搜索引擎已删除'); },
+    onError: (e: Error) => toast.error(`搜索引擎删除失败：${e.message}`)
   });
 
   // Local bookmark filtering; Enter still launches an external web search with
@@ -228,7 +252,7 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   };
 
   const onOpenLink = (id: string, url: string) => {
-    void recordOpen(id);
+    void recordOpen(workspaceId, id);
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
@@ -250,9 +274,9 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     if (!siteModal || !siteName.trim() || !siteUrl.trim()) return;
     let url = siteUrl.trim();
     if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
-    if (siteModal.linkId) updateLinkMut.mutate({ id: siteModal.linkId, name: siteName.trim(), url });
-    else createLinkMut.mutate({ groupId: siteModal.groupId, name: siteName.trim(), url });
-    setSiteModal(null);
+    const onSuccess = () => setSiteModal(null);
+    if (siteModal.linkId) updateLinkMut.mutate({ id: siteModal.linkId, name: siteName.trim(), url }, { onSuccess });
+    else createLinkMut.mutate({ groupId: siteModal.groupId, name: siteName.trim(), url }, { onSuccess });
   };
   const openGroupModal = (id: string | null) => {
     setGroupName(id ? (groups.find((g) => g.id === id)?.title ?? '') : '');
@@ -262,9 +286,9 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const closeGroupModal = () => { setGroupModalOpen(false); setEditingGroupId(null); };
   const saveGroup = () => {
     if (!groupName.trim()) return;
-    if (editingGroupId) updateGroupMut.mutate({ id: editingGroupId, title: groupName.trim() });
-    else createGroupMut.mutate(groupName.trim());
-    closeGroupModal();
+    const onSuccess = () => closeGroupModal();
+    if (editingGroupId) updateGroupMut.mutate({ id: editingGroupId, title: groupName.trim() }, { onSuccess });
+    else createGroupMut.mutate(groupName.trim(), { onSuccess });
   };
 
   // ----- dnd-kit sorting (cards + groups, including cross-group moves) -----
@@ -281,27 +305,35 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     if (!sGroup || !tGroup) return;
     const moved = sGroup.links[sIdx];
     if (!moved) return;
+    const prev = qc.getQueryData(['nav', workspaceId]);
     const nextGroups = groups.map((g) => ({ ...g, links: [...g.links] }));
     const sg = nextGroups.find((g) => g.id === sGroupId)!;
     const tg = nextGroups.find((g) => g.id === tGroupId)!;
     sg.links.splice(sIdx, 1);
     // Removing from the same group shifts every later index left by one.
     const insertAt = sGroupId === tGroupId && tIdx > sIdx ? tIdx - 1 : tIdx;
-    tg.links.splice(insertAt, 0, moved);
+    tg.links.splice(insertAt, 0, { ...moved, groupId: tGroupId });
     const linkOrders = nextGroups.flatMap((g) => g.links.map((l, i) => ({ id: l.id, groupId: g.id, position: i })));
     qc.setQueryData(['nav', workspaceId], { groups: nextGroups });
     reorderMut.mutate({
-      groups: nextGroups.map((g, i) => ({ id: g.id, position: i })),
-      links: linkOrders
+      snapshot: prev,
+      payload: {
+        groups: nextGroups.map((g, i) => ({ id: g.id, position: i })),
+        links: linkOrders
+      }
     });
   };
   const moveGroup = (sIdx: number, tIdx: number) => {
     if (sIdx === tIdx) return;
+    const prev = qc.getQueryData(['nav', workspaceId]);
     const next = [...groups];
     const [m] = next.splice(sIdx, 1);
     next.splice(tIdx, 0, m);
     qc.setQueryData(['nav', workspaceId], { groups: next });
-    reorderMut.mutate({ groups: next.map((g, i) => ({ id: g.id, position: i })) });
+    reorderMut.mutate({
+      snapshot: prev,
+      payload: { groups: next.map((g, i) => ({ id: g.id, position: i })) }
+    });
   };
 
   const groupIdFromOver = (overId: string): string => {
@@ -357,7 +389,7 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   // export / import
   const onExport = async () => {
     try {
-      const data = await exportNav();
+      const data = await exportNav(workspaceId);
       const blob = new Blob([JSON.stringify(data.groups, null, 2)], { type: 'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -371,7 +403,7 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
       const text = await file.text();
       const parsed = JSON.parse(text);
       if (!Array.isArray(parsed)) throw new Error('格式错误');
-      await importNav(parsed.map((g: { title: string; links?: { name: string; url: string; iconChar?: string }[] }) => ({
+      await importNav(workspaceId, parsed.map((g: { title: string; links?: { name: string; url: string; iconChar?: string }[] }) => ({
         title: g.title, links: (g.links ?? []).map((l) => ({ name: l.name, url: l.url, iconChar: l.iconChar }))
       })));
       invalidate();
@@ -399,7 +431,13 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
           onKeyDown={onSearch}
           placeholder={`过滤书签，回车选择打开书签或搜索网页…`}
         />
-        <button className="nav-engine-btn" title="按打开次数排序" aria-label="按打开次数排序" onClick={() => setSortByOpens((v) => !v)}>
+        <button
+          className={`nav-engine-btn${sortByOpens ? ' is-active' : ''}`}
+          title="按打开次数排序"
+          aria-label="按打开次数排序"
+          aria-pressed={sortByOpens}
+          onClick={() => setSortByOpens((v) => !v)}
+        >
           <Star size={15} />
         </button>
         <button className="nav-engine-btn" title="搜索引擎设置" aria-label="搜索引擎设置" onClick={() => { setEngineDraft({ id: activeEngine.id || undefined, name: activeEngine.name, urlTemplate: activeEngine.urlTemplate }); setEngineModal(true); }}>

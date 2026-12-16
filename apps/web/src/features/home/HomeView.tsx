@@ -11,7 +11,8 @@ import { useFavorites } from '../../hooks/useFavorites';
 import { SkeletonList } from '../../components/Skeleton';
 import { EmptyState } from '../../components/EmptyState';
 import { urls } from '../../nav';
-import { listTasks, updateTask, type Task } from '../tasks/api';
+import { listTasks, updateTask, linkTaskPage, type Task } from '../tasks/api';
+import { isSameDay } from '../tasks/dateUtils';
 import type { MainRoute, PageDetail, RagSession, Space, TreeNode, Workspace } from '../../types';
 
 function flatten(tree: TreeNode[]): TreeNode[] {
@@ -61,21 +62,25 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const recent = useMemo(() => [...flat].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 5), [flat]);
   const favPages = useMemo(() => flat.filter((n) => favorites.has(n.id)), [flat, favorites]);
 
-  const { data: inboxData } = useQuery<{ inbox: unknown[] }>({
-    queryKey: ['inbox', space.id], queryFn: () => api(`/api/llm-wiki/inbox?spaceId=${space.id}`)
+  const { data: wikiStats } = useQuery<{
+    queued_sources: number; processing_sources: number; failed_sources: number; needs_review_count: number;
+  }>({
+    queryKey: ['wiki-stats', space.id], queryFn: () => api(`/api/llm-wiki/stats?spaceId=${space.id}`)
   });
-  const inboxCount = inboxData?.inbox?.length ?? 0;
+  const needsReviewCount = wikiStats?.needs_review_count ?? 0;
+  const queuedCount = wikiStats?.queued_sources ?? 0;
 
   const { data: taskData } = useQuery<{ tasks: Task[] }>({
-    queryKey: ['tasks-today', workspace.id],
-    queryFn: () => listTasks({})
+    queryKey: ['tasks-all', workspace.id],
+    queryFn: () => listTasks(workspace.id, {})
   });
   const todayTasks = useMemo(() => {
     const now = Date.now();
+    const today = new Date(now);
     const active = (taskData?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'cancelled');
     return active.filter((t) => t.status === 'today'
-      || (t.dueDate && new Date(t.dueDate).getTime() < now)
-      || (t.startDate && new Date(t.startDate).toDateString() === new Date(now).toDateString()));
+      || (t.dueDate && (new Date(t.dueDate).getTime() < now || isSameDay(t.dueDate, today)))
+      || (t.startDate && isSameDay(t.startDate, today)));
   }, [taskData]);
   const overdueCount = todayTasks.filter((t) => t.dueDate && new Date(t.dueDate).getTime() < Date.now()).length;
 
@@ -114,7 +119,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   // Mark today's tasks done without leaving Home. The row is optimistically
   // styled as completed, then the shared queries are invalidated.
   const completeTaskMut = useMutation({
-    mutationFn: (id: string) => updateTask(id, {
+    mutationFn: (id: string) => updateTask(workspace.id, id, {
       status: 'done', progress: 100, completedAt: new Date().toISOString()
     }),
     onError: (e: Error, id) => {
@@ -122,13 +127,36 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
       toast.error(`完成失败：${e.message}`);
     }
   });
+  // Done → "生成成果笔记": create a note titled 《「任务名」成果》, link it back
+  // as an output and open it. No confirmation dialog.
+  const generateOutputNote = async (task: Task) => {
+    const spaceId = task.spaceId || space.id;
+    try {
+      const { page } = await post<{ page: PageDetail }>('/api/pages', {
+        spaceId, title: `《「${task.title}」成果》`, textContent: ''
+      });
+      await linkTaskPage(workspace.id, task.id, { pageId: page.id, relationType: 'output' });
+      void qc.invalidateQueries({ queryKey: ['task-links', workspace.id, task.id] });
+      void qc.invalidateQueries({ queryKey: ['page-tree', spaceId] });
+      navigate(urls.page(page.id));
+    } catch (e) {
+      toast.error(`生成成果笔记失败：${(e as Error).message}`);
+    }
+  };
+
   const completeTask = (id: string) => {
     if (doneIds.has(id)) return;
+    const task = (taskData?.tasks ?? []).find((t) => t.id === id);
     setDoneIds((prev) => new Set(prev).add(id));
     completeTaskMut.mutate(id, {
       onSuccess: () => {
-        void qc.invalidateQueries({ queryKey: ['tasks-today', workspace.id] });
         void qc.invalidateQueries({ queryKey: ['tasks-all', workspace.id] });
+        if (task) {
+          toast.success('任务已完成', {
+            action: { label: '生成成果笔记', onClick: () => { void generateOutputNote(task); } },
+            duration: 8000
+          });
+        }
       }
     });
   };
@@ -178,8 +206,14 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
       {/* One lightweight status row instead of four tall stat cards. */}
       <div className="home-statusbar">
         <button className="home-status-item" onClick={() => onNavigate('organize')}>
-          <Wand2 size={13} /> 待整理 <b>{inboxCount}</b>
+          <Wand2 size={13} /> 待确认 <b>{needsReviewCount}</b>
         </button>
+        {queuedCount > 0 && (
+          <>
+            <span className="home-status-sep">·</span>
+            <span className="home-status-item"><span>排队</span> <b>{queuedCount}</b></span>
+          </>
+        )}
         <span className="home-status-sep">·</span>
         <button className="home-status-item" onClick={() => onNavigate('tasks')}>
           <CheckSquare size={13} /> 今日 <b>{todayTasks.length}</b>

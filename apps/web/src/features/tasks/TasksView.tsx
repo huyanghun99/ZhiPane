@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Calendar as CalendarIcon, BarChart2 as GanttIcon, Columns as KanbanIcon,
   ChevronLeft, ChevronRight, CalendarDays, Plus
 } from 'lucide-react';
-import type { Workspace } from '../../types';
-import { api } from '../../api';
+import type { PageDetail, Workspace } from '../../types';
+import { post, listSpaces } from '../../api';
+import { urls } from '../../nav';
 import { useToast } from '../../components/Toast';
 import { useSlidingPill } from '../../hooks/useSlidingPill';
 import {
   GTD_COLUMNS,
   listProjects, createProject, updateProject,
   listTasks, createTask, updateTask, deleteTask, duplicateTask, logFocusSession,
+  linkTaskPage,
   type Task, type TaskStatus, type Project,
   type ViewMode, type CalendarMode, type FocusKind
 } from './api';
@@ -23,7 +26,7 @@ import { GanttView } from './components/GanttView';
 import { PomodoroTimer } from './components/PomodoroTimer';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ProjectModal } from './components/ProjectModal';
-import { addDays, format, startOfDay, endOfDay } from './dateUtils';
+import { addDays, addMonths, format, startOfDay, endOfDay } from './dateUtils';
 
 // Static, render-independent constants — hoisted so they are built once
 // instead of on every render.
@@ -42,8 +45,11 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
 }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const location = useLocation();
+  const navigate = useNavigate();
   const workspaceId = workspace.id;
   const setSelectedTask = onSelectTask;
+  const openedFromUrlRef = useRef<string | null>(null);
 
   const [view, setView] = useState<ViewMode>('kanban');
   const viewPill = useSlidingPill(view);
@@ -55,7 +61,7 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   const [confirm, setConfirm] = useState<{ open: boolean; title: string; message: string; onConfirm: () => void } | null>(null);
   const [projModal, setProjModal] = useState<{ open: boolean; project: Project | null }>({ open: false, project: null });
 
-  const projectsQ = useQuery({ queryKey: ['tasks-projects', workspaceId], queryFn: listProjects });
+  const projectsQ = useQuery({ queryKey: ['tasks-projects', workspaceId], queryFn: () => listProjects(workspaceId) });
   const projects = projectsQ.data?.projects ?? [];
 
   // All tasks are loaded once; the kanban / calendar / gantt views render the
@@ -63,20 +69,21 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   // only drives the rail's own selection, not the workbench data.
   const allTasksQ = useQuery({
     queryKey: ['tasks-all', workspaceId],
-    queryFn: () => listTasks({})
+    queryFn: () => listTasks(workspaceId, {})
   });
   const allTasks = allTasksQ.data?.tasks ?? [];
 
-  const { data: spacesData } = useQuery<{ spaces: { id: string }[] }>({
+  // The task right panel now resolves notes from every active space of the
+  // workspace itself (grouped by space). Never pick a hard-coded "first space"
+  // here: a task without an explicit space must not borrow another space's
+  // notes. Keep the spaces query only as the creation target for output notes.
+  const spacesQ = useQuery({
     queryKey: ['spaces', workspaceId],
-    queryFn: () => api(`/api/spaces?workspaceId=${workspaceId}`)
+    queryFn: () => listSpaces(workspaceId)
   });
-  const linkedSpaceId = selectedTask?.spaceId ?? spacesData?.spaces?.[0]?.id;
-  const { data: pagesData } = useQuery<{ pages: { id: string; title: string }[] }>({
-    queryKey: ['pages-light', linkedSpaceId],
-    enabled: !!linkedSpaceId,
-    queryFn: () => api(`/api/pages?spaceId=${linkedSpaceId}`)
-  });
+  const activeSpaces = (spacesQ.data?.spaces ?? []).filter(
+    (s) => s.workspaceId === workspaceId && s.lifecycleStatus !== 'archived'
+  );
 
   const review = useMemo(() => {
     const now = Date.now();
@@ -97,33 +104,58 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
     qc.invalidateQueries({ queryKey: ['tasks-all', workspaceId] });
   }, [qc, workspaceId]);
 
+  // "生成成果笔记" action on the done toast: create a note, link it back as an
+  // output, then jump straight into the editor. No confirmation dialog.
+  const generateOutputNote = useCallback(async (task: Task) => {
+    // Trust the task's own space when present; only an unscoped task falls back
+    // to the first ACTIVE space of THIS workspace (never a blind spaces[0]).
+    const spaceId = task.spaceId || activeSpaces[0]?.id;
+    if (!spaceId) {
+      toast.error('当前工作区没有可用于创建成果笔记的空间');
+      return;
+    }
+    try {
+      const { page } = await post<{ page: PageDetail }>('/api/pages', {
+        spaceId,
+        title: `《「${task.title}」成果》`,
+        textContent: ''
+      });
+      await linkTaskPage(workspaceId, task.id, { pageId: page.id, relationType: 'output' });
+      qc.invalidateQueries({ queryKey: ['task-links', workspaceId, task.id] });
+      qc.invalidateQueries({ queryKey: ['page-tree', spaceId] });
+      navigate(urls.page(page.id));
+    } catch (e) {
+      toast.error(`生成成果笔记失败：${(e as Error).message}`);
+    }
+  }, [activeSpaces, workspaceId, qc, navigate, toast]);
+
   const createTaskMut = useMutation({
-    mutationFn: (input: Partial<Task>) => createTask({ workspaceId, ...input }),
+    mutationFn: (input: Partial<Task>) => createTask(workspaceId, input),
     onSuccess: () => { invalidate(); },
     onError: (e: Error) => toast.error(`创建失败：${e.message}`)
   });
   const updateTaskMut = useMutation({
-    mutationFn: ({ id, input }: { id: string; input: Partial<Task> }) => updateTask(id, input),
+    mutationFn: ({ id, input }: { id: string; input: Partial<Task> }) => updateTask(workspaceId, id, input),
     onSuccess: () => invalidate(),
     onError: (e: Error) => toast.error(`更新失败：${e.message}`)
   });
   const deleteTaskMut = useMutation({
-    mutationFn: (id: string) => deleteTask(id),
+    mutationFn: (id: string) => deleteTask(workspaceId, id),
     onSuccess: () => { invalidate(); setSelectedTask(null); },
     onError: (e: Error) => toast.error(`删除失败：${e.message}`)
   });
   const duplicateMut = useMutation({
-    mutationFn: ({ id, overrides }: { id: string; overrides: Partial<Task> }) => duplicateTask(id, overrides),
+    mutationFn: ({ id, overrides }: { id: string; overrides: Partial<Task> }) => duplicateTask(workspaceId, id, overrides),
     onSuccess: () => invalidate(),
     onError: (e: Error) => toast.error(`复制失败：${e.message}`)
   });
   const createProjectMut = useMutation({
-    mutationFn: (input: Partial<Project>) => createProject({ workspaceId, ...input }),
+    mutationFn: (input: Partial<Project>) => createProject(workspaceId, input),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', workspaceId] }),
     onError: (e: Error) => toast.error(`项目创建失败：${e.message}`)
   });
   const updateProjectMut = useMutation({
-    mutationFn: ({ id, input }: { id: string; input: Partial<Project> }) => updateProject(id, input),
+    mutationFn: ({ id, input }: { id: string; input: Partial<Project> }) => updateProject(workspaceId, id, input),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', workspaceId] }),
     onError: (e: Error) => toast.error(`项目更新失败：${e.message}`)
   });
@@ -132,8 +164,18 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   // Recurrence is derived server-side on completion; editing the parent must
   // never delete/recreate its instances (that used to erase completion history).
   const updateTaskHandler = useCallback((id: string, updates: Partial<Task>) => {
-    updateTaskMut.mutate({ id, input: updates });
-  }, [updateTaskMut]);
+    const before = allTasks.find((t) => t.id === id);
+    updateTaskMut.mutate({ id, input: updates }, {
+      onSuccess: () => {
+        if (updates.status === 'done' && before && before.status !== 'done') {
+          toast.success('任务已完成', {
+            action: { label: '生成成果笔记', onClick: () => { void generateOutputNote(before); } },
+            duration: 8000
+          });
+        }
+      }
+    });
+  }, [updateTaskMut, allTasks, toast, generateOutputNote]);
 
   const addTask = useCallback((title: string, overrides: Partial<Task> = {}) => {
     const status: TaskStatus = GTD_STATUS_KEYS.has(filter) ? (filter as TaskStatus) : 'inbox';
@@ -148,16 +190,26 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
 
   const toggleStatus = useCallback((task: Task) => {
     const done = task.status === 'done';
-    updateTaskHandler(task.id, done
+    updateTaskMut.mutate({ id: task.id, input: done
       ? { status: 'inbox', progress: 0, completedAt: null }
-      : { status: 'done', progress: 100, completedAt: new Date().toISOString() });
-  }, [updateTaskHandler]);
+      : { status: 'done', progress: 100, completedAt: new Date().toISOString() }
+    }, {
+      onSuccess: () => {
+        if (!done) {
+          toast.success('任务已完成', {
+            action: { label: '生成成果笔记', onClick: () => { void generateOutputNote(task); } },
+            duration: 8000
+          });
+        }
+      }
+    });
+  }, [updateTaskMut, toast, generateOutputNote]);
 
   const deleteTaskHandler = useCallback((id: string) => {
     setConfirm({
       open: true,
       title: '确认删除任务',
-      message: '确定要永久删除此任务吗？相关子任务和分段也将移除。',
+      message: '确定要删除此任务吗？相关子任务和分段也会一并删除，删除后可在回收站恢复。',
       onConfirm: () => {
         const childIds = allTasks.filter((t) => t.parentTaskId === id).map((t) => t.id);
         for (const cid of childIds) deleteTaskMut.mutate(cid);
@@ -171,12 +223,12 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
   }, [duplicateMut]);
 
   const logSession = useCallback((input: { kind: FocusKind; durationSeconds: number; startedAt: string }) => {
-    logFocusSession({ taskId: selectedTask?.id ?? null, ...input }).then(() => {
+    logFocusSession(workspaceId, { taskId: selectedTask?.id ?? null, ...input }).then(() => {
       if (selectedTask) invalidate();
     }).catch((e: Error) => {
       toast.error(`专注时长记录失败：${e.message}`);
     });
-  }, [logFocusSession, selectedTask, invalidate, toast]);
+  }, [logFocusSession, selectedTask, invalidate, toast, workspaceId]);
 
   // --- gantt/calendar range helpers --------------------------------------
 
@@ -204,6 +256,22 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
     const fresh = allTasks.find((t) => t.id === selectedTask.id);
     if (fresh && fresh !== selectedTask) setSelectedTask(fresh);
   }, [allTasks, selectedTask]);
+
+  // Deep link from the global palette: /tasks?taskId=<id>. Resolve it once the
+  // task list is loaded, then drop the query so a refresh never reopens it.
+  const urlTaskId = new URLSearchParams(location.search).get('taskId');
+  useEffect(() => {
+    if (!urlTaskId || allTasksQ.isLoading) return;
+    const marker = `${location.key}:${urlTaskId}`;
+    if (openedFromUrlRef.current === marker) return;
+    const hit = allTasks.find((t) => t.id === urlTaskId);
+    if (hit) setSelectedTask(hit);
+    openedFromUrlRef.current = marker;
+    const params = new URLSearchParams(location.search);
+    params.delete('taskId');
+    const search = params.toString();
+    navigate({ pathname: location.pathname, search: search ? `?${search}` : '' }, { replace: true });
+  }, [urlTaskId, allTasksQ.isLoading, allTasks, location.key, location.pathname, location.search, navigate, setSelectedTask]);
 
   if (projectsQ.isLoading || allTasksQ.isLoading) {
     return (
@@ -255,13 +323,13 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
             <button className={`ghost sm${reviewOpen ? ' is-active' : ''}`} onClick={() => setReviewOpen((v) => !v)}>周回顾</button>
             {view === 'calendar' ? (
               <div className="tasks-calnav">
-                <button className="icon-btn" onClick={() => setCurrentDate((d) => addDays(d, calendarMode === 'month' ? -30 : calendarMode === 'week' ? -7 : -1))}>
+                <button className="icon-btn" onClick={() => setCurrentDate((d) => calendarMode === 'month' ? addMonths(d, -1) : addDays(d, calendarMode === 'week' ? -7 : -1))}>
                   <ChevronLeft size={18} />
                 </button>
                 <span className="tasks-calnav-label">
                   {format(currentDate, calendarMode === 'month' ? 'yyyy年 MM月' : 'yyyy年 MM月 dd日')}
                 </span>
-                <button className="icon-btn" onClick={() => setCurrentDate((d) => addDays(d, calendarMode === 'month' ? 30 : calendarMode === 'week' ? 7 : 1))}>
+                <button className="icon-btn" onClick={() => setCurrentDate((d) => calendarMode === 'month' ? addMonths(d, 1) : addDays(d, calendarMode === 'week' ? 7 : 1))}>
                   <ChevronRight size={18} />
                 </button>
                 <div className="tasks-mode-switch">
@@ -329,10 +397,10 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask }: {
       </div>
 
       <RightPanel
+        workspaceId={workspaceId}
         task={selectedTask}
         tasks={allTasks}
         projects={projects}
-        pages={pagesData?.pages ?? []}
         onUpdateTask={updateTaskHandler}
         onAddTask={addTask}
         onDeleteTask={deleteTaskHandler}

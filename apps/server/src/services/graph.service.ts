@@ -46,9 +46,9 @@ const LIVE_ENDPOINTS = sql`
   AND (e.target_type <> 'topic' OR EXISTS (
         SELECT 1 FROM wiki_topics t WHERE t.id = e.target_id AND t.lifecycle_status = 'active'))
   AND (e.source_type <> 'page' OR EXISTS (
-        SELECT 1 FROM pages p WHERE p.id = e.source_id AND p.status = 'normal'))
+        SELECT 1 FROM pages p WHERE p.id = e.source_id AND p.status = 'normal' AND p.deleted_at IS NULL))
   AND (e.target_type <> 'page' OR EXISTS (
-        SELECT 1 FROM pages p WHERE p.id = e.target_id AND p.status = 'normal'))
+        SELECT 1 FROM pages p WHERE p.id = e.target_id AND p.status = 'normal' AND p.deleted_at IS NULL))
 `;
 
 async function resolveNodeLabels(nodeRefs: Set<string>): Promise<GraphNode[]> {
@@ -64,7 +64,7 @@ async function resolveNodeLabels(nodeRefs: Set<string>): Promise<GraphNode[]> {
   const nodes: GraphNode[] = [];
   if (pageIds.length > 0) {
     const list = sql.join(pageIds.map((id) => sql`${id}::uuid`), sql`, `);
-    const rows = await db.execute<{ id: string; title: string }>(sql`SELECT id, title FROM pages WHERE id IN (${list}) AND status = 'normal'`);
+    const rows = await db.execute<{ id: string; title: string }>(sql`SELECT id, title FROM pages WHERE id IN (${list}) AND status = 'normal' AND deleted_at IS NULL`);
     for (const r of rows.rows) nodes.push({ id: r.id, type: 'page', label: r.title });
   }
   if (topicIds.length > 0) {
@@ -221,7 +221,7 @@ export async function rebuildTopicGraphEdges(spaceId?: string) {
   const topics = result.rows as unknown as TopicRow[];
 
   const livePages = await db.execute(sql`
-    SELECT id::text AS id, space_id::text AS space_id FROM pages WHERE status = 'normal'
+    SELECT id::text AS id, space_id::text AS space_id FROM pages WHERE status = 'normal' AND deleted_at IS NULL
   `);
   const pageSpace = new Map<string, string>();
   for (const r of (livePages as unknown as { rows: { id: string; space_id: string }[] }).rows) {

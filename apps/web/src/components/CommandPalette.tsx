@@ -54,6 +54,10 @@ export function CommandPalette({
   const [contentHits, setContentHits] = useState<ContentHit[]>([]);
   const [crossHits, setCrossHits] = useState<Item[]>([]);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const onNavigateRef = useRef(onNavigate);
+  const onOpenTaskRef = useRef(onOpenTask);
+  useEffect(() => { onNavigateRef.current = onNavigate; }, [onNavigate]);
+  useEffect(() => { onOpenTaskRef.current = onOpenTask; }, [onOpenTask]);
 
   useEffect(() => {
     if (open) { setQ(initialQuery); setActive(0); setContentHits([]); setCrossHits([]); setTimeout(() => inputRef.current?.focus(), 20); }
@@ -103,35 +107,38 @@ export function CommandPalette({
   }, [q, workspaceId, spaceId]);
 
   // Tasks and bookmarks are workspace-scoped; fetch them on demand so ⌘K is
-  // a real global entry point even while the user is in another module.
+  // a real global entry point even while the user is in another module. Debounce
+  // like /api/search so typing five characters issues one request, not five.
   useEffect(() => {
     const query = q.trim().toLowerCase();
     if (!query || !workspaceId) { setCrossHits([]); return; }
     const ctrl = new AbortController();
-    void Promise.all([
-      api<{ tasks: { id: string; title: string; status: string }[] }>(`/api/tasks?workspaceId=${workspaceId}`, { signal: ctrl.signal }),
-      api<{ groups: { links: { id: string; name: string; url: string }[] }[] }>(`/api/nav?workspaceId=${workspaceId}`, { signal: ctrl.signal })
-    ]).then(([taskData, navData]) => {
-      if (ctrl.signal.aborted) return;
-      const tasks: Item[] = (taskData.tasks ?? [])
-        .filter((t) => (t.title ?? '').toLowerCase().includes(query))
-        .slice(0, 5)
-        .map((t) => ({
-          kind: 'task', id: t.id, title: t.title, subtitle: '任务',
-          run: () => { if (onOpenTask) onOpenTask(t.id, t.title); else onNavigate('tasks'); }
-        }));
-      const links: Item[] = (navData.groups ?? [])
-        .flatMap((g) => g.links ?? [])
-        .filter((l) => (l.name ?? '').toLowerCase().includes(query) || (l.url ?? '').toLowerCase().includes(query))
-        .slice(0, 5)
-        .map((l) => ({
-          kind: 'link', id: l.id, title: l.name, subtitle: l.url,
-          run: () => { window.open(l.url, '_blank', 'noopener,noreferrer'); }
-        }));
-      setCrossHits([...tasks, ...links]);
-    }).catch(() => { if (!ctrl.signal.aborted) setCrossHits([]); });
-    return () => ctrl.abort();
-  }, [q, workspaceId, onNavigate, onOpenTask]);
+    const timer = setTimeout(() => {
+      void Promise.all([
+        api<{ tasks: { id: string; title: string; status: string }[] }>(`/api/tasks?workspaceId=${workspaceId}`, { signal: ctrl.signal }),
+        api<{ groups: { links: { id: string; name: string; url: string }[] }[] }>(`/api/nav?workspaceId=${workspaceId}`, { signal: ctrl.signal })
+      ]).then(([taskData, navData]) => {
+        if (ctrl.signal.aborted) return;
+        const tasks: Item[] = (taskData.tasks ?? [])
+          .filter((t) => (t.title ?? '').toLowerCase().includes(query))
+          .slice(0, 5)
+          .map((t) => ({
+            kind: 'task', id: t.id, title: t.title, subtitle: '任务',
+            run: () => { if (onOpenTaskRef.current) onOpenTaskRef.current(t.id, t.title); else onNavigateRef.current('tasks'); }
+          }));
+        const links: Item[] = (navData.groups ?? [])
+          .flatMap((g) => g.links ?? [])
+          .filter((l) => (l.name ?? '').toLowerCase().includes(query) || (l.url ?? '').toLowerCase().includes(query))
+          .slice(0, 5)
+          .map((l) => ({
+            kind: 'link', id: l.id, title: l.name, subtitle: l.url,
+            run: () => { window.open(l.url, '_blank', 'noopener,noreferrer'); }
+          }));
+        setCrossHits([...tasks, ...links]);
+      }).catch(() => { if (!ctrl.signal.aborted) setCrossHits([]); });
+    }, 300);
+    return () => { clearTimeout(timer); ctrl.abort(); };
+  }, [q, workspaceId]);
 
   const commands = useMemo<Item[]>(() => [
     { kind: 'command', id: 'new', title: '新建笔记', icon: <PenLine size={15} />, run: onNewNote },

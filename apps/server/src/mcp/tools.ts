@@ -3,9 +3,12 @@ import { sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { env } from '../env';
-import { docToPlainText, markdownToProseMirror } from '../utils/markdown';
+import { markdownToProseMirror, proseMirrorToMarkdown, hasComplexBlocks } from '../utils/markdown';
+import { assertHtmlBlockSizes, extractTextFromProseMirrorJson } from '../utils/text';
 import { ragSessions } from '@zhipane/db';
-import { writeBackAnswer, lintWiki } from '../services/wiki-curation.service';
+import { writeBackAnswer, lintWiki, enqueueOutputKnowledgeReview } from '../services/wiki-curation.service';
+import { enqueueJob } from '../services/job-runner';
+import { pageProcessDedupeKey } from '../services/wiki-idempotency';
 import { hybridSearch } from '../services/search.service';
 import { askRag } from '../services/rag.service';
 import { recordActivity } from '../services/activity.service';
@@ -37,6 +40,10 @@ import {
   taskCreateSchema, taskPatchSchema, createTask, patchTask, deleteTask, completeTask,
   listTasks, getTask, listProjects, listCalendar, getPrimaryWorkspaceId
 } from '../services/task-write.service';
+import {
+  listLinksByTask, linkTaskPage, unlinkTaskPage, type TaskPageRelation
+} from '../services/task-link.service';
+import { getProjectContext } from '../services/project-context.service';
 
 export type McpContext = Context<AppEnv>;
 
@@ -120,7 +127,7 @@ export const schemas = {
   kb_list_workspaces: z.object({}),
   kb_list_spaces: z.object({ workspaceId: S.id }),
   kb_get_tree: z.object({ spaceId: S.id }),
-  kb_get_page: z.object({ pageId: S.id }),
+  kb_get_page: z.object({ pageId: S.id, includeMarkdown: z.boolean().optional().default(true) }),
   kb_list_revisions: z.object({ pageId: S.id }),
   kb_restore_revision: z.object({ pageId: S.id, revisionId: S.id, idempotencyKey: S.idempotency }),
   kb_search_pages: z.object({ q: z.string().min(1).max(200), workspaceId: S.id.optional(), limit: z.number().int().min(1).max(50).optional() }),
@@ -131,7 +138,12 @@ export const schemas = {
   kb_create_page: z.object({ spaceId: S.id, title: S.text, contentJson: z.unknown().optional(), blocks: z.array(blockSchema).max(50).optional(), markdown: z.string().min(1).max(8 * 1024 * 1024).optional(), parentPageId: S.optionalId, idempotencyKey: S.idempotency }),
   kb_upload_asset: z.object({ pageId: S.id, fileName: z.string().min(1).max(200), mimeType: z.string().min(1).max(120), base64: z.string().min(1).max(14_000_000), idempotencyKey: S.idempotency }),
   kb_insert_blocks: z.object({ pageId: S.id, blocks: z.array(blockSchema).min(1).max(50), position: z.enum(['start', 'end']).optional(), afterBlockId: z.string().max(64).optional(), contentVersion: z.number().int().optional(), idempotencyKey: S.idempotency }),
-  kb_update_page: z.object({ pageId: S.id, contentVersion: z.number().int(), title: z.string().min(1).max(500).optional(), contentJson: z.unknown().optional(), markdown: z.string().min(1).max(8 * 1024 * 1024).optional(), idempotencyKey: S.idempotency }),
+  kb_update_page: z.object({
+    pageId: S.id, contentVersion: z.number().int(), title: z.string().min(1).max(500).optional(),
+    contentJson: z.unknown().optional(), blocks: z.array(blockSchema).max(50).optional(),
+    markdown: z.string().min(1).max(8 * 1024 * 1024).optional(), forceOverwrite: z.boolean().optional(),
+    idempotencyKey: S.idempotency
+  }),
   kb_delete_page: z.object({ pageId: S.id, idempotencyKey: S.idempotency }),
   kb_archive_page: z.object({ pageId: S.id, idempotencyKey: S.idempotency }),
   kb_unarchive_page: z.object({ pageId: S.id, idempotencyKey: S.idempotency }),
@@ -148,6 +160,18 @@ export const schemas = {
   tasks_move: taskPatchSchema.omit({ workspaceId: true }).extend({ id: S.id, idempotencyKey: S.idempotency }),
   tasks_delete: z.object({ id: S.id, idempotencyKey: S.idempotency }),
   tasks_complete: z.object({ id: S.id, idempotencyKey: S.idempotency }),
+  tasks_get_context: z.object({ taskId: S.id }),
+  tasks_link_page: z.object({ taskId: S.id, pageId: S.id, relationType: z.string().min(1).max(120) }),
+  tasks_unlink_page: z.object({ taskId: S.id, pageId: S.id, relationType: z.string().min(1).max(120) }),
+  tasks_submit_output: z.object({
+    taskId: S.id, title: S.text,
+    blocks: z.array(blockSchema).max(50).optional(),
+    markdown: z.string().min(1).max(8 * 1024 * 1024).optional(),
+    contentJson: z.unknown().optional(),
+    spaceId: S.optionalId, markDone: z.boolean().optional(),
+    idempotencyKey: S.idempotency
+  }),
+  projects_get_context: z.object({ projectId: S.id }),
   calendar_get_feed_url: z.object({ workspaceId: S.id.optional() }),
   ai_get_mode: z.object({}),
   ai_list_jobs: z.object({}),
@@ -162,7 +186,29 @@ export const schemas = {
     content: z.string().min(1).max(12000), topicId: S.optionalId,
     sourceRefs: z.array(S.id).max(20).optional(), idempotencyKey: S.idempotency
   }),
-  wiki_lint: z.object({ spaceId: S.id })
+  wiki_lint: z.object({ spaceId: S.id }),
+  wiki_search_topics: z.object({
+    workspaceId: S.id.optional(), spaceId: S.optionalId,
+    query: z.string().min(1).max(300),
+    limit: z.number().int().min(1).max(20).default(5),
+    cursor: z.string().max(64).optional()
+  }),
+  wiki_read_topic: z.object({
+    topicId: S.id,
+    depth: z.enum(['summary', 'sections']).default('summary'),
+    sectionId: z.string().max(120).optional(),
+    expectedRevision: z.string().max(120).optional(),
+    maxChars: z.number().int().min(200).max(20000).optional()
+  }),
+  wiki_get_evidence: z.object({
+    evidenceId: S.id,
+    maxChars: z.number().int().min(200).max(20000).optional(),
+    cursor: z.string().max(64).optional()
+  }),
+  wiki_ingest: z.object({
+    pageId: S.id, idempotencyKey: S.idempotency
+  }),
+  wiki_get_job: z.object({ jobId: S.id })
 };
 
 type ToolName = keyof typeof schemas;
@@ -184,6 +230,17 @@ async function taskWorkspace(c: McpContext, explicit?: string): Promise<string> 
   }
   if (explicit) { await assertWorkspace(c, explicit); return explicit; }
   return getPrimaryWorkspaceId(user(c).id);
+}
+
+const TASK_PAGE_RELATIONS = ['source', 'reference', 'output'] as const;
+
+/** Narrow the free-form MCP argument to the service's typed relation union. */
+function toTaskPageRelation(value: string): TaskPageRelation {
+  const relation = value.trim().toLowerCase() as TaskPageRelation;
+  if (!TASK_PAGE_RELATIONS.includes(relation)) {
+    throw new Error(`relationType must be one of: ${TASK_PAGE_RELATIONS.join(', ')}`);
+  }
+  return relation;
 }
 
 type SearchArgs = {
@@ -280,15 +337,23 @@ export const TOOLS: ToolDef[] = [
     }
   },
   {
-    name: 'kb_get_page', description: '读取单篇笔记全文', scope: 'kb:read',
-    inputSchema: obj({ pageId: str('page uuid') }, ['pageId']),
+    name: 'kb_get_page', description: '读取单篇笔记全文（默认同时返回 contentJson 与等价 markdown）', scope: 'kb:read',
+    inputSchema: obj({
+      pageId: str('page uuid'),
+      includeMarkdown: { type: 'boolean', description: '默认 true；设为 false 可省略 markdown 字段' }
+    }, ['pageId']),
     run: async (c, a) => {
       scopeOf(c, 'kb:read');
-      const { pageId } = schemas.kb_get_page.parse(a);
+      const { pageId, includeMarkdown } = schemas.kb_get_page.parse(a);
       await workspaceOfPage(c, pageId);
       const page = await getPageDetail(pageId);
       if (!page) throw new Error('Page not found');
-      return { page };
+      return {
+        page,
+        ...(includeMarkdown
+          ? { markdown: proseMirrorToMarkdown((page as { contentJson?: unknown }).contentJson) }
+          : {})
+      };
     }
   },
   {
@@ -386,25 +451,46 @@ export const TOOLS: ToolDef[] = [
           ? markdownToProseMirror(v.markdown)
           : (v.contentJson ?? { type: 'doc', content: [] });
       assertContentSize(contentJson);
+      assertHtmlBlockSizes(contentJson);
       const { page } = await createPage(user(c), {
         spaceId: v.spaceId, title: v.title,
         contentJson,
-        textContent: v.blocks ? blocksText(v.blocks) : v.markdown ? docToPlainText(contentJson as { content: Record<string, unknown>[] }) : undefined,
+        textContent: v.blocks ? blocksText(v.blocks) : v.markdown ? extractTextFromProseMirrorJson(contentJson) : undefined,
         parentPageId: v.parentPageId ?? null
       } as never);
       return { page };
     }
   },
   {
-    name: 'kb_update_page', description: '更新笔记标题/正文；必须带当前 contentVersion 做乐观锁', scope: 'kb:write',
-    inputSchema: obj({ pageId: str('page uuid'), contentVersion: num('当前版本号'), title: str('新标题，可选'), contentJson: { type: 'object', description: '新正文，可选' }, markdown: str('Markdown 原文（含 GFM 表格），可选；服务端自动转成 ProseMirror JSON'), ...idem }, ['pageId', 'contentVersion']),
+    name: 'kb_update_page', description: '更新笔记标题/正文；必须带当前 contentVersion 做乐观锁。可用 blocks / markdown / contentJson 写入；仅传 markdown 且目标页含富块时需 forceOverwrite=true', scope: 'kb:write',
+    inputSchema: obj({
+      pageId: str('page uuid'), contentVersion: num('当前版本号'), title: str('新标题，可选'),
+      contentJson: { type: 'object', description: '新正文（结构化 ProseMirror JSON），可选' },
+      blocks: BLOCKS_JSON_SCHEMA,
+      markdown: str('Markdown 原文（含 GFM 表格），可选；服务端自动转成 ProseMirror JSON'),
+      forceOverwrite: { type: 'boolean', description: '目标页含 excalidraw/table/mermaid 等富块时，确认用 markdown 覆盖整个正文' },
+      ...idem
+    }, ['pageId', 'contentVersion']),
     run: async (c, a) => {
       scopeOf(c, 'kb:write');
       const v = schemas.kb_update_page.parse(a);
       await workspaceOfPage(c, v.pageId);
       if (!(await canEditPage(user(c).id, v.pageId))) throw new Error('Forbidden');
-      const contentJson = v.markdown ? markdownToProseMirror(v.markdown) : v.contentJson;
+      // A markdown-only overwrite cannot faithfully round-trip rich blocks.
+      // Refuse it unless the caller explicitly opts in, and point them at the
+      // append/structured alternatives instead of silently destroying content.
+      const onlyMarkdown = !!v.markdown && !v.blocks && v.contentJson === undefined;
+      if (onlyMarkdown && !v.forceOverwrite) {
+        const current = await getPageDetail(v.pageId) as { contentJson?: unknown } | null;
+        if (current && hasComplexBlocks(current.contentJson)) {
+          throw new Error('Target page contains rich/complex blocks (e.g. excalidraw/table/mermaid). Use kb_insert_blocks to append, pass structured blocks/contentJson, or set forceOverwrite=true.');
+        }
+      }
+      const contentJson = v.blocks
+        ? { type: 'doc', content: toProseMirrorNodes(v.blocks) }
+        : v.markdown ? markdownToProseMirror(v.markdown) : v.contentJson;
       assertContentSize(contentJson);
+      assertHtmlBlockSizes(contentJson);
       const r = await updatePage(user(c), v.pageId, {
         contentVersion: v.contentVersion,
         ...(v.title ? { title: v.title } : {}),
@@ -483,6 +569,7 @@ export const TOOLS: ToolDef[] = [
       }
       const doc = docFrom(page.contentJson);
       const nodes = toProseMirrorNodes(v.blocks);
+      assertHtmlBlockSizes({ type: 'doc', content: nodes });
       let index = v.position === 'start' ? 0 : doc.content.length;
       if (v.afterBlockId) {
         const found = doc.content.findIndex(
@@ -583,15 +670,18 @@ export const TOOLS: ToolDef[] = [
         if (!(await canEditSpace(user(c).id, v.spaceId))) throw new Error('Forbidden: no edit access to target space');
       }
       if (v.parentPageId === v.pageId) throw new Error('A page cannot be its own parent');
-      await db.execute(sql`
-        UPDATE pages SET
-          parent_page_id = ${v.parentPageId === undefined ? sql`parent_page_id` : v.parentPageId === null ? sql`NULL` : sql`${v.parentPageId}::uuid`},
-          space_id = ${v.spaceId === undefined ? sql`space_id` : sql`${v.spaceId}::uuid`},
-          position = ${v.position === undefined ? sql`position` : v.position},
-          updated_at = now()
-        WHERE id = ${v.pageId}::uuid
-      `);
-      return { ok: true, page: await getPageDetail(v.pageId) };
+      // Reuse the web service so cross-space moves also migrate page-scoped
+      // derivatives (chunks / AI profile / knowledge map / claims) and resolve
+      // the target workspace from the space id.
+      const result = await updatePage(user(c), v.pageId, {
+        ...(v.parentPageId !== undefined ? { parentPageId: v.parentPageId } : {}),
+        ...(v.spaceId !== undefined ? { spaceId: v.spaceId } : {}),
+        ...(v.position !== undefined ? { position: v.position } : {})
+      });
+      if (!result.ok) throw new Error(result.reason === 'bad_parent'
+        ? 'Target parent does not belong to the target space'
+        : `Move failed: ${result.reason}`);
+      return { ok: true, page: result.page };
     }
   },
   {
@@ -790,6 +880,188 @@ export const TOOLS: ToolDef[] = [
     }
   },
   {
+    name: 'tasks_get_context',
+    description: '读取任务完整上下文：任务详情、项目与空间信息，以及 source/reference/output 关联笔记及其 Markdown 正文',
+    scope: 'tasks:read',
+    inputSchema: obj({ taskId: str('task uuid') }, ['taskId']),
+    run: async (c, a) => {
+      scopeOf(c, 'tasks:read');
+      const { taskId } = schemas.tasks_get_context.parse(a);
+      const task = await getTask(taskId);
+      if (!task) throw new Error('Task not found');
+      const workspaceId = task.workspaceId;
+      await assertWorkspace(c, workspaceId);
+
+      const project = task.projectId
+        ? (await rows<{
+            id: string; name: string; description: string | null;
+            space_id: string | null; color: string; archived: boolean
+          }>(sql`SELECT id, name, description, space_id, color, archived FROM projects WHERE id = ${task.projectId}::uuid LIMIT 1`))[0] ?? null
+        : null;
+      const spaceId = task.spaceId ?? project?.space_id ?? null;
+      const space = spaceId
+        ? (await rows<{ id: string; name: string; description: string | null; lifecycle_status: string }>(
+            sql`SELECT id, name, description, lifecycle_status FROM spaces WHERE id = ${spaceId}::uuid LIMIT 1`
+          ))[0] ?? null
+        : null;
+
+      type ContextLink = {
+        pageId: string; title: string; spaceId: string; contentVersion: number;
+        relationType: string; markdown: string;
+      };
+      const grouped: { source: ContextLink[]; reference: ContextLink[]; output: ContextLink[] } = {
+        source: [], reference: [], output: []
+      };
+      const raw = await listLinksByTask(workspaceId, taskId);
+      const links = (Array.isArray(raw) ? raw : (raw as { links?: unknown } | null)?.links ?? []) as Array<Record<string, unknown>>;
+      for (const link of links) {
+        const pageId = typeof link.pageId === 'string' ? link.pageId
+          : typeof link.targetId === 'string' ? link.targetId
+          : typeof link.id === 'string' ? link.id : null;
+        if (!pageId) continue;
+        const relationType = String(link.relationType ?? link.relation ?? '');
+        const lower = relationType.toLowerCase();
+        const bucket = lower.includes('source') ? 'source'
+          : lower.includes('output') ? 'output' : 'reference';
+        const page = await getPageDetail(pageId) as {
+          id: string; title: string; spaceId: string; contentVersion: number; contentJson?: unknown
+        } | null;
+        if (!page || !(await canViewPage(user(c).id, pageId))) continue;
+        grouped[bucket].push({
+          pageId, title: page.title, spaceId: page.spaceId,
+          contentVersion: page.contentVersion, relationType,
+          markdown: proseMirrorToMarkdown(page.contentJson)
+        });
+      }
+      return {
+        task, project, space,
+        links: grouped,
+        hint: 'source/reference/output notes are grouped by relation; markdown is derived from contentJson'
+      };
+    }
+  },
+  {
+    name: 'tasks_link_page',
+    description: '把已有笔记关联到任务（relationType 如 source / reference / output）',
+    scope: 'tasks:write',
+    inputSchema: obj({
+      taskId: str('task uuid'), pageId: str('page uuid'),
+      relationType: str('关联类型，仅接受 source / reference / output（不区分大小写）')
+    }, ['taskId', 'pageId', 'relationType']),
+    run: async (c, a) => {
+      scopeOf(c, 'tasks:write');
+      const v = schemas.tasks_link_page.parse(a);
+      const ws = await taskGuard(c, v.taskId);
+      const pageWs = await workspaceOfPage(c, v.pageId);
+      if (pageWs !== ws) throw new Error('Task and page must belong to the same workspace');
+      if (!(await canEditPage(user(c).id, v.pageId))) throw new Error('Forbidden');
+      const link = await linkTaskPage(ws, v.taskId, v.pageId, toTaskPageRelation(v.relationType), user(c).id);
+      return { ok: true, link };
+    }
+  },
+  {
+    name: 'tasks_unlink_page',
+    description: '移除任务与笔记的指定关联（relationType 须与建立时一致）',
+    scope: 'tasks:write',
+    inputSchema: obj({
+      taskId: str('task uuid'), pageId: str('page uuid'),
+      relationType: str('关联类型，仅接受 source / reference / output（不区分大小写）')
+    }, ['taskId', 'pageId', 'relationType']),
+    run: async (c, a) => {
+      scopeOf(c, 'tasks:write');
+      const v = schemas.tasks_unlink_page.parse(a);
+      const ws = await taskGuard(c, v.taskId);
+      const pageWs = await workspaceOfPage(c, v.pageId);
+      if (pageWs !== ws) throw new Error('Task and page must belong to the same workspace');
+      if (!(await canEditPage(user(c).id, v.pageId))) throw new Error('Forbidden');
+      const result = await unlinkTaskPage(ws, {
+        taskId: v.taskId, pageId: v.pageId, relationType: toTaskPageRelation(v.relationType)
+      });
+      return { ok: true, result };
+    }
+  },
+  {
+    name: 'tasks_submit_output',
+    description: '为任务创建产出笔记（自动关联 relationType=output），可选标记任务完成，并异步触发知识更新检查',
+    scope: 'tasks:write',
+    inputSchema: obj({
+      taskId: str('task uuid'), title: str('产出笔记标题'),
+      blocks: BLOCKS_JSON_SCHEMA,
+      contentJson: { type: 'object', description: '结构化 ProseMirror JSON，可选' },
+      markdown: str('Markdown 原文，可选'),
+      spaceId: str('目标空间 uuid，可选；默认取任务或项目的空间'),
+      markDone: { type: 'boolean', description: '为 true 时同时把任务标记为完成' },
+      ...idem
+    }, ['taskId', 'title']),
+    run: async (c, a) => {
+      scopeOf(c, 'tasks:write');
+      const v = schemas.tasks_submit_output.parse(a);
+      const workspaceId = await taskGuard(c, v.taskId);
+      const task = await getTask(v.taskId);
+      if (!task) throw new Error('Task not found');
+      const project = task.projectId
+        ? (await rows<{ space_id: string | null }>(
+            sql`SELECT space_id FROM projects WHERE id = ${task.projectId}::uuid LIMIT 1`
+          ))[0] ?? null
+        : null;
+      const spaceId = v.spaceId ?? task.spaceId ?? project?.space_id ?? null;
+      if (!spaceId) throw new Error('No space available for the output page; pass spaceId');
+      const [spaceRow] = await rows<{ workspace_id: string }>(
+        sql`SELECT workspace_id FROM spaces WHERE id = ${spaceId}::uuid LIMIT 1`
+      );
+      if (!spaceRow) throw new Error('Space not found');
+      if (spaceRow.workspace_id !== workspaceId) throw new Error('Task and space must belong to the same workspace');
+      await assertWorkspace(c, spaceRow.workspace_id);
+      if (!(await canEditSpace(user(c).id, spaceId))) throw new Error('Forbidden');
+
+      const contentJson = v.blocks
+        ? { type: 'doc', content: toProseMirrorNodes(v.blocks) }
+        : v.markdown ? markdownToProseMirror(v.markdown)
+        : (v.contentJson ?? { type: 'doc', content: [] });
+      assertContentSize(contentJson);
+      assertHtmlBlockSizes(contentJson);
+      const textContent = v.blocks ? blocksText(v.blocks)
+        : v.markdown ? extractTextFromProseMirrorJson(contentJson) : undefined;
+      const { page } = await createPage(user(c), {
+        spaceId, title: v.title, contentJson, textContent, parentPageId: null
+      } as never);
+      const pageId = (page as { id: string }).id;
+      const link = await linkTaskPage(workspaceId, v.taskId, pageId, 'output', user(c).id);
+      const updatedTask = v.markDone
+        ? await completeTask(v.taskId, { userId: user(c).id, workspaceId })
+        : task;
+
+      // T14: ask the wiki side to schedule a knowledge-update review for this output.
+      const knowledgeCheck = await enqueueOutputKnowledgeReview({
+        workspaceId, spaceId, taskId: v.taskId, outputPageId: pageId
+      });
+      const job = knowledgeCheck as { jobId?: string; reused?: boolean } | undefined;
+      return {
+        page, link, task: updatedTask,
+        knowledgeCheck,
+        knowledgeCheckJobId: job?.jobId ?? null,
+        knowledgeCheckReused: job?.reused ?? false
+      };
+    }
+  },
+  {
+    name: 'projects_get_context',
+    description: '读取项目上下文：项目详情、关联任务与空间信息（由 project-context 服务聚合）',
+    scope: 'tasks:read',
+    inputSchema: obj({ projectId: str('project uuid') }, ['projectId']),
+    run: async (c, a) => {
+      scopeOf(c, 'tasks:read');
+      const { projectId } = schemas.projects_get_context.parse(a);
+      const found = await rows<{ workspace_id: string }>(
+        sql`SELECT workspace_id FROM projects WHERE id = ${projectId}::uuid LIMIT 1`
+      );
+      if (!found[0]) throw new Error('Project not found');
+      await assertWorkspace(c, found[0].workspace_id);
+      const context = await getProjectContext(found[0].workspace_id, projectId);
+      return { context };
+    }
+  },
+  {
     name: 'calendar_get_feed_url', description: '返回 CalDAV 与 .ics 订阅地址', scope: 'calendar:read',
     inputSchema: obj({ workspaceId: str('可选') }),
     run: async (c, a) => {
@@ -919,6 +1191,225 @@ export const TOOLS: ToolDef[] = [
       const v = schemas.wiki_lint.parse(a);
       if (!(await canViewSpace(user(c).id, v.spaceId))) throw new Error('Forbidden');
       return await lintWiki(v.spaceId);
+    }
+  },
+
+  // ------------------------------------------------------------ wiki progressive read
+  {
+    name: 'wiki_search_topics',
+    description: '查找知识主题，返回主题 ID、简短答案、适用范围与版本。需要章节细节时调用 wiki_read_topic，需要核验结论时调用 wiki_get_evidence。',
+    scope: 'kb:read',
+    inputSchema: obj({
+      workspaceId: str('可选，限定知识库；Token 绑定时以 Token 为准'),
+      spaceId: str('可选，限定空间 uuid'),
+      query: str('查询词，匹配标题、摘要、正文与别名'),
+      limit: num('默认 5，最多 20'), cursor: str('可选分页游标')
+    }, ['query']),
+    run: async (c, a) => {
+      scopeOf(c, 'kb:read');
+      const v = schemas.wiki_search_topics.parse(a);
+      const workspaceId = await searchWorkspace(c, { workspaceId: v.workspaceId, spaceId: v.spaceId, query: v.query } as any);
+      const limit = v.limit ?? 5;
+      const offset = Math.max(0, Number(v.cursor ?? '0') || 0);
+      const q = `%${v.query}%`;
+      const found = await rows<any>(sql`
+        SELECT wt.id, wt.title, wt.ai_summary, wt.aliases, wt.synthesis_version, wt.updated_at,
+          EXISTS (SELECT 1 FROM llm_suggestions ls
+                  WHERE ls.topic_id = wt.id AND ls.status = 'pending'
+                    AND ls.type LIKE '%conflict%') AS has_unresolved_conflict
+        FROM wiki_topics wt
+        WHERE wt.workspace_id = ${workspaceId}::uuid
+          ${v.spaceId ? sql`AND wt.space_id = ${v.spaceId}::uuid` : sql``}
+          AND wt.lifecycle_status = 'active' AND wt.deleted_at IS NULL
+          AND (wt.title ILIKE ${q} OR wt.ai_summary ILIKE ${q}
+               OR wt.text_content ILIKE ${q}
+               OR array_to_string(wt.aliases, ' ') ILIKE ${q})
+        ORDER BY wt.updated_at DESC
+        LIMIT ${limit + 1} OFFSET ${offset}
+      `);
+      const page = found.slice(0, limit);
+      return {
+        results: page.map((t) => ({
+          topic_id: t.id, title: t.title, summary: t.ai_summary ?? '',
+          scope: (t.aliases ?? []).join(' / '),
+          revision: `${t.synthesis_version}:${new Date(t.updated_at).getTime()}`,
+          has_unresolved_conflict: !!t.has_unresolved_conflict
+        })),
+        next_cursor: found.length > limit ? String(offset + limit) : null,
+        truncated: found.length > limit
+      };
+    }
+  },
+  {
+    name: 'wiki_read_topic',
+    description: '按阅读深度读取主题：summary 返回答案、范围、重要例外与章节目录；sections 返回指定章节及证据 ID。证据正文请用 wiki_get_evidence。',
+    scope: 'kb:read',
+    inputSchema: obj({
+      topicId: str('topic uuid'), depth: { type: 'string', enum: ['summary', 'sections'] },
+      sectionId: str('可选，章节 ID'), expectedRevision: str('可选，上次读取带回的版本'),
+      maxChars: num('可选，输出字符预算 200-20000')
+    }, ['topicId']),
+    run: async (c, a) => {
+      scopeOf(c, 'kb:read');
+      const v = schemas.wiki_read_topic.parse(a);
+      const found = await rows<any>(sql`
+        SELECT id, workspace_id, space_id, title, ai_summary, text_content, content_json,
+               aliases, synthesis_version, quality_issues, updated_at
+        FROM wiki_topics WHERE id = ${v.topicId}::uuid AND deleted_at IS NULL LIMIT 1
+      `);
+      const topic = found[0];
+      if (!topic) throw new Error('Topic not found');
+      await assertWorkspace(c, topic.workspace_id);
+      if (!(await canViewSpace(user(c).id, topic.space_id))) throw new Error('Forbidden');
+      const revision = `${topic.synthesis_version}:${new Date(topic.updated_at).getTime()}`;
+      if (v.expectedRevision && v.expectedRevision !== revision) {
+        return { status: 'version_conflict', expected_revision: v.expectedRevision, current_revision: revision };
+      }
+      const evidence = await rows<any>(sql`
+        SELECT id, page_id, chunk_id, evidence_excerpt, source_content_version
+        FROM topic_sources WHERE topic_id = ${v.topicId}::uuid ORDER BY created_at DESC LIMIT 50
+      `);
+      const evidenceIds = evidence.map((e) => e.id);
+      const doc = topic.content_json as { content?: Array<any> } | null;
+      const sections = (doc?.content ?? [])
+        .filter((n) => n?.type === 'heading' || n?.type === 'paragraph')
+        .map((n, i) => {
+          const inline = (n.content ?? []).map((x: any) => x?.text ?? '').join('');
+          return {
+            id: `sec-${i}`,
+            title: n.type === 'heading' ? (inline || n.attrs?.text || `章节 ${i + 1}`) : `段落 ${i + 1}`,
+            text: inline,
+            evidence_ids: evidenceIds.slice(0, 5)
+          };
+        });
+      const budget = v.maxChars ?? 6000;
+      if (v.depth === 'summary') {
+        return {
+          status: 'ok', topic_id: topic.id, title: topic.title, revision,
+          summary: topic.ai_summary ?? '',
+          scope: (topic.aliases ?? []).join(' / '),
+          important_exceptions: (topic.quality_issues ?? []).slice(0, 10),
+          unresolved_conflicts: null,
+          sections: sections.map((s) => ({ id: s.id, title: s.title })),
+          evidence_ids: evidenceIds.slice(0, 10),
+          truncated: (topic.ai_summary ?? '').length > budget
+        };
+      }
+      const picked = v.sectionId ? sections.filter((s) => s.id === v.sectionId) : sections;
+      const text = picked.map((s) => `${s.title}\n${s.text}`).join('\n\n');
+      return {
+        status: 'ok', topic_id: topic.id, revision, depth: 'sections',
+        sections: picked, text: text.slice(0, budget),
+        truncated: text.length > budget,
+        continue_with: { tool: 'wiki_get_evidence', evidence_id: evidenceIds[0] ?? null }
+      };
+    }
+  },
+  {
+    name: 'wiki_get_evidence',
+    description: '按证据 ID 读取原文片段、来源版本与位置；支持分页与 maxChars 输出预算。',
+    scope: 'kb:read',
+    inputSchema: obj({ evidenceId: str('topic_sources 中的证据 uuid'), maxChars: num('默认 4000，最多 20000'), cursor: str('可选分页游标') }, ['evidenceId']),
+    run: async (c, a) => {
+      scopeOf(c, 'kb:read');
+      const v = schemas.wiki_get_evidence.parse(a);
+      const found = await rows<any>(sql`
+        SELECT ts.id, ts.topic_id, ts.page_id, ts.chunk_id, ts.evidence_excerpt,
+               ts.source_content_version, dc.chunk_index, dc.title AS chunk_title,
+               dc.content AS chunk_content, p.title AS page_title,
+               wt.workspace_id, wt.space_id
+        FROM topic_sources ts
+        JOIN wiki_topics wt ON wt.id = ts.topic_id
+        LEFT JOIN document_chunks dc ON dc.id = ts.chunk_id
+        LEFT JOIN pages p ON p.id = ts.page_id
+        WHERE ts.id = ${v.evidenceId}::uuid LIMIT 1
+      `);
+      const e = found[0];
+      if (!e) throw new Error('Evidence not found');
+      await assertWorkspace(c, e.workspace_id);
+      if (!(await canViewSpace(user(c).id, e.space_id))) throw new Error('Forbidden');
+      const source = e.chunk_content || e.evidence_excerpt || '';
+      const offset = Math.max(0, Number(v.cursor ?? '0') || 0);
+      const budget = v.maxChars ?? 4000;
+      return {
+        status: e.chunk_content || e.page_title ? 'ok' : 'partial',
+        evidence_id: e.id, topic_id: e.topic_id, page_id: e.page_id,
+        page_title: e.page_title ?? null, source_revision: e.source_content_version ?? null,
+        locator: e.chunk_id ? `chunk:${e.chunk_index ?? 0}` : 'page',
+        quote: (e.evidence_excerpt || '').slice(0, budget),
+        text: source.slice(offset, offset + budget),
+        next_cursor: source.length > offset + budget ? String(offset + budget) : null,
+        truncated: source.length > offset + budget
+      };
+    }
+  },
+  {
+    name: 'wiki_ingest',
+    description: '把已有笔记提交给网页同一套整理流水线，冻结当前来源版本并返回任务 ID；相同内容重复调用复用同一任务。',
+    scope: 'kb:write',
+    inputSchema: obj({ pageId: str('page uuid'), idempotencyKey: str('可选重试键') }, ['pageId']),
+    run: async (c, a) => {
+      scopeOf(c, 'kb:write');
+      const v = schemas.wiki_ingest.parse(a);
+      const found = await rows<any>(sql`
+        SELECT id, workspace_id, space_id, title, text_content, content_version
+        FROM pages WHERE id = ${v.pageId}::uuid AND status = 'normal' LIMIT 1
+      `);
+      const page = found[0];
+      if (!page) throw new Error('Page not found');
+      await assertWorkspace(c, page.workspace_id);
+      if (!(await canEditPage(user(c).id, page.id))) throw new Error('Forbidden');
+      const queued = await enqueueJob({
+        workspaceId: page.workspace_id, spaceId: page.space_id,
+        entityType: 'page', entityId: page.id, type: 'page.process_llm',
+        sourceVersion: Number(page.content_version),
+        dedupeKey: pageProcessDedupeKey({
+          workspaceId: page.workspace_id, spaceId: page.space_id,
+          title: page.title, textContent: page.text_content
+        }),
+        payload: { idempotencyKey: v.idempotencyKey ?? null },
+        priority: 10
+      });
+      if (!queued.reused) {
+        await db.execute(sql`UPDATE pages SET llm_process_status='pending', llm_dirty_reason='mcp_ingest', updated_at=now() WHERE id=${page.id}::uuid`);
+      }
+      return {
+        job_id: queued.jobId,
+        status: queued.reused ? 'already_processed' : 'queued',
+        reused: queued.reused
+      };
+    }
+  },
+  {
+    name: 'wiki_get_job',
+    description: '查询整理任务状态、进度与可打开的主题 ID；失败或处理中均返回稳定状态结构。',
+    scope: 'kb:read',
+    inputSchema: obj({ jobId: str('job uuid') }, ['jobId']),
+    run: async (c, a) => {
+      scopeOf(c, 'kb:read');
+      const v = schemas.wiki_get_job.parse(a);
+      const found = await rows<any>(sql`
+        SELECT id, workspace_id, space_id, entity_type, entity_id, type, status,
+               progress, attempts, error_message, created_at, updated_at
+        FROM jobs WHERE id = ${v.jobId}::uuid LIMIT 1
+      `);
+      const job = found[0];
+      if (!job) throw new Error('Job not found');
+      if (job.workspace_id) await assertWorkspace(c, job.workspace_id);
+      if (job.space_id && !(await canViewSpace(user(c).id, job.space_id))) throw new Error('Forbidden');
+      const topicRows = job.entity_type === 'page'
+        ? await rows<any>(sql`
+            SELECT DISTINCT topic_id FROM topic_sources
+            WHERE page_id = ${job.entity_id}::uuid AND topic_id IS NOT NULL LIMIT 50
+          `)
+        : [];
+      return {
+        job_id: job.id, status: job.status, type: job.type,
+        progress: job.progress ?? {}, attempts: job.attempts,
+        error: job.error_message ?? null,
+        topic_ids: topicRows.map((t) => t.topic_id),
+        created_at: job.created_at, updated_at: job.updated_at
+      };
     }
   },
 ];

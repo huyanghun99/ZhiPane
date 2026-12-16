@@ -1,58 +1,80 @@
-import { and, eq, or, sql } from 'drizzle-orm';
+import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { pages, spaces, spaceMembers, workspaceMembers } from '@zhipane/db';
+import { pages, spaces, spaceMembers, workspaceMembers, workspaces } from '@zhipane/db';
 
 export async function canManageWorkspace(userId: string, workspaceId: string): Promise<boolean> {
-  const rows = await db.select().from(workspaceMembers).where(and(
-    eq(workspaceMembers.userId, userId),
-    eq(workspaceMembers.workspaceId, workspaceId),
-    or(eq(workspaceMembers.role, 'owner'), eq(workspaceMembers.role, 'admin'))
-  )).limit(1);
+  const rows = await db.select({ id: workspaceMembers.workspaceId })
+    .from(workspaceMembers)
+    .innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
+    .where(and(
+      eq(workspaceMembers.userId, userId),
+      eq(workspaceMembers.workspaceId, workspaceId),
+      isNull(workspaces.deletedAt),
+      or(eq(workspaceMembers.role, 'owner'), eq(workspaceMembers.role, 'admin'))
+    )).limit(1);
   return rows.length > 0;
 }
 
 export async function canViewWorkspace(userId: string, workspaceId: string): Promise<boolean> {
-  const rows = await db.select().from(workspaceMembers).where(and(
-    eq(workspaceMembers.userId, userId),
-    eq(workspaceMembers.workspaceId, workspaceId)
-  )).limit(1);
+  const rows = await db.select({ id: workspaceMembers.workspaceId })
+    .from(workspaceMembers)
+    .innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
+    .where(and(
+      eq(workspaceMembers.userId, userId),
+      eq(workspaceMembers.workspaceId, workspaceId),
+      isNull(workspaces.deletedAt)
+    )).limit(1);
+  return rows.length > 0;
+}
+
+async function spaceVisible(spaceId: string, userId: string, roles?: 'admin' | 'editor'): Promise<boolean> {
+  const roleFilter = roles === 'admin'
+    ? eq(spaceMembers.role, 'admin')
+    : roles === 'editor'
+      ? or(eq(spaceMembers.role, 'admin'), eq(spaceMembers.role, 'writer'))
+      : undefined;
+  const rows = await db.select({ id: spaceMembers.spaceId })
+    .from(spaceMembers)
+    .innerJoin(spaces, eq(spaces.id, spaceMembers.spaceId))
+    .innerJoin(workspaces, eq(workspaces.id, spaces.workspaceId))
+    .where(and(
+      eq(spaceMembers.spaceId, spaceId),
+      eq(spaceMembers.userId, userId),
+      isNull(spaces.deletedAt),
+      isNull(workspaces.deletedAt),
+      ...(roleFilter ? [roleFilter] : [])
+    )).limit(1);
   return rows.length > 0;
 }
 
 export async function canViewSpace(userId: string, spaceId: string): Promise<boolean> {
-  const rows = await db.select().from(spaceMembers).where(and(
-    eq(spaceMembers.spaceId, spaceId),
-    eq(spaceMembers.userId, userId)
-  )).limit(1);
-  return rows.length > 0;
+  return spaceVisible(spaceId, userId);
 }
 
 export async function canManageSpace(userId: string, spaceId: string): Promise<boolean> {
-  const rows = await db.select().from(spaceMembers).where(and(
-    eq(spaceMembers.spaceId, spaceId),
-    eq(spaceMembers.userId, userId),
-    eq(spaceMembers.role, 'admin')
-  )).limit(1);
-  return rows.length > 0;
+  return spaceVisible(spaceId, userId, 'admin');
 }
 
 export async function canEditSpace(userId: string, spaceId: string): Promise<boolean> {
-  const rows = await db.select().from(spaceMembers).where(and(
-    eq(spaceMembers.spaceId, spaceId),
-    eq(spaceMembers.userId, userId),
-    or(eq(spaceMembers.role, 'admin'), eq(spaceMembers.role, 'writer'))
-  )).limit(1);
-  return rows.length > 0;
+  return spaceVisible(spaceId, userId, 'editor');
 }
 
 export async function canViewPage(userId: string, pageId: string): Promise<boolean> {
-  const [page] = await db.select().from(pages).where(eq(pages.id, pageId)).limit(1);
+  const [page] = await db.select().from(pages).where(and(
+    eq(pages.id, pageId),
+    isNull(pages.deletedAt),
+    sql`${pages.status} <> 'deleted'`
+  )).limit(1);
   if (!page) return false;
   return canViewSpace(userId, page.spaceId);
 }
 
 export async function canEditPage(userId: string, pageId: string): Promise<boolean> {
-  const [page] = await db.select().from(pages).where(eq(pages.id, pageId)).limit(1);
+  const [page] = await db.select().from(pages).where(and(
+    eq(pages.id, pageId),
+    isNull(pages.deletedAt),
+    sql`${pages.status} <> 'deleted'`
+  )).limit(1);
   if (!page) return false;
   return canEditSpace(userId, page.spaceId);
 }
@@ -74,7 +96,9 @@ export async function getReadableSpaceIds(userId: string, workspaceId: string): 
     SELECT sm.space_id
     FROM space_members sm
     JOIN spaces s ON s.id = sm.space_id
+    JOIN workspaces w ON w.id = s.workspace_id
     WHERE sm.user_id = ${userId} AND s.workspace_id = ${workspaceId}
+      AND s.deleted_at IS NULL AND w.deleted_at IS NULL
   `);
   const ids = rows.rows.map((r) => r.space_id);
   readableSpacesCache.set(key, { ids, ts: Date.now() });
@@ -91,6 +115,9 @@ export function invalidateReadableSpacesCache(userId?: string, workspaceId?: str
 }
 
 export async function getSpaceWorkspaceId(spaceId: string): Promise<string | null> {
-  const [space] = await db.select().from(spaces).where(eq(spaces.id, spaceId)).limit(1);
+  const [space] = await db.select().from(spaces).where(and(
+    eq(spaces.id, spaceId),
+    isNull(spaces.deletedAt)
+  )).limit(1);
   return space?.workspaceId ?? null;
 }

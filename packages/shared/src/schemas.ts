@@ -53,7 +53,10 @@ export const updatePageSchema = z.object({
   autosave: z.boolean().default(false),
   // Phase 6: lightweight move / reorder (no content-version bump, no LLM re-enqueue).
   parentPageId: z.string().uuid().nullable().optional(),
-  position: z.number().int().min(0).optional()
+  position: z.number().int().min(0).optional(),
+  // Target space for cross-space / cross-workspace moves. The target
+  // workspace is resolved from this space on the server, never from the client.
+  spaceId: z.string().uuid().optional()
 });
 
 export const searchSchema = z.object({

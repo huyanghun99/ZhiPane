@@ -2,7 +2,7 @@
   "mcpServers": {
     "zhipane": {
       "type": "http",
-      "url": "https://YOUR_ZHIPANE_HOST/mcp",
+      "url": "https://e84edf314bd048168ce47d57abf7e128--39280.ap-shanghai2.cloudstudio.club/mcp",
       "headers": {
         "Authorization": "Bearer ${ZHIPANE_AGENT_TOKEN}"
       },

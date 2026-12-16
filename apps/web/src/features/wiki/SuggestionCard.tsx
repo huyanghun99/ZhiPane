@@ -4,7 +4,11 @@ import type { WikiSuggestion } from '../../types';
 
 const SUGG_LABEL: Record<string, string> = {
   topic_proposal: '主题提案', topic_candidate: '候选主题', cross_link: '关联建议', link_suggestion: '关联建议',
-  outdated_topic: '主题待更新', stale_topic: '主题待更新'
+  outdated_topic: '主题待更新', stale_topic: '主题待更新',
+  output_knowledge_review: '成果知识复核'
+};
+const OUTPUT_REVIEW_KIND: Record<string, string> = {
+  correct_design: '修正设计', new_conclusion: '新增结论', contradiction: '矛盾提示'
 };
 const RISK_LABEL: Record<string, string> = { low: '低风险', medium: '中风险', high: '高风险' };
 const RISK_HINT: Record<string, string> = {
@@ -13,9 +17,23 @@ const RISK_HINT: Record<string, string> = {
   high: '影响较大，需明确确认'
 };
 
+type SuggestionPayload = {
+  topicTitle?: string; topicSummary?: string; candidateTitle?: string; candidateSummary?: string;
+  targetPageTitle?: string; targetPageId?: string; reason?: string; changes?: string;
+  kind?: string; beforeExcerpt?: string; afterExcerpt?: string;
+  targetTopicId?: string | null; outputPageId?: string | null; sourceTaskId?: string | null;
+};
+
 /** Stable, human-readable title + description for any suggestion type. */
 export function suggestionTitle(s: WikiSuggestion): { title: string; desc: string } {
-  const p = s.payload as { topicTitle?: string; topicSummary?: string; candidateTitle?: string; candidateSummary?: string; targetPageTitle?: string; targetPageId?: string; reason?: string; changes?: string };
+  const p = s.payload as SuggestionPayload;
+  if (s.type === 'output_knowledge_review') {
+    const kind = OUTPUT_REVIEW_KIND[p.kind ?? ''] ?? '知识更新';
+    return {
+      title: `成果知识复核：${kind}`,
+      desc: p.reason || '任务成果笔记与现有知识存在差异，建议人工确认。'
+    };
+  }
   if (s.type === 'topic_proposal') {
     return { title: `提议新主题：${p.topicTitle ?? '未命名'}`, desc: p.topicSummary || 'AI 从笔记中提炼出的候选主题。' };
   }
@@ -44,8 +62,12 @@ export function SuggestionCard({ s, onAccept, onIgnore, onSnooze, onAcceptHigh }
   onAcceptHigh: (s: WikiSuggestion) => void;
 }) {
   const { title, desc } = suggestionTitle(s);
-  const p = s.payload as { changes?: string; reason?: string; targetPageId?: string };
+  const p = s.payload as SuggestionPayload;
   const risk = s.risk;
+  const isOutputReview = s.type === 'output_knowledge_review';
+  // beforeExcerpt is legitimately empty for new_conclusion; afterExcerpt is
+  // always present. Render the comparison whenever there is a proposed update.
+  const hasDiff = isOutputReview && !!p.afterExcerpt;
   return (
     <div className={`sugg-card risk-${risk}`}>
       <div className="sugg-card-head">
@@ -55,9 +77,28 @@ export function SuggestionCard({ s, onAccept, onIgnore, onSnooze, onAcceptHigh }
         </span>
       </div>
       <b className="sugg-card-title">{title}</b>
-      {p.changes && <p className="sugg-changes">影响范围：{p.changes}</p>}
-      {p.reason && !p.changes && <p className="muted small">{p.reason}</p>}
-      {!p.changes && !p.reason && desc && <p className="muted small">{desc}</p>}
+      {hasDiff ? (
+        <>
+          <div className="sugg-diff">
+            <div className="sugg-diff-col before">
+              <span className="sugg-diff-label">原内容</span>
+              <p>{p.beforeExcerpt || '（原文无对应内容）'}</p>
+            </div>
+            <span className="sugg-diff-arrow" aria-hidden="true">→</span>
+            <div className="sugg-diff-col after">
+              <span className="sugg-diff-label">建议更新</span>
+              <p>{p.afterExcerpt}</p>
+            </div>
+          </div>
+          {p.reason && <p className="muted small">复核理由：{p.reason}</p>}
+        </>
+      ) : (
+        <>
+          {p.changes && <p className="sugg-changes">影响范围：{p.changes}</p>}
+          {p.reason && !p.changes && <p className="muted small">{p.reason}</p>}
+          {!p.changes && !p.reason && desc && <p className="muted small">{desc}</p>}
+        </>
+      )}
       <div className="sugg-card-actions">
         {risk === 'high'
           ? <button className="primary sm" onClick={() => onAcceptHigh(s)}><Check size={13} /> 接受</button>
@@ -90,7 +131,7 @@ export function HighRiskModal({ suggestion, onClose, onConfirm }: {
   suggestion: WikiSuggestion; onClose: () => void; onConfirm: () => void;
 }) {
   const { title, desc } = suggestionTitle(suggestion);
-  const p = suggestion.payload as { changes?: string; reason?: string; targetPageTitle?: string; topicTitle?: string };
+  const p = suggestion.payload as SuggestionPayload;
   return (
     <Modal title={<span><AlertTriangle size={15} /> 确认接受高风险建议</span>} onClose={onClose}>
       <div className="modal-body">

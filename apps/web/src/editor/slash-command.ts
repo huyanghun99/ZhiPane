@@ -154,6 +154,11 @@ const ITEMS: SlashItem[] = [
       .insertContent({ type: 'excalidraw', attrs: { elements: [], appState: {}, files: {}, preview: '' } }).run()
   },
   {
+    title: 'HTML 预览', description: '粘贴或上传单文件 HTML，沙箱安全预览', icon: '</>', group: 'advanced',
+    searchTerms: ['html', 'iframe', 'web', 'report', '网页', '可视化', 'preview'],
+    command: ({ editor, range }) => editor.chain().focus().deleteRange(range).insertHtmlBlock().run()
+  },
+  {
     title: '页面链接', description: '插入 [[页面标题]] 双向链接', icon: '🔗', group: 'basic',
     searchTerms: ['link', 'wiki', 'lianjie', '链接', '双向链接'],
     command: ({ editor, range }) => (editor.storage.slashCommand?.onPickWikiLink as ((r: Range) => void) | undefined)?.(range)

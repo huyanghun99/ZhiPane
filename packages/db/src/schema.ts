@@ -53,6 +53,7 @@ export const workspaces = pgTable('workspaces', {
   embeddingDimension: integer('embedding_dimension').notNull().default(1536),
   embeddingModel: text('embedding_model').notNull().default('mock-embedding'),
   settings: jsonb('settings').$type<Record<string, unknown>>().notNull().default({}),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 });
@@ -106,6 +107,7 @@ export const spaces = pgTable('spaces', {
   completedAt: timestamp('completed_at', { withTimezone: true }),
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   archivePolicy: jsonb('archive_policy').$type<{ mode: 'manual' | 'suggest' | 'auto'; inactiveDays: number; completedGraceDays: number }>().notNull().default({ mode: 'manual', inactiveDays: 180, completedGraceDays: 30 }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => ({
@@ -142,6 +144,7 @@ export const pages = pgTable('pages', {
   wikiErrorMessage: text('wiki_error_message'),
   createdById: uuid('created_by_id').notNull().references(() => users.id),
   updatedById: uuid('updated_by_id').notNull().references(() => users.id),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => ({
@@ -752,6 +755,7 @@ export const projects = pgTable('projects', {
   description: text('description'),
   position: integer('position').notNull().default(0),
   archived: boolean('archived').notNull().default(false),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => ({
@@ -794,6 +798,7 @@ export const tasks = pgTable('tasks', {
   isAllDay: boolean('is_all_day').notNull().default(false),
   // Multi-session execution: child sessions point at the originating task.
   parentTaskId: uuid('parent_task_id').references((): AnyPgColumn => tasks.id, { onDelete: 'cascade' }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => ({
@@ -833,6 +838,26 @@ export const taskRelations = relations(tasks, ({ one, many }) => ({
   sessions: many(tasks, { relationName: 'taskSessions' }),
   focusSessions: many(focusSessions)
 }));
+
+// Task ↔ page many-to-many links. `tasks.page_id` stays as the legacy single
+// pointer; this table carries typed source/reference/output relations.
+export const taskPageLinks = pgTable('task_page_links', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  taskId: uuid('task_id').notNull().references(() => tasks.id, { onDelete: 'cascade' }),
+  pageId: uuid('page_id').notNull().references(() => pages.id, { onDelete: 'cascade' }),
+  relationType: text('relation_type').notNull().$type<'source' | 'reference' | 'output'>(),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+}, (t) => ({
+  taskIdx: index('idx_tpl_task').on(t.taskId),
+  pageIdx: index('idx_tpl_page').on(t.pageId),
+  wsIdx: index('idx_tpl_ws').on(t.workspaceId),
+  uniqueRelation: uniqueIndex('uidx_tpl_task_page_relation').on(t.taskId, t.pageId, t.relationType)
+}));
+
+export type TaskPageLink = typeof taskPageLinks.$inferSelect;
+export type NewTaskPageLink = typeof taskPageLinks.$inferInsert;
 
 // ---------------------------------------------------------------- nav (PersonalNav integration)
 export const navGroups = pgTable('nav_groups', {

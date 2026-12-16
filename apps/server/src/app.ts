@@ -25,6 +25,7 @@ import { backupRoutes } from './routes/backups';
 import { taskRoutes } from './routes/tasks';
 import { navRoutes } from './routes/nav';
 import { agentRoutes } from './routes/agent';
+import { trashRoutes } from './routes/trash';
 import { mcpRoutes } from './routes/mcp';
 import { caldavRoutes } from './routes/caldav';
 import { healthHandler, diagnosticsHandler, metricsHandler } from './routes/health';
@@ -72,6 +73,7 @@ export function createApp() {
     { path: '/api/tasks', methods: ['*'], description: 'Tasks (events are tasks with dates; there is no /api/events)' },
     { path: '/api/nav', methods: ['*'], description: 'Navigation bookmarks' },
     { path: '/api/agent', methods: ['*'], description: 'Agent tokens, preferences, external AI jobs, config' },
+    { path: '/api/trash', methods: ['GET', 'POST'], description: 'Soft-deleted entities and restore' },
     { path: '/caldav', methods: ['*'], description: 'CalDAV / .ics feed (no /api/calendar)' },
     { path: '/api/graph', methods: ['*'], description: 'Knowledge graph' },
     { path: '/api/shares', methods: ['*'], description: 'Page shares' }
@@ -107,6 +109,7 @@ export function createApp() {
   app.route('/api/tasks', taskRoutes);
   app.route('/api/nav', navRoutes);
   app.route('/api/agent', agentRoutes);
+  app.route('/api/trash', trashRoutes);
   app.route('/mcp', mcpRoutes);
   app.route('/caldav', caldavRoutes);
   // Serve the built web app only when the production bundle exists.

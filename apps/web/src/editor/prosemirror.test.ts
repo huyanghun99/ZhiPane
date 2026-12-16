@@ -30,6 +30,31 @@ describe('extractText', () => {
     };
     expect(extractText(doc)).toBe('第一段\n第二段');
   });
+
+  it('extracts title and body text from htmlBlock attrs', () => {
+    const doc = {
+      type: 'doc',
+      content: [
+        { type: 'paragraph', content: [{ type: 'text', text: '前文' }] },
+        {
+          type: 'htmlBlock',
+          attrs: {
+            title: '数据概览',
+            html: '<html><head><style>.x{color:red}</style></head><body><script>hidden()</script><p>本月新增 12 条</p><svg><text>noise</text></svg></body></html>',
+            height: 480
+          }
+        },
+        { type: 'paragraph', content: [{ type: 'text', text: '后文' }] }
+      ]
+    };
+    const text = extractText(doc);
+    expect(text).toContain('数据概览');
+    expect(text).toContain('本月新增 12 条');
+    expect(text).not.toContain('hidden()');
+    expect(text).not.toContain('noise');
+    expect(text).not.toContain('color:red');
+    expect(text.indexOf('数据概览')).toBeLessThan(text.indexOf('本月新增 12 条'));
+  });
 });
 
 describe('sanitizeProseMirrorDoc', () => {

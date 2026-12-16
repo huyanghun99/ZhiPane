@@ -37,9 +37,8 @@ import { AskView } from '../ask/AskView';
 import { GraphView } from '../../GraphView';
 import { SettingsView } from '../settings/SettingsView';
 import { TasksView } from '../tasks/TasksView';
-import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, setTaskWorkspaceId, type Task, type TaskStatus, type Project } from '../tasks/api';
+import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, type Task, type TaskStatus, type Project } from '../tasks/api';
 import { TasksSidebar, type TaskFilter } from '../tasks/components/TasksSidebar';
-import { setNavWorkspaceId } from '../nav/api';
 import { useDialog } from '../../components/Dialog';
 import { NavView } from '../nav/NavView';
 import type { MainRoute, PageDetail, Space, TreeNode, User, Workspace } from '../../types';
@@ -69,14 +68,6 @@ export function ShellLayout({ me }: { me: User }) {
 
   const ctx = useShellContext(me);
   const { workspaces, workspacesLoaded, spaces, workspace, space, pageId, activeRoute, me: meUser } = ctx;
-
-  // Tasks and nav are workspace-scoped but their routes carry no ids, so the
-  // shell is the single source of truth for their API scope.
-  useEffect(() => {
-    if (!workspace?.id) return;
-    setTaskWorkspaceId(workspace.id);
-    setNavWorkspaceId(workspace.id);
-  }, [workspace?.id]);
 
   const toast = useToast();
   // Phase 6: surface an "AI 已完成整理" toast when a page transitions out of
@@ -245,7 +236,7 @@ export function ShellLayout({ me }: { me: User }) {
     () => (lastVisited && workspaces.some((w) => w.id === lastVisited.workspaceId) ? lastVisited : null),
     [lastVisited, workspaces]
   );
-  const { data: defaultSpaces } = useQuery<{ spaces: Space[] }>({
+  const defaultSpacesQ = useQuery<{ spaces: Space[] }>({
     queryKey: ['spaces', workspaces[0]?.id],
     enabled: isRoot && !!workspaces[0] && !validLast,
     queryFn: () => api(`/api/spaces?workspaceId=${workspaces[0]!.id}`)
@@ -253,11 +244,13 @@ export function ShellLayout({ me }: { me: User }) {
   // Validate that the remembered space STILL belongs to the remembered
   // workspace. Blindly trusting it is what made workspace switching bounce
   // back to the other knowledge base's space.
-  const { data: lastSpaces } = useQuery<{ spaces: Space[] }>({
+  const lastSpacesQ = useQuery<{ spaces: Space[] }>({
     queryKey: ['spaces', validLast?.workspaceId],
     enabled: isRoot && !!validLast,
     queryFn: () => api(`/api/spaces?workspaceId=${validLast!.workspaceId}`)
   });
+  const defaultSpaces = defaultSpacesQ.data;
+  const lastSpaces = lastSpacesQ.data;
   useEffect(() => {
     if (!isRoot) return;
     if (validLast && lastSpaces) {
@@ -306,6 +299,7 @@ export function ShellLayout({ me }: { me: User }) {
   // P2-2: remember the last position (URL) per module — the state is declared
   // here; the recording effect + wrapped navigator are defined after `moduleKey`.
   const [modulePositions, setModulePositions] = useState<Record<string, string>>(() => loadModulePositions());
+  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const onNewNote = useCallback(() => { if (space) openNewNote(); }, [space, openNewNote]);
   const onRunSearch = useCallback((q: string) => navigate(urls.search(q, space?.id)), [navigate, space]);
   const onPickWorkspace = useCallback(
@@ -321,6 +315,9 @@ export function ShellLayout({ me }: { me: User }) {
       }
       const first = sp.spaces?.[0];
       if (!first) { toast.error('该知识库暂无可用空间'); return; }
+      // A task from the previous knowledge base must never stay open in the
+      // newly selected one (its id would resolve to nothing / the wrong row).
+      setSelectedTask(null);
       // Persist BEFORE navigating: the "/" redirect and context-less routes
       // read this, otherwise they would resolve to the previous workspace.
       saveLastSpace({ workspaceId: w.id, spaceId: first.id });
@@ -379,15 +376,14 @@ export function ShellLayout({ me }: { me: User }) {
     setTaskFilter(f);
     try { sessionStorage.setItem(TASK_FILTER_KEY, f); } catch { /* ignore */ }
   }, []);
-  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const selectedTaskId = selectedTask?.id ?? null;
   const onSelectTask = useCallback((t: Task | null) => setSelectedTask(t), []);
 
   // Tasks data for the shell-level sidebar (query keys are shared with TasksView
   // so React Query dedupes the network requests).
   const tasksWsForSidebar = workspace ?? workspaces[0] ?? null;
-  const sidebarTasksQ = useQuery({ queryKey: ['tasks-all', tasksWsForSidebar?.id], enabled: !!tasksWsForSidebar && activeRoute === 'tasks', queryFn: () => listTasks({}) });
-  const sidebarProjectsQ = useQuery({ queryKey: ['tasks-projects', tasksWsForSidebar?.id], enabled: !!tasksWsForSidebar && activeRoute === 'tasks', queryFn: listProjects });
+  const sidebarTasksQ = useQuery({ queryKey: ['tasks-all', tasksWsForSidebar?.id], enabled: !!tasksWsForSidebar && activeRoute === 'tasks', queryFn: () => listTasks(tasksWsForSidebar!.id, {}) });
+  const sidebarProjectsQ = useQuery({ queryKey: ['tasks-projects', tasksWsForSidebar?.id], enabled: !!tasksWsForSidebar && activeRoute === 'tasks', queryFn: () => listProjects(tasksWsForSidebar!.id) });
   const sidebarTasks = sidebarTasksQ.data?.tasks ?? [];
   const sidebarProjects = sidebarProjectsQ.data?.projects ?? [];
 
@@ -412,11 +408,11 @@ export function ShellLayout({ me }: { me: User }) {
     qc.invalidateQueries({ queryKey: ['tasks-projects', id] });
   }, [qc, tasksWsForSidebar]);
 
-  const sidebarCreateTask = useMutation({ mutationFn: (input: Partial<Task>) => createTask({ workspaceId: tasksWsForSidebar!.id, ...input }), onSuccess: invalidateSidebar, onError: (e) => toast.error(`创建失败：${(e as Error).message}`) });
-  const sidebarUpdateTask = useMutation({ mutationFn: ({ id, input }: { id: string; input: Partial<Task> }) => updateTask(id, input), onSuccess: invalidateSidebar, onError: (e) => toast.error(`更新失败：${(e as Error).message}`) });
-  const sidebarCreateProject = useMutation({ mutationFn: (input: Partial<Project>) => createProject(input), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目创建失败：${(e as Error).message}`) });
-  const sidebarUpdateProject = useMutation({ mutationFn: ({ id, input }: { id: string; input: Partial<Project> }) => updateProject(id, input), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目更新失败：${(e as Error).message}`) });
-  const sidebarDeleteProjectMut = useMutation({ mutationFn: (id: string) => deleteProject(id), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目删除失败：${(e as Error).message}`) });
+  const sidebarCreateTask = useMutation({ mutationFn: (input: Partial<Task>) => createTask(tasksWsForSidebar!.id, input), onSuccess: invalidateSidebar, onError: (e) => toast.error(`创建失败：${(e as Error).message}`) });
+  const sidebarUpdateTask = useMutation({ mutationFn: ({ id, input }: { id: string; input: Partial<Task> }) => updateTask(tasksWsForSidebar!.id, id, input), onSuccess: invalidateSidebar, onError: (e) => toast.error(`更新失败：${(e as Error).message}`) });
+  const sidebarCreateProject = useMutation({ mutationFn: (input: Partial<Project>) => createProject(tasksWsForSidebar!.id, input), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目创建失败：${(e as Error).message}`) });
+  const sidebarUpdateProject = useMutation({ mutationFn: ({ id, input }: { id: string; input: Partial<Project> }) => updateProject(tasksWsForSidebar!.id, id, input), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目更新失败：${(e as Error).message}`) });
+  const sidebarDeleteProjectMut = useMutation({ mutationFn: (id: string) => deleteProject(tasksWsForSidebar!.id, id), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目删除失败：${(e as Error).message}`) });
 
   const sidebarAddTask = useCallback((title: string) => {
     const status: TaskStatus = (typeof taskFilter === 'string' && ['inbox', 'today', 'next', 'scheduled', 'waiting', 'someday'].includes(taskFilter)) ? (taskFilter as TaskStatus) : 'inbox';
@@ -519,12 +515,19 @@ export function ShellLayout({ me }: { me: User }) {
       );
     }
     if (isRoot) {
+      const scopeQ = validLast ? lastSpacesQ : defaultSpacesQ;
+      const scopeError = scopeQ.error as Error | null;
       return (
         <EmptyState
           icon={<BookOpen size={40} />}
-          title="选择一个空间开始"
-          hint="在左侧选择或创建知识库与空间。"
-          action={<button className="primary sm" onClick={onCreateSpace}>新建空间</button>}
+          title={scopeError ? '空间加载失败' : '选择一个空间开始'}
+          hint={scopeError ? (scopeError.message || '加载空间失败，请重试。') : '在左侧选择或创建知识库与空间。'}
+          action={(
+            <div className="home-empty-actions">
+              {scopeError && <button className="ghost sm" onClick={() => void scopeQ.refetch()}>重试</button>}
+              <button className="primary sm" onClick={onCreateSpace}>新建空间</button>
+            </div>
+          )}
         />
       );
     }
@@ -547,69 +550,79 @@ export function ShellLayout({ me }: { me: User }) {
     activeRoute === 'settings' ? 'settings'
       : activeRoute === 'tasks' ? 'tasks'
         : activeRoute === 'nav' ? 'nav' : 'kb';
+  // Scope remembered positions by workspace: a saved /tasks URL from KB A must
+  // never send the user back there after switching to KB B.
+  const modulePosKey = useCallback(
+    (mod: ModuleKey) => workspace?.id ? `${workspace.id}:${mod}` : mod,
+    [workspace?.id]
+  );
 
   // P2-2: remember the last position (URL) per module so switching back restores
   // where the user left off instead of "restarting" at the module root.
   useEffect(() => {
     const url = location.pathname + location.search;
+    const key = modulePosKey(moduleKey);
     setModulePositions((prev) => {
-      if (prev[moduleKey] === url) return prev;
-      const next = { ...prev, [moduleKey]: url };
+      if (prev[key] === url) return prev;
+      const next = { ...prev, [key]: url };
       try { sessionStorage.setItem(MODULE_POSITIONS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
       return next;
     });
-  }, [moduleKey, location.pathname, location.search]);
+  }, [moduleKey, modulePosKey, location.pathname, location.search]);
 
   const MODULE_ROOT_TO_KEY: Partial<Record<MainRoute, ModuleKey>> = { home: 'kb', tasks: 'tasks', nav: 'nav' };
   const onNavigateWrapped = useCallback((r: MainRoute) => {
     const mod = MODULE_ROOT_TO_KEY[r];
     if (mod) {
-      const saved = modulePositions[mod];
+      const saved = modulePositions[modulePosKey(mod)];
       const cur = location.pathname + location.search;
       if (saved && saved === cur) return;
       if (saved) { navigate(saved); return; }
     }
     onNavigate(r);
-  }, [onNavigate, navigate, modulePositions, location.pathname, location.search]);
+  }, [onNavigate, navigate, modulePositions, modulePosKey, location.pathname, location.search]);
 
 
-  // Redirect `/` to the resolved space (handled above); render nothing meanwhile.
+  // Only show the skeleton while the scope query is genuinely in flight. An
+  // error or an empty result must fall through to the root empty state so the
+  // user always has a way out instead of staring at a permanent skeleton.
+  const rootScopeQuery = validLast ? lastSpacesQ : defaultSpacesQ;
+  const rootScopePending = isRoot
+    && (!!validLast || !!workspaces[0])
+    && !rootScopeQuery.isFetched;
+
   // IMPORTANT: this early return MUST come after every hook call above. Placing
   // it before `switchModule` made the `/` render call fewer hooks than the
   // non-root renders, which throws "Rendered fewer hooks than expected".
-  if (isRoot && (validLast || workspaces[0])) {
-    // The effect navigates away. Keep the chrome visible while scope resolves
-    // so a refresh never flashes an empty white/black screen.
-    if (validLast || (workspaces[0] && defaultSpaces?.spaces?.length)) {
-      return (
-        <div className="app-shell-3 shell-skeleton" aria-hidden="true">
-          <div className="topbar">
-            <div className="topbar-left">
-              <span className="skel-chrome brand" />
-              <span className="skel-chrome line short" />
-            </div>
-            <span className="skel-chrome search" />
-            <div className="topbar-right">
-              <span className="skel-chrome tab" /><span className="skel-chrome tab" /><span className="skel-chrome tab" />
-              <span className="skel-chrome avatar" />
-            </div>
+  if (rootScopePending) {
+    return (
+      <div className="app-shell-3 shell-skeleton" aria-hidden="true">
+        <div className="topbar">
+          <div className="topbar-left">
+            <span className="skel-chrome brand" />
+            <span className="skel-chrome line short" />
           </div>
-          <div className="shell-body">
-            <div className="sidebar">
-              <span className="skel-chrome line" /><span className="skel-chrome line" /><span className="skel-chrome line short" />
-              <span className="skel-chrome line" /><span className="skel-chrome line" />
-            </div>
-            <div className="main-col">
-              <div className="skeleton-center">
-                <span className="skel-chrome title" />
-                <span className="skel-chrome card" />
-                <span className="skel-chrome card" />
-              </div>
+          <span className="skel-chrome search" />
+          <div className="topbar-right">
+            <span className="skel-chrome tab" /><span className="skel-chrome tab" /><span className="skel-chrome tab" />
+            <span className="skel-chrome avatar" />
+          </div>
+        </div>
+        <div className="shell-body">
+          <div className="sidebar">
+            <span className="skel-chrome line" /><span className="skel-chrome line" /><span className="skel-chrome line short" />
+            <span className="skel-chrome line" /><span className="skel-chrome line" />
+          </div>
+          <div className="main-col">
+            <div className="skeleton-center">
+              <span className="skel-chrome title" />
+              <span className="skel-chrome card" />
+              <span className="skel-chrome card" />
             </div>
           </div>
         </div>
-      );
-    }
+      </div>
+    );
   }
 
   return (
@@ -634,6 +647,7 @@ export function ShellLayout({ me }: { me: User }) {
             workspace={workspace}
             space={space}
             spaces={spaces}
+            workspaces={workspaces}
             route={activeRoute}
             selectedPageId={pageId}
             onPickSpace={onPickSpace}
@@ -722,13 +736,10 @@ export function ShellLayout({ me }: { me: User }) {
             onRunSearch={onRunSearch}
             workspaceId={workspace?.id ?? ''}
             spaceId={space?.id}
-            onOpenTask={(id, title) => {
-              // Cold start may not have the sidebar cache yet. Pass the ID
-              // straight through; TasksView syncs the full task once loaded.
-              const hit = sidebarTasks.find((t) => t.id === id)
-                ?? ({ id, title: title ?? '', status: 'inbox' } as Task);
-              setSelectedTask(hit);
-              navigate(urls.tasks());
+            onOpenTask={(id) => {
+              // TasksView resolves the id once its workspace query is ready,
+              // then removes the param so refreshes don't reopen the panel.
+              navigate(`${urls.tasks()}?taskId=${encodeURIComponent(id)}`);
             }}
             initialQuery={paletteQuery}
           />

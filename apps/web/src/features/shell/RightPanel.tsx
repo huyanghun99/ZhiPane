@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { Brain, Check, CornerUpLeft, Link2, ListTree, Loader2, PanelRightClose, RefreshCw, Send, Tag as TagIcon, X } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Brain, Check, CheckSquare, CornerUpLeft, Link2, ListTree, Loader2, PanelRightClose, Plus, RefreshCw, Send, Tag as TagIcon, X } from 'lucide-react';
 import { api, post, streamRag, getAiProfile, getPageSuggestions, undoSuggestion, updatePageTags, getBacklinks } from '../../api';
 import { setPendingScroll } from '../../editor/scrollTo';
 import type { AiProfile } from '@zhipane/shared';
@@ -10,9 +11,13 @@ import { EmptyState } from '../../components/EmptyState';
 import { SkeletonList } from '../../components/Skeleton';
 import { useToast } from '../../components/Toast';
 import { SuggestionCard, SuggestionAccepted, suggestionTitle, HighRiskModal } from '../wiki/SuggestionCard';
+import { GTD_COLUMNS, listPageTasks, createTaskFromPage, updateTask, type PageTaskLink } from '../tasks/api';
+import { urls } from '../../nav';
 import type { PageDetail, Space, Workspace, WikiSuggestion } from '../../types';
 
-type Tab = 'summary' | 'tags' | 'related' | 'backlinks' | 'outline';
+type Tab = 'summary' | 'tags' | 'related' | 'backlinks' | 'outline' | 'tasks';
+
+const TASK_STATUS_LABEL: Record<string, string> = Object.fromEntries(GTD_COLUMNS.map((c) => [c.key, c.label]));
 
 function scrollToHeading(outline: OutlineItem[], index: number) {
   const id = outline[index]?.id;
@@ -86,7 +91,8 @@ export function RightPanel({ workspace, space, pageId, onOpenPage, onClose }: {
     { key: 'summary', label: 'AI 摘要', icon: <Brain size={15} /> },
     { key: 'tags', label: '标签', icon: <TagIcon size={15} /> },
     { key: 'related', label: '相关页面', icon: <Link2 size={15} /> },
-    { key: 'backlinks', label: '反向链接', icon: <CornerUpLeft size={15} /> }
+    { key: 'backlinks', label: '反向链接', icon: <CornerUpLeft size={15} /> },
+    { key: 'tasks', label: '关联任务', icon: <CheckSquare size={15} /> }
   ];
 
   return (
@@ -108,6 +114,7 @@ export function RightPanel({ workspace, space, pageId, onOpenPage, onClose }: {
         {tab === 'tags' && <TagsTab pageId={pageId} />}
         {tab === 'related' && <RelatedTab pageId={pageId} onOpenPage={onOpenPage} />}
         {tab === 'backlinks' && <BacklinksTab pageId={pageId} onOpenPage={onOpenPage} />}
+        {tab === 'tasks' && <TasksTab workspaceId={workspace.id} pageId={pageId} />}
         {tab === 'outline' && (
           outline.length === 0
             ? <EmptyState icon={<ListTree size={28} />} title="暂无大纲" hint="在正文中添加标题，这里会自动生成目录。" />
@@ -474,6 +481,85 @@ function RelatedTab({ pageId, onOpenPage }: { pageId: string; onOpenPage: (id: s
           </span>
         </button>
       ))}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------- tasks tab ---- */
+function TasksTab({ workspaceId, pageId }: { workspaceId: string; pageId: string }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const [title, setTitle] = useState('');
+
+  const tasksQ = useQuery({
+    queryKey: ['page-tasks', workspaceId, pageId],
+    queryFn: () => listPageTasks(workspaceId, pageId)
+  });
+  const tasks: PageTaskLink[] = tasksQ.data?.tasks ?? [];
+
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ['page-tasks', workspaceId, pageId] });
+    qc.invalidateQueries({ queryKey: ['tasks-all', workspaceId] });
+  };
+
+  const createMut = useMutation({
+    mutationFn: (t: string) => createTaskFromPage(workspaceId, pageId, { title: t }),
+    onSuccess: () => { setTitle(''); invalidate(); toast.success('任务已创建'); },
+    onError: (e: Error) => toast.error(`创建失败：${e.message}`)
+  });
+  const toggleMut = useMutation({
+    mutationFn: (task: PageTaskLink) => updateTask(workspaceId, task.taskId, {
+      status: task.status === 'done' ? 'inbox' : 'done',
+      progress: task.status === 'done' ? 0 : 100,
+      completedAt: task.status === 'done' ? null : new Date().toISOString()
+    }),
+    onSuccess: invalidate,
+    onError: (e: Error) => toast.error(`更新失败：${e.message}`)
+  });
+
+  const create = () => {
+    const t = title.trim();
+    if (!t || createMut.isPending) return;
+    createMut.mutate(t);
+  };
+
+  return (
+    <div className="rp-tasks-tab">
+      <section className="rp-section">
+        <h4 className="rp-section-title">关联任务</h4>
+        {tasksQ.isLoading && <SkeletonList rows={2} />}
+        {tasksQ.isError && <p className="muted small">任务加载失败：{(tasksQ.error as Error).message}</p>}
+        {!tasksQ.isLoading && !tasksQ.isError && tasks.length === 0 && (
+          <p className="muted small">还没有关联任务，可从下方直接创建。</p>
+        )}
+        {tasks.map((t) => (
+          <div key={t.linkId} className="rp-task-row">
+            <button
+              className={`home-check${t.status === 'done' ? ' checked' : ''}`}
+              title={t.status === 'done' ? '标记为未完成' : '标记完成'}
+              onClick={() => toggleMut.mutate(t)}
+            >
+              {t.status === 'done' ? <Check size={13} /> : <CheckSquare size={13} />}
+            </button>
+            <button className="rp-task-open" onClick={() => navigate(`${urls.tasks()}?taskId=${t.taskId}`)}>
+              <span className={t.status === 'done' ? 'rp-task-done' : ''}>{t.title}</span>
+              <small className="muted">{TASK_STATUS_LABEL[t.status] ?? t.status}</small>
+            </button>
+          </div>
+        ))}
+        <div className="rp-task-add">
+          <input
+            value={title}
+            placeholder="+ 从当前笔记创建任务，回车…"
+            onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') create(); }}
+          />
+          <button className="icon-btn" disabled={!title.trim() || createMut.isPending} onClick={create}>
+            {createMut.isPending ? <Loader2 className="spin" size={14} /> : <Plus size={14} />}
+          </button>
+        </div>
+      </section>
     </div>
   );
 }

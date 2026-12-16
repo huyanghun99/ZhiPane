@@ -163,3 +163,41 @@ describe('phase2 search: query embedding cache', () => {
     expect(embedSpy).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('page move across spaces', () => {
+  it('moves a page to another space in the same workspace', async () => {
+    await cleanDb();
+    const app = makeApp();
+    const u = await makeUser('move@example.com');
+    const ws = await makeWorkspace(u, 'move-ws');
+    const source = await makeSpace(ws, u, 'source');
+    const target = await makeSpace(ws, u, 'target');
+    const cookie = await sessionCookie(u);
+
+    // Insert directly: the creation route enqueues an LLM job that this
+    // move-specific test does not need to wait for.
+    const inserted = await db.execute<{ id: string }>(sql`
+      INSERT INTO pages (workspace_id, space_id, title, text_content, fts_tokens,
+                         content_json, content_version, status, llm_process_status,
+                         created_by_id, updated_by_id)
+      VALUES (${ws.id}::uuid, ${source.id}::uuid, 'movable', 'move me', 'move',
+              '{"type":"doc","content":[]}'::jsonb, 1, 'normal', 'ignored',
+              ${u.id}::uuid, ${u.id}::uuid)
+      RETURNING id
+    `);
+    const pageId = inserted.rows[0].id;
+
+    const moved = await app.request(`/api/pages/${pageId}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ spaceId: target.id, parentPageId: null, position: 0 })
+    });
+    expect(moved.status).toBe(200);
+    const body = await moved.json();
+    expect(body.page.spaceId).toBe(target.id);
+
+    const sourceTree = await (await app.request(`/api/pages/tree?spaceId=${source.id}`, { headers: { cookie } })).json();
+    const targetTree = await (await app.request(`/api/pages/tree?spaceId=${target.id}`, { headers: { cookie } })).json();
+    expect(sourceTree.tree).toHaveLength(0);
+    expect(targetTree.tree.some((n: { id: string }) => n.id === pageId)).toBe(true);
+  }, 60000);
+});

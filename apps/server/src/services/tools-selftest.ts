@@ -50,7 +50,8 @@ export const SELFTEST_ARGS: Record<string, Record<string, unknown>> = {
   ai_fail_job: { jobId: U },
   ai_reindex: {},
   wiki_writeback: { workspaceId: U, spaceId: U, title: '__selftest__', content: '__selftest__' },
-  wiki_lint: { spaceId: U }
+  wiki_lint: { spaceId: U },
+  wiki_ingest: { pageId: U }
 };
 
 let lastResult: ToolsSelfTest = { pass: 0, fail: 0, lastRun: '', failures: [], skipped: [] };

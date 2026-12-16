@@ -105,6 +105,22 @@ describe('Phase 3 — clustering & Topic synthesis', () => {
     expect(topics[0].aliases).toContain('machinelearning');
   });
 
+  /* ---- Regression: generic page titles + synonym H1s keep canonical name ---- */
+  it('records the canonical synonym name for generic page titles', async () => {
+    const user = await makeUser();
+    const ws = await makeWorkspace(user);
+    const sp = await makeSpace(ws, user);
+    await ensureSynonyms();
+    clearSynonymCache();
+    await processPage(user, sp.id, 'P1', '# ML\nML 是人工智能的一个分支。深度学习是 ML 的重要方法。');
+    await processPage(user, sp.id, 'P2', '# 机器学习\n机器学习是人工智能的一个分支。深度学习是机器学习的重要方法。');
+
+    expect((await consolidateCandidates(sp.id, ai())).createdTopics).toBe(1);
+    const [topic] = await db.select().from(wikiTopics).where(sql`space_id = ${sp.id}`);
+    expect(topic.normalizedTitle).toBe('machinelearning');
+    expect(topic.aliases).toContain('machinelearning');
+  });
+
   /* ---- Gate: 同名异义不误合并 (same title, different meaning -> NO merge) ---- */
   it('does NOT merge same-name / different-meaning candidates', async () => {
     const user = await makeUser();

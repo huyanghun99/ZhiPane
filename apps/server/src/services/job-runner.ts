@@ -1,4 +1,4 @@
-import { and, eq, or, sql } from 'drizzle-orm';
+import { and, desc, eq, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { documentChunks, jobs } from '@zhipane/db';
 import { env } from '../env';
@@ -11,6 +11,7 @@ import { evaluateLifecycle } from './lifecycle.service';
 import { generateClosurePackage, storeClosurePackage } from './closure.service';
 import { logger } from './logger';
 import { getAiExecutionMode } from './app-preferences';
+import { OUTPUT_REVIEW_JOB_TYPE, processOutputKnowledgeReview } from './wiki-output-review.service';
 
 export interface EnqueueInput {
   workspaceId?: string;
@@ -39,11 +40,22 @@ type Executor = any;
  * *active* (pending/running) job with the same key is cancelled first, so only
  * the latest version of a page/topic stays queued. No Redis / BullMQ involved.
  */
-export async function enqueueJob(input: EnqueueInput, exec: Executor = db): Promise<{ jobId: string }> {
+export async function enqueueJob(input: EnqueueInput, exec: Executor = db): Promise<{ jobId: string; reused: boolean }> {
   const dedupeKey =
     input.dedupeKey ?? (input.entityId ? `${input.entityType}:${input.entityId}:${input.type}` : undefined);
 
-  const doEnqueue = async (tx: Executor): Promise<{ jobId: string }> => {
+  const doEnqueue = async (tx: Executor): Promise<{ jobId: string; reused: boolean }> => {
+    // Content-addressed keys are stable across copies. Reuse the last
+    // successful job instead of regenerating topics for identical material.
+    if (dedupeKey?.startsWith('content:')) {
+      const [done] = await tx
+        .select({ id: jobs.id })
+        .from(jobs)
+        .where(and(eq(jobs.dedupeKey, dedupeKey), eq(jobs.status, 'succeeded')))
+        .orderBy(desc(jobs.createdAt))
+        .limit(1);
+      if (done) return { jobId: done.id, reused: true };
+    }
     if (dedupeKey) {
       await tx
         .update(jobs)
@@ -69,17 +81,44 @@ export async function enqueueJob(input: EnqueueInput, exec: Executor = db): Prom
         priority: input.priority ?? 100
       })
       .returning({ id: jobs.id });
-    return { jobId: row.id };
+    return { jobId: row.id, reused: false };
   };
 
   if (exec === db) {
-    let jobId = '';
+    let result: { jobId: string; reused: boolean } = { jobId: '', reused: false };
     await db.transaction(async (tx) => {
-      ({ jobId } = await doEnqueue(tx));
+      result = await doEnqueue(tx);
     });
-    return { jobId };
+    return result;
   }
   return doEnqueue(exec);
+}
+
+/**
+ * T14: enqueue a lightweight, async knowledge review for a task output note.
+ * Called by task output association and MCP `tasks_submit_output`. Returns the
+ * standard `{ jobId, reused }` envelope. Deduped per (task, output note) so a
+ * repeated submission does not stack reviews.
+ */
+export async function enqueueOutputKnowledgeReview(input: {
+  workspaceId: string;
+  spaceId: string;
+  taskId: string;
+  outputPageId: string;
+}): Promise<{ jobId: string; reused: boolean }> {
+  return enqueueJob({
+    workspaceId: input.workspaceId,
+    spaceId: input.spaceId,
+    entityType: 'task',
+    entityId: input.taskId,
+    type: OUTPUT_REVIEW_JOB_TYPE,
+    payload: {
+      taskId: input.taskId,
+      outputPageId: input.outputPageId
+    },
+    dedupeKey: `wiki:output-review:${input.taskId}:${input.outputPageId}`,
+    priority: 150
+  });
 }
 
 async function processPageLlm(job: any) {
@@ -324,6 +363,10 @@ export async function runOneJob(workerId = `worker-${process.pid}`): Promise<boo
   metrics.recordProcessed();
   try {
     if (job.type === 'page.process_llm') await processPageLlm(job);
+    else if (job.type === OUTPUT_REVIEW_JOB_TYPE) {
+      // T14: suggestion-only review. Never overwrites the source note.
+      await processOutputKnowledgeReview(job);
+    }
     else if (job.type === 'topic.refresh_suggestions') {
       // A failed refresh must NOT be reported as success (Phase 0 task 2):
       // throw so the job is retried / ultimately marked failed, the topic

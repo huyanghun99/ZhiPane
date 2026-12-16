@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { llmSuggestions, topicCandidates, wikiTopics, topicSources, documentChunks, topicOperations, topicSynonyms, knowledgeClaims, claimEvidence, topicClaims } from '@zhipane/db';
 import { generatePageKnowledgeArtifacts } from './page-knowledge.service';
@@ -10,7 +10,7 @@ import { tokenizeChineseFriendly, stripLoneSurrogates, sanitizeJsonStrings, clea
 import { getAiExecutionMode } from './app-preferences';
 import { topicSynthesisSchema, topicRefreshDiffSchema, type TopicSynthesis, type CitationRef, type TopicRefreshDiff, type TopicRefreshDiffItem } from '@zhipane/shared';
 import type { AiProvider } from '@zhipane/ai';
-import { TOPIC_SYNTHESIS_PROMPT, TOPIC_REPAIR_PROMPT, TOPIC_EXTRACTION_PROMPT, TOPIC_ROUTING_PROMPT, CLAIM_RELATION_PROMPT, type TopicExtractionContext, type TopicSynthesisContext, type TopicRepairContext, type TopicRoutingContext, type TopicRoutingDecision, type RoutingAction } from '@zhipane/ai';
+import { TOPIC_SYNTHESIS_PROMPT, TOPIC_REPAIR_PROMPT, TOPIC_EXTRACTION_PROMPT, TOPIC_ROUTING_PROMPT, CLAIM_RELATION_PROMPT, type TopicExtractionContext, type TopicSynthesisContext, type TopicRepairContext, type TopicRoutingContext, type TopicRoutingDecision, type RoutingAction, type WikiDocumentType } from '@zhipane/ai';
 
 /**
  * M5 — LLM Wiki artifact generation.
@@ -135,7 +135,12 @@ async function aiTopicsFromFacets(
     // heading — each backed by a single chunk, failing the decideTopicCreation
     // evidence gate. The dedicated prompt returns {topics} and instructs the
     // LLM to aggregate facets into 1-3 core candidates.
-    const extractionCtx: TopicExtractionContext = { pageTitle, facets, claims };
+    const extractionCtx: TopicExtractionContext = {
+      pageTitle,
+      facets,
+      claims,
+      documentType: classifyWikiDocumentType(pageTitle, claims.map((c) => c.text).join(' '))
+    };
     const out = await ai.generateText([
       {
         role: 'system',
@@ -330,6 +335,21 @@ export function applySynonyms(term: string, syn: Map<string, string>): string {
 /** Test/utility hook to clear the per-workspace synonym cache. */
 export function clearSynonymCache(): void {
   synonymCache.clear();
+}
+
+/**
+ * T13: 轻量文档类型前置分类。只做确定性关键词判定，system_design / prd 优先，
+ * 以便 prompt 保持整体性、禁止按章节机械拆主题。结果作为可选字段传给 prompt，
+ * 不改变 MockAiProvider 的 JSON 契约。
+ */
+export function classifyWikiDocumentType(title: string, text: string): WikiDocumentType {
+  const hay = `${title || ''} ${(text || '').slice(0, 5000)}`;
+  if (/系统设计|系统架构|架构设计|技术方案|技术设计|架构方案|design\s*doc|system\s*design/i.test(hay)) return 'system_design';
+  if (/产品需求|需求文档|需求规格|\bPRD\b|产品设计说明/i.test(hay)) return 'prd';
+  if (/会议纪要|会议记录|评审纪要|周会纪要|讨论纪要|会议讨论/i.test(hay)) return 'meeting';
+  if (/任务产出|交付物|实施方案|执行结果|完工总结|task\s*output/i.test(hay)) return 'task_output';
+  if (/学习笔记|读书笔记|学习记录|研究笔记|教程笔记/i.test(hay)) return 'study_note';
+  return 'snippet';
 }
 
 export type TopicCreationDecision = 'single_source' | 'normal' | 'none';
@@ -778,13 +798,14 @@ export async function synthesizeFromSupport(
   support: SupportChunk[],
   ai: AiProvider,
   seeds: AgentSeed[],
-  claimBundles: ClaimBundle[] = []
+  claimBundles: ClaimBundle[] = [],
+  documentType?: WikiDocumentType
 ): Promise<SynthesisResult> {
   if (await getAiExecutionMode() === 'external') {
     return agentSynthesisResult(await enrichAgentSeeds(seeds, support), support);
   }
-  if (claimBundles.length > 0) return generateTopicSynthesisFromClaims(claimBundles, ai);
-  return generateTopicSynthesis(support, ai);
+  if (claimBundles.length > 0) return generateTopicSynthesisFromClaims(claimBundles, ai, documentType);
+  return generateTopicSynthesis(support, ai, documentType);
 }
 
 function sanitizeSynthesis(raw: unknown, validChunkIds: Set<string>): TopicSynthesis | null {
@@ -896,7 +917,7 @@ async function applyRepairLoop(
   return { status: 'ready', synthesis, diagnostics: synthesisDiagnostics(chunks, processedCharacterCount, quality.score, quality.issues) };
 }
 
-export async function generateTopicSynthesis(chunks: SupportChunk[], ai: AiProvider): Promise<SynthesisResult> {
+export async function generateTopicSynthesis(chunks: SupportChunk[], ai: AiProvider, documentType?: WikiDocumentType): Promise<SynthesisResult> {
   if (chunks.length === 0) return failedSynthesis(chunks, '没有可用于综合的证据');
   const validIds = new Set(chunks.map((chunk) => chunk.chunkId));
   // P0-6: use the centralized TOPIC_SYNTHESIS_PROMPT spec. The chunk-only
@@ -911,7 +932,8 @@ export async function generateTopicSynthesis(chunks: SupportChunk[], ai: AiProvi
         sectionAnchor: '-',
         evidence: [{ chunkId: c.chunkId, pageId: c.pageId, content: clean }]
       };
-    })
+    }),
+    documentType
   };
   const userContent = TOPIC_SYNTHESIS_PROMPT.buildUser(synthCtx);
   const { text: promptText, length: processedCharacterCount } = truncateSynthesisPrompt(userContent, 6000);
@@ -1044,7 +1066,7 @@ async function persistTopicClaims(
  * claimId (CLID) and chunkId (CID) per keyPoint, so each Key Point traces to
  * a specific Claim. Quality gate is the same as the chunk-only path.
  */
-export async function generateTopicSynthesisFromClaims(claims: ClaimBundle[], ai: AiProvider): Promise<SynthesisResult> {
+export async function generateTopicSynthesisFromClaims(claims: ClaimBundle[], ai: AiProvider, documentType?: WikiDocumentType): Promise<SynthesisResult> {
   if (claims.length === 0) return failedSynthesis([], '没有可用于综合的 Claim-Evidence 捆绑包');
   const validChunkIds = new Set<string>();
   const allChunks: SupportChunk[] = [];
@@ -1065,7 +1087,8 @@ export async function generateTopicSynthesisFromClaims(claims: ClaimBundle[], ai
       text: stripLoneSurrogates(c.text),
       sectionAnchor: c.sectionAnchor,
       evidence: c.evidence.map((ev) => ({ chunkId: ev.chunkId, pageId: ev.pageId, content: stripLoneSurrogates(ev.content) }))
-    }))
+    })),
+    documentType
   };
   const userContent = TOPIC_SYNTHESIS_PROMPT.buildUser(synthCtx);
   const { text: promptText, length: processedCharacterCount } = truncateSynthesisPrompt(userContent, 8000);
@@ -1107,7 +1130,8 @@ export async function routeClaims(
   incomingClaims: Array<{ id: string; text: string; sectionAnchor: string }>,
   existingTopics: Array<{ id: string; title: string; aliases: string[]; normalizedTitle: string }>,
   pageTitle: string,
-  ai: AiProvider
+  ai: AiProvider,
+  documentType?: WikiDocumentType
 ): Promise<TopicRoutingDecision[]> {
   if (incomingClaims.length === 0) return [];
   // Default fallback: route every Claim to request_review (safe default).
@@ -1117,7 +1141,7 @@ export async function routeClaims(
     reason: 'LLM 路由失败，转人工复核'
   }));
   try {
-    const ctx: TopicRoutingContext = { incomingClaims, existingTopics, pageTitle };
+    const ctx: TopicRoutingContext = { incomingClaims, existingTopics, pageTitle, documentType };
     const out = await ai.generateText([
       { role: 'system', content: `${PROMPT_VERSION_MARKER}${TOPIC_ROUTING_PROMPT.version}] ${TOPIC_ROUTING_PROMPT.system}` },
       { role: 'user', content: TOPIC_ROUTING_PROMPT.buildUser(ctx) }
@@ -1378,8 +1402,17 @@ export async function consolidateCandidates(
   const synMap = await getSynonymMap(spaceId);
   const norm = (t: string) => applySynonyms(t, synMap);
 
-  // Existing accepted topics keyed by normalized title -> link candidates to them.
-  const existing = await db.select().from(wikiTopics).where(eq(wikiTopics.spaceId, spaceId));
+  // T13.1: matching / merging is hard-scoped to one space + one workspace and
+  // excludes soft-deleted topics. Cross-space auto-merge is impossible.
+  const ingestWorkspaceId = candidates[0].workspaceId;
+  const existing = await db
+    .select()
+    .from(wikiTopics)
+    .where(and(
+      eq(wikiTopics.spaceId, spaceId),
+      eq(wikiTopics.workspaceId, ingestWorkspaceId),
+      isNull(wikiTopics.deletedAt)
+    ));
   const existingByNorm = new Map<string, (typeof existing)[number]>();
   for (const t of existing) {
     const key = norm(t.title);
@@ -1663,6 +1696,111 @@ export async function consolidateCandidates(
   return { createdTopics, mergeSuggestions };
 }
 
+/* ------------------------------- T13: space-scoped ingest hard gates ------ */
+
+/** Suggestion type for the gated "建议新建主题" (distinct page gate applies). */
+export const NEW_TOPIC_SUGGESTION_TYPE = 'new_topic';
+
+interface IngestTopicHit {
+  id: string;
+  title: string;
+  excerpt: string;
+}
+
+/**
+ * T13.1/T13.2: ingest-time topic matching is HARD-scoped to the same
+ * workspace + same space + non-deleted topics. A cross-space / soft-deleted
+ * topic can never be matched or auto-merged by a single-note ingest.
+ */
+export async function findTopicsForIngestMatch(
+  workspaceId: string,
+  spaceId: string,
+  names: string[]
+): Promise<IngestTopicHit[]> {
+  const clean = [...new Set(names.filter((n) => typeof n === 'string' && n.length > 0))];
+  if (clean.length === 0) return [];
+  const nameArray = sql`ARRAY[${sql.join(clean.map((n) => sql`${n}::text`), sql`, `)}]::text[]`;
+  const res = await db.execute<any>(sql`
+    SELECT id::text AS id, title, COALESCE(ai_summary, text_content) AS excerpt
+    FROM wiki_topics
+    WHERE workspace_id = ${workspaceId}::uuid
+      AND space_id = ${spaceId}::uuid
+      AND deleted_at IS NULL
+      AND lifecycle_status = 'active'
+      AND (normalized_title = ANY(${nameArray}) OR aliases && ${nameArray})
+    ORDER BY updated_at DESC
+    LIMIT 10
+  `);
+  return (res.rows ?? []) as IngestTopicHit[];
+}
+
+/**
+ * T13.2 SQL hard rule: cumulative distinct source page count for one
+ * normalized name inside ONE space. Drives the "建议新建主题" gate, so the
+ * threshold does not rely on Prompt output.
+ */
+export async function countDistinctSourcePagesForName(spaceId: string, normalizedName: string): Promise<number> {
+  const res = await db.execute<any>(sql`
+    SELECT COUNT(DISTINCT page_id)::int AS n
+    FROM topic_candidates
+    WHERE space_id = ${spaceId}::uuid
+      AND status <> 'dismissed'
+      AND (
+        profile ->> 'normalizedTitle' = ${normalizedName}
+        OR (profile ->> 'normalizedTitle' IS NULL AND lower(title) = ${normalizedName})
+      )
+  `);
+  return Number(res.rows[0]?.n ?? 0);
+}
+
+/** Store an update_topic / conflict proposal; never mutates the topic body. */
+async function storeIngestTopicSuggestion(
+  page: { id: string; workspace_id: string; space_id: string; title: string },
+  cand: { title: string; summary: string },
+  topic: IngestTopicHit,
+  type: 'update_topic' | 'conflict'
+): Promise<void> {
+  // A matched re-import must still contribute provenance to the existing
+  // topic (re-import idempotency: one topic, many source pages). This only
+  // writes topic_sources — never the topic body — and topic.id was resolved
+  // by the same-space / same-workspace hard gate above.
+  if (type === 'update_topic') {
+    await db.insert(topicSources).values({
+      topicId: topic.id,
+      pageId: page.id,
+      addedBy: 'ai',
+      contributionType: 'key_point',
+      sourceType: 'page'
+    }).onConflictDoNothing();
+  }
+  if (await hasPendingSuggestion(page.space_id, type, { topicId: topic.id, targetPageId: page.id })) return;
+  await db.execute(sql`
+    INSERT INTO llm_suggestions(workspace_id, space_id, page_id, topic_id, type, risk, status, payload, evidence)
+    VALUES (
+      ${page.workspace_id}::uuid, ${page.space_id}::uuid, ${page.id}::uuid, ${topic.id}::uuid,
+      ${type}, 'medium', 'pending',
+      ${JSON.stringify({
+        targetTopicId: topic.id,
+        topicTitle: topic.title,
+        sourcePageId: page.id,
+        sourcePageTitle: page.title,
+        candidateTitle: cand.title,
+        candidateSummary: cand.summary,
+        beforeExcerpt: (topic.excerpt || '').slice(0, 240),
+        afterExcerpt: (cand.summary || '').slice(0, 240),
+        changes: type === 'conflict'
+          ? `主题「${topic.title}」与笔记「${cand.title}」可能存在冲突，请人工复核`
+          : `建议将笔记「${page.title}」的证据并入主题「${topic.title}」`,
+        reason: type === 'conflict'
+          ? '当前空间同名主题与来源证据语义差异较大，禁止自动合并，需人工复核。'
+          : '笔记命中当前空间已有主题，建议更新该主题而非新建。',
+        evidence: { sourcePageId: page.id, targetTopicId: topic.id }
+      })}::jsonb,
+      ${JSON.stringify({ sourcePageId: page.id, targetTopicId: topic.id })}::jsonb
+    )
+  `);
+}
+
 /* ----------------------------------------------------- main entry point ---- */
 
 export async function generateWikiArtifacts(
@@ -1714,11 +1852,32 @@ export async function generateWikiArtifacts(
     candEmbs = null;
   }
 
+  const synMap = await getSynonymMap(page.workspace_id);
+  const norm = (t: string) => applySynonyms(t, synMap);
+
   for (let i = 0; i < candidates.length; i++) {
     const cand = candidates[i];
-    // Phase 2 (D2): a page only produces *candidates*, never formal Topics.
-    // Formal Topics are created later by promotion / Phase 3 clustering, so a
-    // single short page never spawns multiple published Topics.
+    const normalizedName = norm(cand.title) || normalizeTitle(cand.title);
+
+    // T13.2-a: hit an existing topic in the CURRENT space only -> propose
+    // update_topic / conflict. Never write a candidate row and never INSERT a
+    // wiki_topics row from a single-note ingest.
+    const matches = await findTopicsForIngestMatch(
+      page.workspace_id,
+      page.space_id,
+      [normalizedName, normalizeTitle(cand.title)]
+    );
+    if (matches.length > 0) {
+      const topic = matches[0];
+      const needle = termSet(`${cand.title} ${cand.summary}`);
+      const hay = termSet(`${topic.title} ${topic.excerpt ?? ''}`);
+      const ratio = needle.size ? hitCount(needle, hay) / needle.size : 0;
+      await storeIngestTopicSuggestion(page, cand, topic, ratio >= 0.2 ? 'update_topic' : 'conflict');
+      continue;
+    }
+
+    // T13.2-b: unmatched -> candidate row only, carrying space_id, normalized
+    // name and the source page_id (all three are hard-scoped in SQL below).
     const chunkId = await pickSupportingChunk(chunks, cand, candEmbs?.[i] ?? null);
     const emb = candEmbs?.[i] ?? null;
     const [candidate] = await db.insert(topicCandidates).values({
@@ -1728,15 +1887,15 @@ export async function generateWikiArtifacts(
       chunkId,
       title: cand.title,
       summary: cand.summary,
-      profile: { ...profile, summary: cand.summary || profile.summary },
+      profile: { ...profile, summary: cand.summary || profile.summary, normalizedTitle: normalizedName, sourcePageId: page.id },
       status: 'candidate',
       // Phase B (B1.2): persist the title embedding so clustering can be
       // embedding-dominated without recomputing it here.
       titleEmbedding: emb ? sql`${vectorToSqlLiteral(emb)}::vector` : null
     }).returning();
 
-    // Surface a candidate suggestion (medium risk) so the user can review /
-    // promote it in the UI. candidateId lives in the payload (no schema change).
+    // Single-note review suggestion (backward-compatible: the Candidate UI
+    // relies on it). It is NOT the gated "建议新建主题" proposal below.
     if (!(await hasPendingSuggestion(page.space_id, 'topic_candidate', { candidateId: candidate.id }))) {
       await db.execute(sql`
         INSERT INTO llm_suggestions(workspace_id, space_id, page_id, topic_id, type, risk, status, payload, evidence)
@@ -1744,7 +1903,7 @@ export async function generateWikiArtifacts(
           ${page.workspace_id}, ${page.space_id}, ${page.id}, NULL, 'topic_candidate', 'medium', 'pending',
           ${JSON.stringify({
             candidateId: candidate.id, candidateTitle: cand.title, candidateSummary: cand.summary,
-            sourcePageId: page.id, chunkId,
+            sourcePageId: page.id, chunkId, normalizedTitle: normalizedName,
             changes: `候选主题「${cand.title}」`,
             reason: cand.summary || 'AI 从笔记中提炼出的候选主题，审阅后可晋升为正式知识主题。',
             evidence: { sourcePageId: page.id, chunkId }
@@ -1753,6 +1912,37 @@ export async function generateWikiArtifacts(
         )
       `);
     }
+
+    // T13.2-c: SQL hard gate. "建议新建主题" is emitted only after DISTINCT
+    // source pages for the same (space_id, normalized name) reach 2.
+    const distinctPages = await countDistinctSourcePagesForName(page.space_id, normalizedName);
+    if (distinctPages < 2) continue;
+    const alreadyProposed = await db.execute<any>(sql`
+      SELECT 1 FROM llm_suggestions
+      WHERE space_id = ${page.space_id}::uuid
+        AND type = ${NEW_TOPIC_SUGGESTION_TYPE}
+        AND status = 'pending'
+        AND payload ->> 'normalizedTitle' = ${normalizedName}
+      LIMIT 1
+    `);
+    if (alreadyProposed.rows.length > 0) continue;
+    await db.execute(sql`
+      INSERT INTO llm_suggestions(workspace_id, space_id, page_id, topic_id, type, risk, status, payload, evidence)
+      VALUES (
+        ${page.workspace_id}, ${page.space_id}, ${page.id}, NULL, ${NEW_TOPIC_SUGGESTION_TYPE}, 'medium', 'pending',
+        ${JSON.stringify({
+          candidateId: candidate.id,
+          candidateTitle: cand.title,
+          normalizedTitle: normalizedName,
+          distinctPageCount: distinctPages,
+          sourcePageId: page.id,
+          changes: `建议新建主题「${cand.title}」`,
+          reason: `同一空间内已有 ${distinctPages} 篇不同笔记共同印证该规范化主题，满足多源印证门槛。`,
+          evidence: { normalizedTitle: normalizedName, distinctPageCount: distinctPages }
+        })}::jsonb,
+        ${JSON.stringify({ normalizedTitle: normalizedName, distinctPageCount: distinctPages })}::jsonb
+      )
+    `);
   }
 
   // Cross-link suggestions: propose linking this page to other pages in the
@@ -1959,6 +2149,9 @@ export async function markTopicsStaleForPage(pageId: string): Promise<void> {
       AND t.source = 'ai_generated'
       AND t.status IN ('accepted', 'user_edited')
       AND t.update_policy <> 'auto_update'
+      AND t.deleted_at IS NULL
+      AND t.space_id = (SELECT space_id FROM pages WHERE id = ${pageId}::uuid)
+      AND t.workspace_id = (SELECT workspace_id FROM pages WHERE id = ${pageId}::uuid)
   `);
   for (const t of rows.rows) {
     // Phase 1 (D4): stale is a *freshness* axis, orthogonal to lifecycle.

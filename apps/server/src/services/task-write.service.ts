@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { and, desc, eq, gte, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { projects, tasks, workspaceMembers, workspaces } from '@zhipane/db';
 import { db } from '../db/client';
 
@@ -80,7 +80,7 @@ export async function getPrimaryWorkspaceId(userId: string): Promise<string> {
     .select({ workspaceId: workspaces.id })
     .from(workspaceMembers)
     .innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
-    .where(eq(workspaceMembers.userId, userId))
+    .where(and(eq(workspaceMembers.userId, userId), isNull(workspaces.deletedAt)))
     .orderBy(workspaces.createdAt)
     .limit(1);
   if (!wm) throw new Error('No workspace found for user');
@@ -199,14 +199,18 @@ export function buildTaskUpdateSet(patch: TaskPatchInput): Record<string, unknow
 
 export function buildTaskUpdate(id: string, scope: TaskScope, patch: TaskPatchInput) {
   return db.update(tasks).set(buildTaskUpdateSet(patch))
-    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId)))
+    .where(and(
+      eq(tasks.id, id),
+      eq(tasks.workspaceId, scope.workspaceId),
+      isNull(tasks.deletedAt)
+    ))
     .returning();
 }
 
 export async function patchTask(id: string, scope: TaskScope, patch: TaskPatchInput) {
   const set = buildTaskUpdateSet(patch);
   const rows = await db.transaction(async (tx) => {
-    const where = and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId));
+    const where = and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt));
     const [prev] = await tx.select().from(tasks).where(where).limit(1);
     const updated = await tx.update(tasks).set(set).where(where).returning();
     const row = updated[0];
@@ -222,12 +226,48 @@ export async function patchTask(id: string, scope: TaskScope, patch: TaskPatchIn
 }
 
 export async function deleteTask(id: string, scope: TaskScope) {
-  await db.delete(tasks).where(and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId)));
+  await db.transaction(async (tx) => {
+    const result = await tx.execute<{ id: string }>(sql`
+      WITH RECURSIVE subtree AS (
+        SELECT id FROM tasks WHERE id = ${id}::uuid AND workspace_id = ${scope.workspaceId}::uuid
+        UNION ALL
+        SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id = s.id
+        WHERE t.workspace_id = ${scope.workspaceId}::uuid
+      )
+      SELECT id FROM subtree
+    `);
+    const ids = result.rows.map((r) => r.id);
+    if (!ids.length) return;
+    // Soft-delete children in the same transaction as the parent so the task
+    // tree cannot leave visible orphans behind.
+    await tx.update(tasks)
+      .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
+      .where(and(inArray(tasks.id, ids), eq(tasks.workspaceId, scope.workspaceId)));
+  });
+}
+
+export async function restoreTask(id: string, scope: TaskScope) {
+  await db.transaction(async (tx) => {
+    const result = await tx.execute<{ id: string }>(sql`
+      WITH RECURSIVE subtree AS (
+        SELECT id FROM tasks WHERE id = ${id}::uuid AND workspace_id = ${scope.workspaceId}::uuid
+        UNION ALL
+        SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id = s.id
+        WHERE t.workspace_id = ${scope.workspaceId}::uuid
+      )
+      SELECT id FROM subtree
+    `);
+    const ids = result.rows.map((r) => r.id);
+    if (!ids.length) return;
+    await tx.update(tasks)
+      .set({ deletedAt: null, updatedAt: sql`now()` })
+      .where(and(inArray(tasks.id, ids), eq(tasks.workspaceId, scope.workspaceId)));
+  });
 }
 
 export async function completeTask(id: string, scope: TaskScope) {
   return db.transaction(async (tx) => {
-    const where = and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId));
+    const where = and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt));
     const [prev] = await tx.select().from(tasks).where(where).limit(1);
     const rows = await tx.update(tasks)
       .set({ status: 'done', progress: 100, completedAt: new Date(), updatedAt: new Date() })
@@ -246,7 +286,7 @@ export async function completeTask(id: string, scope: TaskScope) {
 export async function listTasks(scope: TaskScope, filter: {
   status?: string; projectId?: string; from?: string; to?: string; limit?: number
 }) {
-  const conditions = [eq(tasks.workspaceId, scope.workspaceId)];
+  const conditions = [eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt)];
   if (filter.status) conditions.push(eq(tasks.status, filter.status as never));
   if (filter.projectId) conditions.push(eq(tasks.projectId, filter.projectId));
   if (filter.from) conditions.push(gte(sql`COALESCE(${tasks.endDate}, ${tasks.startDate})`, new Date(filter.from)));
@@ -257,12 +297,15 @@ export async function listTasks(scope: TaskScope, filter: {
 }
 
 export async function getTask(id: string) {
-  const [row] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+  const [row] = await db.select().from(tasks).where(and(eq(tasks.id, id), isNull(tasks.deletedAt))).limit(1);
   return row ?? null;
 }
 
 export async function listProjects(scope: TaskScope) {
-  return db.select().from(projects).where(eq(projects.workspaceId, scope.workspaceId))
+  return db.select().from(projects).where(and(
+    eq(projects.workspaceId, scope.workspaceId),
+    isNull(projects.deletedAt)
+  ))
     .orderBy(projects.position, projects.name);
 }
 

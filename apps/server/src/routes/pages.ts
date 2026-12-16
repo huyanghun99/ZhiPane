@@ -1,6 +1,10 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { MAX_CONTENT_JSON_BYTES, CONTENT_TOO_LARGE_MESSAGE, contentJsonTooLarge } from '../services/page-limits';
 import { zValidator } from '@hono/zod-validator';
+import { taskCreateSchema } from '../services/task-write.service';
+import {
+  listTasksByPage, createTaskFromPage, TaskLinkError
+} from '../services/task-link.service';
 import { createPageSchema, updatePageSchema, restoreRevisionSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { canEditPage, canEditSpace, canViewPage, canViewSpace, canViewWorkspace } from '../services/permission.service';
@@ -68,7 +72,9 @@ pageRoutes.get('/deleted', async (c) => {
 pageRoutes.post('/deleted/:pageId/restore', async (c) => {
   const user = c.get('user');
   const pageId = c.req.param('pageId');
-  if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
+  const [row] = await db.select({ spaceId: pages.spaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
+  if (!row) return c.json({ error: 'Not found' }, 404);
+  if (!(await canEditSpace(user.id, row.spaceId))) return c.json({ error: 'Forbidden' }, 403);
   await restoreDeletedPage(pageId);
   return c.json({ ok: true });
 });
@@ -76,9 +82,44 @@ pageRoutes.post('/deleted/:pageId/restore', async (c) => {
 pageRoutes.post('/deleted/:pageId/purge', async (c) => {
   const user = c.get('user');
   const pageId = c.req.param('pageId');
-  if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
+  const [row] = await db.select({ spaceId: pages.spaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
+  if (!row) return c.json({ error: 'Not found' }, 404);
+  if (!(await canEditSpace(user.id, row.spaceId))) return c.json({ error: 'Forbidden' }, 403);
   await purgeDeletedPage(pageId);
   return c.json({ ok: true });
+});
+
+// -------------------------------------------------------- page ↔ task links
+const pageTaskInput = taskCreateSchema.omit({ workspaceId: true }).pick({
+  title: true, status: true, priority: true, projectId: true, dueDate: true
+});
+
+function taskLinkError(c: Context, err: unknown) {
+  if (err instanceof TaskLinkError) return c.json({ error: err.message }, err.status);
+  throw err;
+}
+
+pageRoutes.get('/:pageId/tasks', async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  const [page] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
+  if (!page) return c.json({ error: 'Not found' }, 404);
+  if (!(await canViewWorkspace(user.id, page.workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  try {
+    return c.json({ tasks: await listTasksByPage(page.workspaceId, pageId) });
+  } catch (err) { return taskLinkError(c, err); }
+});
+
+pageRoutes.post('/:pageId/tasks', zValidator('json', pageTaskInput), async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  const [page] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
+  if (!page) return c.json({ error: 'Not found' }, 404);
+  if (!(await canViewWorkspace(user.id, page.workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  try {
+    const task = await createTaskFromPage(page.workspaceId, pageId, c.req.valid('json'), user.id);
+    return c.json({ task }, 201);
+  } catch (err) { return taskLinkError(c, err); }
 });
 
 // Reversible archiving. `page_status` already has 'archived', but no write
@@ -240,6 +281,8 @@ pageRoutes.put('/:pageId', zValidator('json', updatePageSchema), async (c) => {
   const result = await updatePage(user, pageId, input);
   if (!result.ok) {
     if (result.reason === 'notfound') return c.json({ error: 'Not found' }, 404);
+    if (result.reason === 'forbidden') return c.json({ error: 'Forbidden' }, 403);
+    if (result.reason === 'bad_parent') return c.json({ error: '目标父页面不属于目标空间' }, 400);
     if (result.reason === 'conflict') {
       const cur = await getPageDetail(pageId);
       return c.json({ error: 'Version conflict', serverVersion: cur?.contentVersion }, 409);

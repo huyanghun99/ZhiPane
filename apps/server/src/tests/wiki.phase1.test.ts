@@ -237,7 +237,7 @@ describe('workspace deletion', () => {
     await cleanDb();
   });
 
-  it('deletes a workspace that owns more than one space', async () => {
+  it('soft-deletes a workspace that owns more than one space', async () => {
     const user = await makeUser();
     const ws = await makeWorkspace(user);
     await makeSpace(ws, user, 'first');
@@ -248,7 +248,10 @@ describe('workspace deletion', () => {
     const res = await app.request(`/api/workspaces/${ws.id}`, { method: 'DELETE', headers: { cookie } });
     expect(res.status).toBe(200);
 
-    const remaining = await db.execute(sql`SELECT count(*)::int AS count FROM workspaces WHERE id = ${ws.id}`);
-    expect((remaining.rows[0] as { count: number }).count).toBe(0);
+    const remaining = await db.execute(sql`
+      SELECT count(*)::int AS count FROM workspaces
+      WHERE id = ${ws.id} AND deleted_at IS NOT NULL
+    `);
+    expect((remaining.rows[0] as { count: number }).count).toBe(1);
   });
 });

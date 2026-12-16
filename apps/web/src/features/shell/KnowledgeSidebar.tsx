@@ -29,13 +29,14 @@ function flatten(tree: TreeNode[]): TreeNode[] {
 }
 
 export function KnowledgeSidebar({
-  workspace, space, spaces, route, selectedPageId,
+  workspace, space, spaces, workspaces, route, selectedPageId,
   onPickSpace, onSelectPage, onNavigate, onNewNote, onCreateSpace,
   collapsed, onToggleCollapsed
 }: {
   workspace: Workspace | null;
   space: Space | null;
   spaces: Space[];
+  workspaces: Workspace[];
   route: MainRoute;
   selectedPageId: string | null;
   onPickSpace: (s: Space) => void;
@@ -60,13 +61,15 @@ export function KnowledgeSidebar({
   const tree = treeData?.tree ?? [];
   const flat = useMemo(() => flatten(tree), [tree]);
 
-  // "待整理" badge count with adaptive polling (jargon-free label for the inbox).
-  const { data: inboxData } = useQuery<{ inbox: unknown[] }>({
-    queryKey: ['inbox', space?.id], enabled: !!space,
-    queryFn: () => api(`/api/llm-wiki/inbox?spaceId=${space!.id}`),
+  // Badge = unresolved items needing user judgement, not every queued source.
+  const { data: wikiStats } = useQuery<{
+    queued_sources: number; processing_sources: number; failed_sources: number; needs_review_count: number;
+  }>({
+    queryKey: ['wiki-stats', space?.id], enabled: !!space,
+    queryFn: () => api(`/api/llm-wiki/stats?spaceId=${space!.id}`),
     refetchInterval: useAdaptivePolling({ enabled: !!space, hasActivity: false })
   });
-  const inboxCount = inboxData?.inbox?.length ?? 0;
+  const needsReviewCount = wikiStats?.needs_review_count ?? 0;
 
   const favPages = useMemo(() => flat.filter((n) => favorites.has(n.id)).slice(0, 8), [flat, favorites]);
 
@@ -98,7 +101,7 @@ export function KnowledgeSidebar({
     if (next && next !== cur.name) renameSp.mutate({ id: cur.id, name: next });
   };
   const askDeleteSp = async (s: Space) => {
-    const ok = await dialog.confirm({ title: `删除空间「${s.name}」？`, message: '其中所有笔记都会被删除，此操作不可撤销。', confirmText: '删除', danger: true });
+    const ok = await dialog.confirm({ title: `删除空间「${s.name}」？`, message: '其中所有笔记都会被删除，删除后可在回收站恢复。', confirmText: '删除', danger: true });
     if (ok) deleteSp.mutate(s.id);
   };
   const exportSpace = async (s: Space) => {
@@ -187,19 +190,23 @@ export function KnowledgeSidebar({
       .catch((e: Error) => toast.error(`移动失败：${e.message}`));
   }, [space, findNode, movePage, qc, toast]);
 
-  const onMoveTarget = useCallback((parentPageId: string | null) => {
-    if (!moveTarget || !space) return;
+  const onMoveTarget = useCallback((parentPageId: string | null, targetSpaceId: string) => {
+    if (!moveTarget) return;
     // Append to the end of the target parent's list.
-    movePage(moveTarget.id, { parentPageId, position: 1e9 })
-      .then(() => qc.invalidateQueries({ queryKey: ['page-tree', space.id] }))
-      .then(() => toast.success('已移动'))
+    movePage(moveTarget.id, { parentPageId, position: 1e9, spaceId: targetSpaceId })
+      .then(async () => {
+        await qc.invalidateQueries({ queryKey: ['page-tree', space?.id] });
+        await qc.invalidateQueries({ queryKey: ['page-tree', targetSpaceId] });
+        await qc.invalidateQueries({ queryKey: ['spaces', targetSpaceId] });
+        toast.success(targetSpaceId === space?.id ? '已移动' : '已移动到其他空间');
+      })
       .catch((e: Error) => toast.error(`移动失败：${e.message}`))
       .finally(() => setMoveTarget(null));
-  }, [moveTarget, space, movePage, qc, toast]);
+  }, [moveTarget, space?.id, movePage, qc, toast]);
 
   const HOME_NAV = { key: 'home' as MainRoute, label: '首页', icon: <Home size={16} /> };
   const TOOL_NAV = [
-    { key: 'organize' as MainRoute, label: '智能整理', icon: <Wand2 size={16} />, badge: inboxCount },
+    { key: 'organize' as MainRoute, label: '智能整理', icon: <Wand2 size={16} />, badge: needsReviewCount },
     { key: 'ask' as MainRoute, label: '知识问答', icon: <Brain size={16} /> },
     { key: 'map' as MainRoute, label: '关系图', icon: <LayoutGrid size={16} /> }
   ];
@@ -242,9 +249,9 @@ export function KnowledgeSidebar({
               </div>
             )}
 
-            {/* Spaces — single compact list, "+" creates a domain in one click.
+            {/* Spaces — single compact list, "+" creates a space in one click.
                 Counts sit on the section head / active row instead of a separate
-                "领域 (n)" group header (no per-space page-count API exists). */}
+                "空间 (n)" group header (no per-space page-count API exists). */}
             <div className="sb-section">
               <div className="sb-section-head">
                 <span><LayoutGrid size={13} /> 空间 <em>{spaces.length}</em></span>
@@ -316,6 +323,7 @@ export function KnowledgeSidebar({
         <MovePageDialog
           page={moveTarget}
           tree={tree}
+          workspaces={workspaces}
           onClose={() => setMoveTarget(null)}
           onMove={onMoveTarget}
         />

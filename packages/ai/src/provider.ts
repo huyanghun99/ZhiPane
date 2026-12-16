@@ -46,6 +46,43 @@ export function deterministicVector(text: string, dimension: number = DEFAULT_EM
   return out.map((n) => Number((n / norm).toFixed(6)));
 }
 
+const GENERIC_TITLES = new Set([
+  '未命名页面', '未命名', '无标题', '新笔记', '页面', '知识主题',
+  'untitled', 'document', 'doc', 'demo', 'test', 'note'
+]);
+
+function isGenericTitle(title: string): boolean {
+  const t = title.trim().toLocaleLowerCase();
+  if (!t || GENERIC_TITLES.has(t)) return true;
+  return /^(p?\d+|note\s*\d+|page\s*\d+)$/i.test(t);
+}
+
+/** Pick the effective H1/facet label instead of blindly trusting a page title. */
+export function mockTopicTitle(pageTitle: string, prompt: string): string {
+  const cleanPage = pageTitle.trim().replace(/\s*[（(][^）)]*[）)]\s*$/g, '').trim();
+  const facets = [...prompt.matchAll(/^\d+\.\s*\[Facet\]\s*(.+)$/gm)]
+    .map((m) => m[1].trim())
+    .filter((label) => label.length >= 2 && !isGenericTitle(label));
+  // Page-map always emits an "未命名页面" fallback section; ignore it.
+  const h1 = facets[0];
+  if (h1) return h1.slice(0, 80);
+  if (isGenericTitle(cleanPage)) return '知识主题';
+  return cleanPage.slice(0, 80);
+}
+
+/** Stable key-point title from a claim, ignoring trailing wording variants. */
+export function mockKeyPointTitle(claimText: string, evidenceText: string): string {
+  const raw = evidenceText.match(/^#{1,6}\s+(.+)$/m)?.[1] ?? claimText;
+  const clean = raw.trim().replace(/^#{1,6}\s+/, '').trim();
+  const first = clean.split(/[。！？.!?]/)[0].trim();
+  const subject = first
+    .split(/\s+(?:—|-|–|is\b|are\b|was\b|were\b)|[：:，,]/i)[0]
+    .split(/\s*(?:是|指|为)/)[0]
+    .trim()
+    .replace(/^(\S+)\s+\1\b/i, '$1');
+  return (subject || first).slice(0, 60) || '证据要点';
+}
+
 /**
  * Mock provider used by tests and local development.
  * All AI-related automated tests MUST use this provider
@@ -76,15 +113,13 @@ export class MockAiProvider implements AiProvider {
     // evidence (multi-chunk, multi-claim) to create a formal Topic.
     if (promptVersion === 'topic-extraction-v1') {
       const titleLine = last.match(/页面标题：(.+)/);
-      let pageTitle = titleLine ? titleLine[1].trim() : '知识主题';
-      // P0-7: strip common copy/import suffixes so a re-import of the same
-      // article produces the same candidate title and matches the existing
-      // Topic's normalized title (idempotency).
-      pageTitle = pageTitle.replace(/\s*[（(][^）)]*[）)]\s*$/g, '').trim();
-      // Return the page title as the single core candidate topic.
+      const pageTitle = titleLine ? titleLine[1].trim() : '知识主题';
+      const topicTitle = mockTopicTitle(pageTitle, last);
+      // A generic page title (P1 / 未命名) must not become the topic name; use
+      // the effective H1/facet so synonym clustering can still recognise it.
       return JSON.stringify({
         topics: [
-          { title: pageTitle.slice(0, 80), summary: `围绕「${pageTitle}」的核心知识概念，综合多个章节的证据形成可审阅的主题。` }
+          { title: topicTitle.slice(0, 80), summary: `围绕「${topicTitle}」的核心知识概念，综合多个章节的证据形成可审阅的主题。` }
         ]
       });
     }
@@ -181,7 +216,10 @@ export class MockAiProvider implements AiProvider {
         // excerpt and keyPoint content stay grounded in the source (avoids
         // off_topic_drift and citation_not_supporting in P0-5 quality gate).
         const evSnippet = b[3].replace(/\[CID:[^\]]+\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-        return { claimId, chunkId, title: claimText.slice(0, 60), content: claimText, excerpt: evSnippet };
+        // Key-point titles must be stable concept labels, not the whole claim
+        // sentence; refresh diffs compare normalized titles.
+        const keyPointTitle = mockKeyPointTitle(claimText, b[3]);
+        return { claimId, chunkId, title: keyPointTitle, content: claimText, excerpt: evSnippet };
       });
       return JSON.stringify({
         schemaVersion: 'topic-synthesis-v1',
@@ -193,7 +231,7 @@ export class MockAiProvider implements AiProvider {
         keyPoints: citations.map((c, i) => ({
           id: `mock-ce-${i + 1}`,
           title: c.title,
-          content: `围绕「${c.title.slice(0, 20)}」这一要点，资料提供了可追溯的证据链，综合后形成独立分析结论（要点 ${i + 1}）。`,
+          content: `围绕「${c.title.slice(0, 20)}」这一要点，资料指出：${c.content}；综合后形成独立分析结论（要点 ${i + 1}）。`,
           citations: [{ chunkId: c.chunkId, claimId: c.claimId, excerpt: c.excerpt }]
         })),
         subtopics: [], conflicts: [], decisions: [], openQuestions: [], relatedTopicIds: [], generatedFromContentVersions: []

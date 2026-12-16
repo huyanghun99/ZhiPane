@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { createTopicSchema, updateTopicSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
@@ -34,6 +34,27 @@ llmWikiRoutes.get('/knowledge-metrics', async (c) => {
   const spaceId = c.req.query('spaceId');
   if (!spaceId || !(await canViewSpace(user.id, spaceId))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ metrics: getKnowledgeMetrics().filter((item) => !item.pageId || item.pageId) });
+});
+
+// Lightweight counters for Home / sidebar badges. The old inbox list was
+// being used as a "needs review" count, which overstated pending work.
+llmWikiRoutes.get('/stats', async (c) => {
+  const user = c.get('user');
+  const spaceId = c.req.query('spaceId');
+  if (!spaceId) return c.json({ error: 'spaceId is required' }, 400);
+  if (!(await canViewSpace(user.id, spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  const count = async (fragment: SQL) => {
+    const r = await db.execute<any>(sql`SELECT count(*)::int AS n FROM (${fragment}) x`);
+    return Number(r.rows[0]?.n ?? 0);
+  };
+  const [queued, processing, failed, review] = await Promise.all([
+    count(sql`SELECT 1 FROM pages WHERE space_id = ${spaceId}::uuid AND status = 'normal' AND llm_process_status = 'pending'`),
+    count(sql`SELECT 1 FROM pages WHERE space_id = ${spaceId}::uuid AND status = 'normal' AND llm_process_status = 'processing'`),
+    count(sql`SELECT 1 FROM pages WHERE space_id = ${spaceId}::uuid AND status = 'normal' AND llm_process_status = 'failed'`),
+    count(sql`SELECT 1 FROM llm_suggestions WHERE space_id = ${spaceId}::uuid AND status = 'pending'
+      AND (type LIKE '%review%' OR type LIKE '%conflict%' OR type LIKE '%disambig%')`)
+  ]);
+  return c.json({ queued_sources: queued, processing_sources: processing, failed_sources: failed, needs_review_count: review });
 });
 
 llmWikiRoutes.get('/inbox', async (c) => {

@@ -94,7 +94,9 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const qc = useQueryClient();
   const toast = useToast();
   const dialog = useDialog();
-  const [tab, setTab] = useState<'inbox' | 'suggestions' | 'topics' | 'graph'>('inbox');
+  // Knowledge work starts from the readable topic index; the inbox is a
+  // processing queue, not the front door of the Wiki.
+  const [tab, setTab] = useState<'inbox' | 'suggestions' | 'topics' | 'graph'>('topics');
   // Phase B3.2: Topic list dimension filters (lifecycle + source).
   const [topicLifecycle, setTopicLifecycle] = useState<'active' | 'archived'>('active');
   const [topicSource, setTopicSource] = useState<'all' | 'ai' | 'user'>('all');
@@ -135,7 +137,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
     return topics.filter((t) => t.source !== 'ai_generated');
   }, [topics, topicSource]);
 
-  // 领域视图：把平铺主题按 WorkBuddy 标注的领域折叠展示。
+  // 主题分类视图：把平铺主题按 WorkBuddy 标注的主题分类折叠展示。
   const groupedTopics = useMemo(() => {
     if (!groupByDomain || domains.length === 0) return null;
     const groups = domains
@@ -151,7 +153,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
     const assigned = new Set(groups.flatMap((g) => g.items.map((t) => t.id)));
     const loose = visibleTopics.filter((t) => !assigned.has(t.id));
     if (loose.length > 0) groups.push({
-      domain: { id: '__loose__', name: '未归领域', slug: 'loose', summary: '', topicIds: [], source: 'fallback', confidence: 0 },
+      domain: { id: '__loose__', name: '未分类主题', slug: 'loose', summary: '', topicIds: [], source: 'fallback', confidence: 0 },
       items: loose
     });
     return groups;
@@ -539,7 +541,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
                 <button className={topicLifecycle === 'active' ? 'on' : ''} onClick={() => setTopicLifecycle('active')}>活跃</button>
                 <button className={topicLifecycle === 'archived' ? 'on' : ''} onClick={() => setTopicLifecycle('archived')}>已归档</button>
               </div>
-              <button className={`ghost sm${groupByDomain ? ' active' : ''}`} onClick={() => setGroupByDomain((v) => !v)} title="按领域分组">按领域</button>
+              <button className={`ghost sm${groupByDomain ? ' active' : ''}`} onClick={() => setGroupByDomain((v) => !v)} title="按主题分类分组">按主题分类</button>
               <select value={topicSource} onChange={(e) => setTopicSource(e.target.value as 'all' | 'ai' | 'user')} title="来源">
                 <option value="all">全部来源</option>
                 <option value="ai">AI 生成</option>

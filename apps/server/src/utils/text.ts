@@ -102,12 +102,57 @@ export function tokenizeChineseFriendly(input: string): string {
   return [...new Set(tokens)].join(' ');
 }
 
+/** Keep in sync with apps/web/src/editor/htmlText.ts. */
+export const HTML_BLOCK_MAX_BYTES = 1 * 1024 * 1024;
+
+export function htmlBlockBytes(html: string): number {
+  return Buffer.byteLength(html ?? '', 'utf8');
+}
+
+export function stripHtmlTags(html: string): string {
+  return html
+    .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function deriveHtmlTitle(html: string): string {
+  const title = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html)?.[1];
+  if (title) return stripHtmlTags(title).slice(0, 500);
+  const heading = /<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]\s*>/i.exec(html)?.[1];
+  return heading ? stripHtmlTags(heading).slice(0, 500) : '';
+}
+
+/** Reject oversized HTML previews coming from raw contentJson / Markdown. */
+export function assertHtmlBlockSizes(content: unknown): void {
+  function visit(node: unknown) {
+    if (!node || typeof node !== 'object') return;
+    const n = node as { type?: unknown; attrs?: unknown; content?: unknown };
+    if (n.type === 'htmlBlock' && n.attrs && typeof n.attrs === 'object') {
+      const html = (n.attrs as { html?: unknown }).html;
+      if (typeof html === 'string' && htmlBlockBytes(html) > HTML_BLOCK_MAX_BYTES) {
+        throw new Error(`HTML 预览块超过 1MB 单块上限（${htmlBlockBytes(html)} bytes）`);
+      }
+    }
+    if (Array.isArray(n.content)) n.content.forEach(visit);
+  }
+  visit(content);
+}
+
 export function extractTextFromProseMirrorJson(content: unknown): string {
   const chunks: string[] = [];
   function visit(node: any) {
     if (!node || typeof node !== 'object') return;
     if (typeof node.text === 'string') chunks.push(node.text);
     if (node.attrs?.text) chunks.push(String(node.attrs.text));
+    if (node.type === 'htmlBlock' && node.attrs) {
+      const title = String(node.attrs.title ?? '');
+      const text = stripHtmlTags(String(node.attrs.html ?? ''));
+      if (title) chunks.push(title);
+      if (text) chunks.push(text);
+    }
     if (Array.isArray(node.content)) node.content.forEach(visit);
   }
   visit(content);

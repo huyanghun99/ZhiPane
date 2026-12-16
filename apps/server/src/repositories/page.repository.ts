@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pageRevisions, pages, spaces } from '@zhipane/db';
 import { sanitizeProseMirrorDoc } from '../utils/text';
@@ -48,17 +48,28 @@ const LIGHT_COLUMNS = {
 } as const;
 
 export async function getSpaceById(spaceId: string, exec: Executor = db) {
-  const [sp] = await exec.select().from(spaces).where(eq(spaces.id, spaceId)).limit(1);
+  const [sp] = await exec.select().from(spaces).where(and(
+    eq(spaces.id, spaceId),
+    isNull(spaces.deletedAt)
+  )).limit(1);
   return sp ?? null;
 }
 
 export async function getPageById(id: string, exec: Executor = db) {
-  const [p] = await exec.select().from(pages).where(eq(pages.id, id)).limit(1);
+  const [p] = await exec.select().from(pages).where(and(
+    eq(pages.id, id),
+    isNull(pages.deletedAt),
+    sql`${pages.status} <> 'deleted'`
+  )).limit(1);
   return p ?? null;
 }
 
 export async function getPageDetail(id: string, exec: Executor = db) {
-  const [p] = await exec.select().from(pages).where(eq(pages.id, id)).limit(1);
+  const [p] = await exec.select().from(pages).where(and(
+    eq(pages.id, id),
+    isNull(pages.deletedAt),
+    sql`${pages.status} <> 'deleted'`
+  )).limit(1);
   if (!p) return null;
   // Defensive: legacy imported docs may contain empty text nodes that break
   // ProseMirror on the client. Sanitise at the single read boundary.
@@ -70,7 +81,7 @@ export async function listPagesLight(spaceId: string, exec: Executor = db): Prom
   const rows = await exec
     .select(LIGHT_COLUMNS)
     .from(pages)
-    .where(and(eq(pages.spaceId, spaceId), eq(pages.status, 'normal')))
+    .where(and(eq(pages.spaceId, spaceId), eq(pages.status, 'normal'), isNull(pages.deletedAt)))
     // Stable sibling order: updatedAt shifts on every edit and would reorder
     // pages; only an explicit drag (position) may change the order.
     .orderBy(pages.position, pages.createdAt);
@@ -88,7 +99,7 @@ export async function listDeletedPages(workspaceId: string, userId: string) {
     FROM pages p
     JOIN spaces s ON s.id = p.space_id
     JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ${userId}
-    WHERE p.workspace_id = ${workspaceId}::uuid AND p.status = 'deleted'
+    WHERE p.workspace_id = ${workspaceId}::uuid AND p.status = 'deleted' AND p.deleted_at IS NOT NULL
     ORDER BY p.updated_at DESC
   `);
   return rows.rows;
@@ -128,7 +139,11 @@ export async function collectAncestorIds(rootId: string, exec: Executor = db): P
 
 export async function setPageStatus(ids: string[], status: string, exec: Executor = db) {
   if (ids.length === 0) return;
-  await exec.update(pages).set({ status, updatedAt: sql`now()` }).where(inArray(pages.id, ids));
+  await exec.update(pages).set({
+    status,
+    deletedAt: status === 'deleted' ? sql`now()` : null,
+    updatedAt: sql`now()`
+  }).where(inArray(pages.id, ids));
 }
 
 export async function purgePages(ids: string[], exec: Executor = db) {
