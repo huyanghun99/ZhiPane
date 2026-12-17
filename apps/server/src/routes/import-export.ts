@@ -9,6 +9,7 @@ import { canViewPage, canViewSpace, canEditSpace } from '../services/permission.
 import { enqueueJob } from '../services/job-runner';
 import { assertHtmlBlockSizes, extractTextFromProseMirrorJson, tokenizeChineseFriendly } from '../utils/text';
 import { markdownToProseMirror } from '../utils/markdown';
+import { projectPagesForReadonly } from '../services/task-source-projection.service';
 
 export const importExportRoutes = new Hono<AppEnv>();
 importExportRoutes.use('*', authMiddleware);
@@ -31,6 +32,25 @@ function tableRowMarkdown(row: any): string {
   return `| ${(row?.content ?? []).map((cell: unknown) => nodeToMarkdown(cell).replace(/\|/g, '\\|')).join(' | ')} |`;
 }
 
+/** Serialize nested task lists as real Markdown checkboxes, one todo per line. */
+function taskListMarkdown(list: any, indent = ''): string[] {
+  const lines: string[] = [];
+  for (const item of (list?.content ?? []) as any[]) {
+    if (item?.type !== 'taskItem') continue;
+    const inline: string[] = [];
+    const nested: any[] = [];
+    for (const child of (item.content ?? []) as any[]) {
+      if (child?.type === 'taskList') nested.push(child);
+      else inline.push(nodeToMarkdown(child));
+    }
+    const label = inline.join(' ').replace(/\s+/g, ' ').trim();
+    const checked = item.attrs?.checked === true;
+    lines.push(`${indent}- [${checked ? 'x' : ' '}] ${label}`.trimEnd());
+    for (const child of nested) lines.push(...taskListMarkdown(child, `${indent}  `));
+  }
+  return lines;
+}
+
 export function docToMarkdown(title: string, contentJson: unknown, textContent: string): string {
   const lines: string[] = [`# ${title}`, ''];
   if (contentJson && typeof contentJson === 'object' && 'content' in (contentJson as Record<string, unknown>)) {
@@ -45,6 +65,8 @@ export function docToMarkdown(title: string, contentJson: unknown, textContent: 
         lines.push(`<!-- ${title} -->`, '```html', source, '```', '');
       } else if (block.type === 'codeBlock') {
         lines.push('```', (block.content ?? []).map((n) => n.text ?? '').join(''), '```', '');
+      } else if (block.type === 'taskList') {
+        lines.push(...taskListMarkdown(block), '');
       } else if (block.type === 'table') {
         const rows = (block as unknown as { content?: unknown[] }).content ?? [];
         if (rows.length) {
@@ -71,7 +93,15 @@ importExportRoutes.post('/export/page/:pageId', async (c) => {
   if (!(await canViewPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
   const [page] = await db.select().from(pages).where(eq(pages.id, pageId)).limit(1);
   if (!page) return c.json({ error: 'Not found' }, 404);
-  return c.json({ format: 'markdown', title: page.title, markdown: docToMarkdown(page.title, page.contentJson, page.textContent), pageId: page.id });
+  const [projected] = await projectPagesForReadonly([{
+    id: page.id, title: page.title, contentJson: page.contentJson
+  }]);
+  return c.json({
+    format: 'markdown',
+    title: page.title,
+    markdown: docToMarkdown(page.title, projected.contentJson, page.textContent),
+    pageId: page.id
+  });
 });
 
 importExportRoutes.post('/export/space/:spaceId', async (c) => {
@@ -79,9 +109,15 @@ importExportRoutes.post('/export/space/:spaceId', async (c) => {
   const spaceId = c.req.param('spaceId');
   if (!(await canViewSpace(user.id, spaceId))) return c.json({ error: 'Forbidden' }, 403);
   const rows = await db.execute(sql`SELECT id, title, content_json, text_content FROM pages WHERE space_id = ${spaceId} AND status = 'normal' ORDER BY created_at ASC`);
+  const pageRows = rows.rows as Array<{ id: string; title: string; content_json: unknown; text_content: string }>;
+  // One batched projection for the whole space: no per-node task queries.
+  const projected = await projectPagesForReadonly(pageRows.map((row) => ({
+    id: row.id, title: row.title, contentJson: row.content_json
+  })));
+  const bodies = new Map(projected.map((p) => [p.id, p.contentJson]));
   const sections: string[] = [];
-  for (const row of rows.rows as Array<{ id: string; title: string; content_json: unknown; text_content: string }>) {
-    sections.push(docToMarkdown(row.title, row.content_json, row.text_content));
+  for (const row of pageRows) {
+    sections.push(docToMarkdown(row.title, bodies.get(row.id) ?? row.content_json, row.text_content));
     sections.push('---', '');
   }
   return c.json({ format: 'markdown', spaceId, markdown: sections.join('\n') });

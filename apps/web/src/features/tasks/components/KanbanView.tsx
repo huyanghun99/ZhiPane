@@ -12,9 +12,8 @@ interface KanbanViewProps {
   selectedTaskId?: string | null;
 }
 
-// `today` is a ZhiPane addition to ZenithFlow's column set.
+// Keep every GTD column; low-signal ones (including cancelled) start collapsed.
 const COLUMNS: { id: TaskStatus; label: string }[] = GTD_COLUMNS
-  .filter((c) => c.key !== 'cancelled')
   .map((c) => ({ id: c.key, label: c.label }));
 
 const STORAGE_KEY = 'zhipane:kanban:collapsed';
@@ -30,7 +29,7 @@ export function KanbanView({
     } catch {
       /* corrupt value -> fall back to defaults */
     }
-    return new Set<TaskStatus>(['waiting', 'someday', 'done']);
+    return new Set<TaskStatus>(['waiting', 'someday', 'done', 'cancelled']);
   });
 
   useEffect(() => {

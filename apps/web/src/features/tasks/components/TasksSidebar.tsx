@@ -1,39 +1,23 @@
 import { useState } from 'react';
 import {
-  Inbox, Layers, Archive, Calendar as CalendarIcon, Zap, Flame,
-  FolderPlus, Trash2, Edit2, Plus
+  Archive, FolderPlus, Trash2, Edit2, Plus, Inbox, Zap, CalendarPlus, ListFilter
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { TaskCard } from './TaskCard';
 import { ProjectModal } from './ProjectModal';
-import { GTD_COLUMNS, type Task, type TaskStatus, type Project } from '../api';
+import { type Task, type Project } from '../api';
+import type { CandidateBucket, TaskWorkbenchState } from '../taskWorkbenchState';
+import { selectCandidates } from '../taskSelectors';
 
-/** Either a GTD status bucket or a `p_<projectId>` selection. */
-export type TaskFilter = TaskStatus | 'all' | `p_${string}`;
-
-/**
- * Single definition of "today" used by the red-dot count and the task list, so
- * the rail never disagrees with itself about what the bucket contains.
- */
-export function isTodayTask(t: Task): boolean {
-  if (t.status === 'done' || t.status === 'cancelled') return false;
-  if (t.status === 'today') return true;
-  const today = new Date();
-  const todayKey = today.toDateString();
-  if (t.startDate && new Date(t.startDate).toDateString() === todayKey) return true;
-  if (t.dueDate) {
-    const endOfToday = new Date(today);
-    endOfToday.setHours(23, 59, 59, 999);
-    return new Date(t.dueDate).getTime() <= endOfToday.getTime();
-  }
-  return false;
-}
+/** @deprecated Import from `../taskSelectors` instead. */
+export { isTodayTask } from '../taskSelectors';
 
 interface TasksSidebarProps {
   tasks: Task[];
   projects: Project[];
-  filter: TaskFilter;
-  onFilterChange: (f: TaskFilter) => void;
+  state: TaskWorkbenchState;
+  onProjectChange: (projectId: string | null) => void;
+  onCandidateBucketChange: (bucket: CandidateBucket) => void;
   onAddTask: (title: string) => void;
   onSelectTask: (task: Task) => void;
   onToggleStatus: (task: Task) => void;
@@ -43,17 +27,16 @@ interface TasksSidebarProps {
   selectedTaskId?: string | null;
 }
 
-const STATUS_ICONS: Partial<Record<TaskStatus, LucideIcon>> = {
-  inbox: Inbox, today: Flame, next: Zap, scheduled: CalendarIcon,
-  waiting: Layers, someday: Archive
-};
-const NAV: { icon: LucideIcon; label: string; value: TaskStatus }[] = GTD_COLUMNS
-  .filter((c) => c.key !== 'done' && c.key !== 'cancelled')
-  .map((c) => ({ icon: STATUS_ICONS[c.key] ?? Inbox, label: c.label, value: c.key }));
+const BUCKETS: { key: CandidateBucket; label: string; icon: LucideIcon }[] = [
+  { key: 'all', label: '全部', icon: ListFilter },
+  { key: 'inbox', label: '收件箱', icon: Inbox },
+  { key: 'next', label: '下一步', icon: Zap },
+  { key: 'today', label: '今日计划', icon: CalendarPlus }
+];
 
 export function TasksSidebar({
-  tasks, projects, filter, onFilterChange, onAddTask, onSelectTask, onToggleStatus,
-  onAddProject, onUpdateProject, onDeleteProject, selectedTaskId
+  tasks, projects, state, onProjectChange, onCandidateBucketChange, onAddTask,
+  onSelectTask, onToggleStatus, onAddProject, onUpdateProject, onDeleteProject, selectedTaskId
 }: TasksSidebarProps) {
   const [quickTitle, setQuickTitle] = useState('');
   const [showArchived, setShowArchived] = useState(false);
@@ -63,19 +46,11 @@ export function TasksSidebar({
   const activeProjects = projects.filter((p) => !p.archived);
   const archivedProjects = projects.filter((p) => p.archived);
 
-  const filtered = tasks.filter((t) => {
-    if (filter.startsWith('p_')) {
-      return t.projectId === filter.slice(2) && t.status !== 'done' && t.status !== 'cancelled';
-    }
-    if (filter === 'all') return t.status !== 'done' && t.status !== 'cancelled';
-    if (filter === 'today') return isTodayTask(t);
-    return t.status === filter;
-  });
-
-  const listTitle =
-    typeof filter === 'string' && filter.startsWith('p_')
-      ? projects.find((p) => `p_${p.id}` === filter)?.name ?? '项目任务'
-      : NAV.find((n) => n.value === filter)?.label ?? '所有活动任务';
+  // Candidate pool is only meaningful in calendar mode.
+  const showCandidates = state.view === 'calendar';
+  const candidates = showCandidates
+    ? selectCandidates(tasks, state.projectId, state.candidateBucket)
+    : [];
 
   return (
     <aside className="tasks-sidebar">
@@ -106,21 +81,12 @@ export function TasksSidebar({
 
       <div className="ts-scroll">
         <nav className="ts-nav">
-          {NAV.map(({ icon: Icon, label, value }) => {
-            const count = value === 'today'
-              ? tasks.filter(isTodayTask).length
-              : tasks.filter((t) => t.status === value).length;
-            return (
-              <button
-                key={value}
-                className={`ts-nav-item${filter === value ? ' is-active' : ''}`}
-                onClick={() => onFilterChange(value)}
-              >
-                <span className="ts-nav-label"><Icon size={16} /> {label}</span>
-                {count > 0 && <span className="ts-nav-count">{count}</span>}
-              </button>
-            );
-          })}
+          <button
+            className={`ts-nav-item${state.projectId === null ? ' is-active' : ''}`}
+            onClick={() => onProjectChange(null)}
+          >
+            <span className="ts-nav-label">全部任务</span>
+          </button>
         </nav>
 
         <div className="ts-projects">
@@ -138,8 +104,8 @@ export function TasksSidebar({
           {activeProjects.map((p) => (
             <div
               key={p.id}
-              className={`ts-project${filter === `p_${p.id}` ? ' is-active' : ''}`}
-              onClick={() => onFilterChange(`p_${p.id}`)}
+              className={`ts-project${state.projectId === p.id ? ' is-active' : ''}`}
+              onClick={() => onProjectChange(p.id)}
             >
               <span className="ts-project-name">
                 <span className="ts-project-dot" style={{ background: p.color }} />
@@ -190,29 +156,52 @@ export function TasksSidebar({
             </div>
           ))}
         </div>
+
+        {showCandidates && (
+          <div className="ts-candidates">
+            <div className="ts-candidates-head">
+              <span>待排期</span>
+              <button
+                className="icon-btn"
+                title="清除候选筛选"
+                onClick={() => onCandidateBucketChange('all')}
+              >
+                <ListFilter size={14} />
+              </button>
+            </div>
+            <div className="ts-buckets">
+              {BUCKETS.map(({ key, label, icon: Icon }) => (
+                <button
+                  key={key}
+                  className={`ts-bucket${state.candidateBucket === key ? ' is-active' : ''}`}
+                  onClick={() => onCandidateBucketChange(key)}
+                >
+                  <Icon size={12} /> {label}
+                </button>
+              ))}
+            </div>
+            <div className="ts-candidates-body">
+              {candidates.length === 0 && <div className="ts-list-empty">暂无待排期任务</div>}
+              {candidates.map((task) => {
+                const project = projects.find((p) => p.id === task.projectId);
+                return (
+                  <TaskCard
+                    key={task.id}
+                    task={task}
+                    projectColor={project?.color}
+                    projectName={project?.name}
+                    onSelect={onSelectTask}
+                    onToggleStatus={onToggleStatus}
+                    selected={selectedTaskId === task.id}
+                    compact
+                  />
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
-      <div className="ts-list">
-        <h3 className="ts-list-head">{listTitle}</h3>
-        <div className="ts-list-body">
-          {filtered.length === 0 && <div className="ts-list-empty">空空如也</div>}
-          {filtered.map((task) => {
-            const project = projects.find((p) => p.id === task.projectId);
-            return (
-              <TaskCard
-                key={task.id}
-                task={task}
-                projectColor={project?.color}
-                projectName={project?.name}
-                onSelect={onSelectTask}
-                onToggleStatus={onToggleStatus}
-                selected={selectedTaskId === task.id}
-                compact
-              />
-            );
-          })}
-        </div>
-      </div>
     </aside>
   );
 }

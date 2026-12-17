@@ -12,7 +12,7 @@ import { SkeletonList } from '../../components/Skeleton';
 import { EmptyState } from '../../components/EmptyState';
 import { urls } from '../../nav';
 import { listTasks, updateTask, linkTaskPage, createTask, type Task } from '../tasks/api';
-import { isSameDay } from '../tasks/dateUtils';
+import { isTodayTask } from '../tasks/taskSelectors';
 import type { MainRoute, PageDetail, RagSession, Space, TreeNode, Workspace } from '../../types';
 
 function flatten(tree: TreeNode[]): TreeNode[] {
@@ -76,12 +76,8 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
     queryFn: () => listTasks(workspace.id, {})
   });
   const todayTasks = useMemo(() => {
-    const now = Date.now();
-    const today = new Date(now);
-    const active = (taskData?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'cancelled');
-    return active.filter((t) => t.status === 'today'
-      || (t.dueDate && (new Date(t.dueDate).getTime() < now || isSameDay(t.dueDate, today)))
-      || (t.startDate && isSameDay(t.startDate, today)));
+    const now = new Date();
+    return (taskData?.tasks ?? []).filter((t) => isTodayTask(t, now));
   }, [taskData]);
   const overdueCount = todayTasks.filter((t) => t.dueDate && new Date(t.dueDate).getTime() < Date.now()).length;
 
@@ -277,7 +273,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
         )}
         <span className="home-status-sep">·</span>
         <button className="home-status-item" onClick={() => onNavigate('tasks')}>
-          <CheckSquare size={13} /> 今日 <b>{todayTasks.length}</b>
+          <CheckSquare size={13} /> 今日关注 <b>{todayTasks.length}</b>
         </button>
         {overdueCount > 0 && (
           <>
@@ -298,7 +294,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
       <div className="home-cols">
         <section className="home-card">
           <div className="home-card-head">
-            <span><CheckSquare size={15} /> 今日任务</span>
+            <span><CheckSquare size={15} /> 今日关注</span>
             <button className="link-btn" onClick={() => onNavigate('tasks')}>去处理 <ArrowRight size={13} /></button>
           </div>
           {todayTasks.length === 0 && (

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Archive, ChevronRight, Download, History, Maximize2, MoreHorizontal, PanelRight, Plus, Printer, Settings2, Share2, Star, Trash2, Upload
 } from 'lucide-react';
 import { LLM_STATUS_LABEL, useEditorStatus } from './editorStatus';
 import { SaveIndicator } from './SaveIndicator';
+import { SpacePicker } from './SpacePicker';
 import { urls } from '../../nav';
 import type { MainRoute, Space, TreeNode } from '../../types';
 
@@ -69,14 +70,14 @@ function childrenOf(tree: TreeNode[] | undefined, id: string): TreeNode[] {
  * "unstable buttons" the user reported. Left = breadcrumbs, right = the two
  * everyday actions (favourite / share) plus a "more" menu for everything else.
  */
-export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwitchSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth, showRightPanel, rightOpen, onToggleRight, rightToggleRef }: {
+export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onPickSpace, onCreateSpace, onCreateNote, onOpenKbSettings, fullWidth, onToggleFullWidth, showRightPanel, rightOpen, onToggleRight, rightToggleRef }: {
   space: Space | null;
   spaces: Space[];
   route: MainRoute;
   pageId: string | null;
   pageTitle?: string | null;
   tree?: TreeNode[];
-  onSwitchSpace?: (spId: string) => void;
+  onPickSpace?: (space: Space) => void;
   onCreateSpace?: () => void;
   onCreateNote?: (parentPageId?: string | null) => void;
   onOpenKbSettings?: () => void;
@@ -99,12 +100,15 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
     setPopPos({ top: rect.bottom + 4, left: Math.min(rect.left, window.innerWidth - 196) });
   };
   const moreRef = useRef<HTMLDivElement | null>(null);
+  // Stable identity: SpacePicker's open effects depend on this callback.
+  const onSpacePickerOpenChange = useCallback((v: boolean) => setOpenCrumb(v ? 'spaces' : null), []);
 
   useEffect(() => {
     if (!openCrumb && !moreOpen) return;
     const onClick = (e: MouseEvent) => {
       const t = e.target as HTMLElement;
-      if (!t.closest('.crumb-host')) setOpenCrumb(null);
+      // The space picker is portalled; its own outside-click handling owns it.
+      if (!t.closest('.crumb-host, .space-picker, .space-pop, .space-action-pop')) setOpenCrumb(null);
       if (moreRef.current && !moreRef.current.contains(t)) setMoreOpen(false);
     };
     window.addEventListener('mousedown', onClick);
@@ -214,33 +218,20 @@ export function KbToolbar({ space, spaces, route, pageId, pageTitle, tree, onSwi
         <div className="crumbs">
           {space && (
             <>
-              <span className={`crumb-host crumb-root${openCrumb === 'spaces' ? ' open' : ''}`}>
-                <button
-                  className={`crumb-arrow${openCrumb === 'spaces' ? ' open' : ''}`}
-                  title="切换空间"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => { placePop(e); setOpenCrumb(openCrumb === 'spaces' ? null : 'spaces'); }}
-                ><ChevronRight size={12} /></button>
-                {openCrumb === 'spaces' && (
-                  <div className="crumb-pop" style={popPos}>
-                    <div className="crumb-pop-head">切换空间</div>
-                    {spaces.map((sp) => (
-                      <button
-                        key={sp.id}
-                        className={`crumb-pop-item${sp.id === space.id ? ' active' : ''}`}
-                        onClick={() => { setOpenCrumb(null); onSwitchSpace?.(sp.id); }}
-                      >{sp.name}</button>
-                    ))}
-                    <div className="crumb-pop-sep" />
-                    <button className="crumb-pop-item" onClick={() => { setOpenCrumb(null); onCreateSpace?.(); }}>
-                      <Plus size={13} /> 新建空间
-                    </button>
-                    <button className="crumb-pop-item" onClick={() => { setOpenCrumb(null); onOpenKbSettings?.(); }}>
-                      <Settings2 size={13} /> 知识库设置
-                    </button>
-                  </div>
+              <SpacePicker
+                spaces={spaces}
+                current={space}
+                variant="compact"
+                open={openCrumb === 'spaces'}
+                onOpenChange={onSpacePickerOpenChange}
+                onPick={(s) => { setOpenCrumb(null); onPickSpace?.(s); }}
+                onCreate={() => { setOpenCrumb(null); onCreateSpace?.(); }}
+                extra={(
+                  <button className="space-pop-item" onClick={() => { setOpenCrumb(null); onOpenKbSettings?.(); }}>
+                    <Settings2 size={13} /> 知识库设置
+                  </button>
                 )}
-              </span>
+              />
               {renderCrumb({
                 key: `space:${space.id}`,
                 label: space.name,

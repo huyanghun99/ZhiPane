@@ -36,6 +36,7 @@ export async function listLinksByTask(workspaceId: string, taskId: string) {
       title: pages.title,
       spaceId: pages.spaceId,
       relationType: taskPageLinks.relationType,
+      sourceBlockId: taskPageLinks.sourceBlockId,
       updatedAt: pages.updatedAt
     })
     .from(taskPageLinks)
@@ -61,14 +62,18 @@ export async function listTasksByPage(workspaceId: string, pageId: string) {
       priority: tasks.priority,
       dueDate: tasks.dueDate,
       projectId: tasks.projectId,
-      relationType: taskPageLinks.relationType
+      relationType: taskPageLinks.relationType,
+      sourceBlockId: taskPageLinks.sourceBlockId,
+      // Anchored source links keep a tombstone row so the note can say
+      // "task deleted"; legacy links still hide deleted tasks entirely.
+      taskDeleted: sql<boolean>`${tasks.deletedAt} IS NOT NULL`
     })
     .from(taskPageLinks)
     .innerJoin(tasks, eq(tasks.id, taskPageLinks.taskId))
     .where(and(
       eq(taskPageLinks.workspaceId, workspaceId),
       eq(taskPageLinks.pageId, pageId),
-      isNull(tasks.deletedAt)
+      sql`(tasks.deleted_at IS NULL OR (task_page_links.relation_type = 'source' AND task_page_links.source_block_id IS NOT NULL))`
     ))
     .orderBy(asc(tasks.status), asc(tasks.title));
   return rows;

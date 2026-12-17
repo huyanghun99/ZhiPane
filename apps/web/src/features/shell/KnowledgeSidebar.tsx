@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Archive, BookOpen, Brain, ChevronsLeft, Download, FileText, Home, LayoutGrid, Pencil, Plus, Star, Trash2, Wand2
+  Archive, Brain, ChevronsLeft, FileText, Home, LayoutGrid, Plus, Star, Wand2
 } from 'lucide-react';
 import { api, del, patch, post, renamePage, movePage, copyPage, updatePageIcon } from '../../api';
 import { PageIconPicker } from '../../components/PageIconPicker';
@@ -13,6 +13,7 @@ import { useFavorites } from '../../hooks/useFavorites';
 import { useAdaptivePolling } from '../../hooks/useAdaptivePolling';
 import { PageTree } from '../notes/PageTree';
 import { useDeletePage } from '../notes/useDeletePage';
+import { SpacePicker } from './SpacePicker';
 
 import type { MainRoute, PageDetail, Space, TreeNode, Workspace } from '../../types';
 
@@ -71,7 +72,11 @@ export function KnowledgeSidebar({
   });
   const needsReviewCount = wikiStats?.needs_review_count ?? 0;
 
-  const favPages = useMemo(() => flat.filter((n) => favorites.has(n.id)).slice(0, 8), [flat, favorites]);
+  // Three favourites by default; expanding is capped so eight favourites can
+  // never push the page tree out of a short viewport.
+  const favCandidates = useMemo(() => flat.filter((n) => favorites.has(n.id)).slice(0, 8), [flat, favorites]);
+  const [favExpanded, setFavExpanded] = useState(false);
+  const favPages = favExpanded ? favCandidates : favCandidates.slice(0, 3);
 
   /* ---- space CRUD (creation is shared with the breadcrumb via onCreateSpace) ---- */
   const renameSp = useMutation({
@@ -206,100 +211,96 @@ export function KnowledgeSidebar({
 
   const HOME_NAV = { key: 'home' as MainRoute, label: '首页', icon: <Home size={16} /> };
   const TOOL_NAV = [
-    { key: 'organize' as MainRoute, label: '智能整理', icon: <Wand2 size={16} />, badge: needsReviewCount },
-    { key: 'ask' as MainRoute, label: '知识问答', icon: <Brain size={16} /> },
-    { key: 'map' as MainRoute, label: '关系图', icon: <LayoutGrid size={16} /> }
+    { key: 'organize' as MainRoute, label: '智能整理', short: '整理', icon: <Wand2 size={15} />, badge: needsReviewCount },
+    { key: 'ask' as MainRoute, label: '知识问答', short: '问答', icon: <Brain size={15} /> },
+    { key: 'map' as MainRoute, label: '关系图', short: '图谱', icon: <LayoutGrid size={15} /> }
   ];
 
   return (
     <aside className={`sidebar${collapsed ? ' collapsed' : ''}`}>
-      {/* Collapse lives in the bottom foot row now, so it no longer wastes an
-          entire standalone row at the top of the sidebar. */}
-      <div className="sb-scroll">
-        {/* Primary navigation */}
+      {/* Fixed chrome: home, one compact tool row, current space and favourites.
+          None of it scrolls with the page tree. */}
+      <div className="sb-fixed">
         <nav className="sb-nav">
           <button key={HOME_NAV.key} className={`sb-nav-item${route === HOME_NAV.key ? ' active' : ''}`} title={HOME_NAV.label} onClick={() => onNavigate(HOME_NAV.key)}>
             {HOME_NAV.icon}<span>{HOME_NAV.label}</span>
           </button>
-          <div className="sb-nav-group">
-            <div className="sb-nav-group-label">工具</div>
+          <div className="sb-tool-row">
             {TOOL_NAV.map((n) => (
-              <button key={n.key} className={`sb-nav-item${route === n.key ? ' active' : ''}`} title={n.label} onClick={() => onNavigate(n.key)}>
-                {n.icon}<span>{n.label}</span>
+              <button key={n.key} className={`sb-tool-btn${route === n.key ? ' active' : ''}`} title={n.label} onClick={() => onNavigate(n.key)}>
+                {n.icon}<span className="sb-tool-label">{n.short}</span>
                 {n.badge ? <span className="sb-badge">{n.badge}</span> : null}
               </button>
             ))}
           </div>
         </nav>
 
-        {/* Collapsed rail: only tool buttons stay. Space / page switching is
-            available from the breadcrumb, so icon-only rows here would just be
-            unusable clutter. */}
+        {/* Collapsed rail: tool buttons stay usable; space switching lives in
+            the breadcrumb, now backed by the same picker. */}
         {!collapsed && (
           <>
-            {/* Favorites */}
-            {favPages.length > 0 && (
-              <div className="sb-section">
-                <div className="sb-section-head"><Star size={13} /> 收藏</div>
-                {favPages.map((n) => (
-                  <button key={n.id} className={`sb-link${selectedPageId === n.id && route === 'page' ? ' active' : ''}`} onClick={() => onSelectPage(n.id)}>
-                    <Star size={13} fill="currentColor" /> <span className="sb-link-title">{n.title || '未命名笔记'}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* Spaces — single compact list, "+" creates a space in one click.
-                Counts sit on the section head / active row instead of a separate
-                "空间 (n)" group header (no per-space page-count API exists). */}
-            <div className="sb-section">
-              <div className="sb-section-head">
-                <span><LayoutGrid size={13} /> 空间 <em>{spaces.length}</em></span>
-                <button className="icon-btn sb-section-add" title="添加空间" aria-label="添加空间" onClick={onCreateSpace}><Plus size={13} /></button>
-              </div>
-              {spaces.map((s: Space) => (
-                <div key={s.id} className={`sb-space-row${space?.id === s.id ? ' active' : ''}`}>
-                  <button className="sb-link sb-space-btn" onClick={() => onPickSpace(s)}>
-                    <BookOpen size={14} /> <span className="sb-link-title">{s.name}</span>
-                    {space?.id === s.id && flat.length > 0 && <span className="sb-space-count">{flat.length}</span>}
-                  </button>
-                  <div className="sb-space-actions">
-                    <button className="icon-btn" title="导出" onClick={() => exportSpace(s)}><Download size={12} /></button>
-                    <button className="icon-btn" title="重命名" onClick={() => askRename(s)}><Pencil size={12} /></button>
-                    <button className="icon-btn danger" title="删除" onClick={() => askDeleteSp(s)}><Trash2 size={12} /></button>
-                  </div>
-                </div>
-              ))}
+            <div className="sb-space-bar">
+              <SpacePicker
+                spaces={spaces}
+                current={space}
+                onPick={onPickSpace}
+                onCreate={onCreateSpace}
+                onRename={(s) => { void askRename(s); }}
+                onDelete={(s) => { void askDeleteSp(s); }}
+                onExport={(s) => { void exportSpace(s); }}
+                suffix={flat.length > 0 ? <span className="sb-space-count">{flat.length}</span> : undefined}
+              />
+              <button className="icon-btn sb-section-add" title="添加空间" aria-label="添加空间" onClick={onCreateSpace}><Plus size={13} /></button>
             </div>
 
-            {/* Page tree for the current space */}
-            {space && (
-              <div className="sb-section sb-tree-section">
+            {favCandidates.length > 0 && (
+              <div className="sb-section sb-fav-section">
                 <div className="sb-section-head">
-                  <span><FileText size={13} /> 页面 {tree.length > 0 && <em>{flat.length}</em>}</span>
-                  <button className="icon-btn sb-section-add" title="新建笔记" onClick={onNewNote}><Plus size={13} /></button>
+                  <span><Star size={13} /> 收藏 <em>{favCandidates.length}</em></span>
+                  {favCandidates.length > 3 && (
+                    <button className="sb-fav-toggle" title={favExpanded ? '收起收藏' : '展开全部收藏'} onClick={() => setFavExpanded((v) => !v)}>
+                      {favExpanded ? '收起' : `+${favCandidates.length - 3}`}
+                    </button>
+                  )}
                 </div>
-                {treeLoading && <div className="muted small sb-pad">加载中…</div>}
-                {!treeLoading && tree.length === 0 && <div className="muted small sb-pad">还没有笔记，点击 + 新建</div>}
-                {!treeLoading && tree.length > 0 && (
-                  <div className="sb-tree">
-                    <PageTree
-                      tree={tree}
-                      selectedId={route === 'page' ? selectedPageId : null}
-                      onSelect={onSelectPage}
-                      statusLabel={(s) => STATUS_LABEL[s] ?? s}
-                      onContextMenu={(node, x, y) => setMenu({ page: node, x, y })}
-                      onMore={(node, x, y) => setMenu({ page: node, x, y })}
-                      onReorder={onReorder}
-                      onPickIcon={(node, x, y) => setIconTarget({ node, x, y })}
-                    />
-                  </div>
-                )}
+                <div className={`sb-fav-list${favExpanded ? ' expanded' : ''}`}>
+                  {favPages.map((n) => (
+                    <button key={n.id} className={`sb-link${selectedPageId === n.id && route === 'page' ? ' active' : ''}`} onClick={() => onSelectPage(n.id)}>
+                      <Star size={13} fill="currentColor" /> <span className="sb-link-title">{n.title || '未命名笔记'}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </>
         )}
       </div>
+
+      {/* Only the tree scrolls; its header and the new-note button stay put. */}
+      {!collapsed && space && (
+        <div className="sb-section sb-tree-section">
+          <div className="sb-section-head">
+            <span><FileText size={13} /> 页面 {tree.length > 0 && <em>{flat.length}</em>}</span>
+            <button className="icon-btn sb-section-add" title="新建笔记" onClick={onNewNote}><Plus size={13} /></button>
+          </div>
+          {treeLoading && <div className="muted small sb-pad">加载中…</div>}
+          {!treeLoading && tree.length === 0 && <div className="muted small sb-pad">还没有笔记，点击 + 新建</div>}
+          {!treeLoading && tree.length > 0 && (
+            <div className="sb-tree">
+              <PageTree
+                tree={tree}
+                selectedId={route === 'page' ? selectedPageId : null}
+                onSelect={onSelectPage}
+                statusLabel={(s) => STATUS_LABEL[s] ?? s}
+                onContextMenu={(node, x, y) => setMenu({ page: node, x, y })}
+                onMore={(node, x, y) => setMenu({ page: node, x, y })}
+                onReorder={onReorder}
+                onPickIcon={(node, x, y) => setIconTarget({ node, x, y })}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="sb-foot">
         <button className="sb-foot-btn" onClick={() => onNavigate('archive')} title="归档中心">

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { type Editor } from '@tiptap/react';
 import { GripVertical, Trash2, Copy } from 'lucide-react';
+import { clearCopiedTaskAnchors } from './taskItemSource';
+import type { PMNode } from './prosemirror';
 
 interface BlockRange {
   from: number;
@@ -105,7 +107,7 @@ export function BlockHandle({ editor }: { editor: Editor }) {
     if (!range) return;
     const node = editor.state.doc.nodeAt(range.from);
     if (!node) return;
-    editor.chain().focus().insertContentAt(range.to, node.toJSON()).run();
+    editor.chain().focus().insertContentAt(range.to, clearCopiedTaskAnchors(node.toJSON() as PMNode)).run();
     setMenuOpen(false);
   };
 

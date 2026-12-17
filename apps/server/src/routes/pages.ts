@@ -1,10 +1,12 @@
 import { Hono, type Context } from 'hono';
+import { z } from 'zod';
 import { MAX_CONTENT_JSON_BYTES, CONTENT_TOO_LARGE_MESSAGE, contentJsonTooLarge } from '../services/page-limits';
 import { zValidator } from '@hono/zod-validator';
 import { taskCreateSchema } from '../services/task-write.service';
 import {
   listTasksByPage, createTaskFromPage, TaskLinkError
 } from '../services/task-link.service';
+import { createTaskFromBlock, TaskSourceError } from '../services/task-source.service';
 import { createPageSchema, updatePageSchema, restoreRevisionSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { canEditPage, canEditSpace, canViewPage, canViewSpace, canViewWorkspace } from '../services/permission.service';
@@ -132,6 +134,7 @@ const pageTaskInput = taskCreateSchema.omit({ workspaceId: true }).pick({
 
 function taskLinkError(c: Context, err: unknown) {
   if (err instanceof TaskLinkError) return c.json({ error: err.message }, err.status);
+  if (err instanceof TaskSourceError) return c.json({ error: err.message }, err.status);
   throw err;
 }
 
@@ -140,7 +143,8 @@ pageRoutes.get('/:pageId/tasks', async (c) => {
   const pageId = c.req.param('pageId');
   const [page] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
   if (!page) return c.json({ error: 'Not found' }, 404);
-  if (!(await canViewWorkspace(user.id, page.workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  // Reading task links follows page read permission, not just workspace membership.
+  if (!(await canViewPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
   try {
     return c.json({ tasks: await listTasksByPage(page.workspaceId, pageId) });
   } catch (err) { return taskLinkError(c, err); }
@@ -151,10 +155,26 @@ pageRoutes.post('/:pageId/tasks', zValidator('json', pageTaskInput), async (c) =
   const pageId = c.req.param('pageId');
   const [page] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, pageId)).limit(1);
   if (!page) return c.json({ error: 'Not found' }, 404);
-  if (!(await canViewWorkspace(user.id, page.workspaceId))) return c.json({ error: 'Forbidden' }, 403);
+  // Creating a task from a whole page requires edit permission on that page.
+  if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
   try {
     const task = await createTaskFromPage(page.workspaceId, pageId, c.req.valid('json'), user.id);
     return c.json({ task }, 201);
+  } catch (err) { return taskLinkError(c, err); }
+});
+
+const fromBlockInput = z.object({
+  sourceBlockId: z.string().uuid(),
+  contentVersion: z.number().int().positive()
+});
+
+pageRoutes.post('/:pageId/tasks/from-block', zValidator('json', fromBlockInput), async (c) => {
+  const user = c.get('user');
+  const pageId = c.req.param('pageId');
+  const { sourceBlockId, contentVersion } = c.req.valid('json');
+  try {
+    const result = await createTaskFromBlock({ userId: user.id, pageId, sourceBlockId, contentVersion });
+    return c.json(result, result.reused ? 200 : 201);
   } catch (err) { return taskLinkError(c, err); }
 });
 

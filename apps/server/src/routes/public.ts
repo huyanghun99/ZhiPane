@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pages, wikiTopics } from '@zhipane/db';
+import { projectPagesForReadonly } from '../services/task-source-projection.service';
 
 export const publicRoutes = new Hono();
 
@@ -17,8 +18,12 @@ publicRoutes.get('/shares/:shareToken', async (c) => {
   const targetId = share.target_id as string;
   if (targetType === 'page') {
     const [page] = await db.select().from(pages).where(eq(pages.id, targetId)).limit(1);
-    if (!page || page.status === 'deleted') return c.json({ error: 'Not found' }, 404);
-    return c.json({ share: { targetType: 'page', shareMode: 'live', title: page.title, contentJson: page.contentJson, textContent: page.textContent } });
+    if (!page || page.status === 'deleted' || page.deletedAt) return c.json({ error: 'Not found' }, 404);
+    // Visitors get a read-only projection: no task state API and no anchors.
+    const [projected] = await projectPagesForReadonly([{
+      id: page.id, title: page.title, contentJson: page.contentJson
+    }]);
+    return c.json({ share: { targetType: 'page', shareMode: 'live', title: page.title, contentJson: projected.contentJson, textContent: page.textContent } });
   }
   const [topic] = await db.select().from(wikiTopics).where(eq(wikiTopics.id, targetId)).limit(1);
   if (!topic) return c.json({ error: 'Not found' }, 404);

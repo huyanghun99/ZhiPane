@@ -1,6 +1,7 @@
 import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -847,13 +848,19 @@ export const taskPageLinks = pgTable('task_page_links', {
   taskId: uuid('task_id').notNull().references(() => tasks.id, { onDelete: 'cascade' }),
   pageId: uuid('page_id').notNull().references(() => pages.id, { onDelete: 'cascade' }),
   relationType: text('relation_type').notNull().$type<'source' | 'reference' | 'output'>(),
+  /** Nullable stable anchor of a taskItem inside `pages.content_json`. */
+  sourceBlockId: uuid('source_block_id'),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => ({
   taskIdx: index('idx_tpl_task').on(t.taskId),
   pageIdx: index('idx_tpl_page').on(t.pageId),
   wsIdx: index('idx_tpl_ws').on(t.workspaceId),
-  uniqueRelation: uniqueIndex('uidx_tpl_task_page_relation').on(t.taskId, t.pageId, t.relationType)
+  uniqueRelation: uniqueIndex('uidx_tpl_task_page_relation').on(t.taskId, t.pageId, t.relationType),
+  uniqueSourceBlock: uniqueIndex('uidx_tpl_source_block')
+    .on(t.workspaceId, t.pageId, t.sourceBlockId)
+    .where(sql`relation_type = 'source' AND source_block_id IS NOT NULL`),
+  sourceBlockRelation: check('ck_tpl_source_block_relation', sql`source_block_id IS NULL OR relation_type = 'source'`)
 }));
 
 export type TaskPageLink = typeof taskPageLinks.$inferSelect;

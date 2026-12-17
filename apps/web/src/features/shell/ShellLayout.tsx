@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookOpen } from 'lucide-react';
 import { api, post } from '../../api';
-import { urls, routeToUrl } from '../../nav';
+import { urls, routeToUrl, spaceSwitchUrl } from '../../nav';
 import { extractText } from '../../editor/prosemirror';
 import { getTheme, cycleTheme, type ThemeMode } from '../../theme';
 // The palette pulls in pinyin-pro's dictionary (~hundreds of KB). Split it out
@@ -37,8 +37,9 @@ import { AskView } from '../ask/AskView';
 import { GraphView } from '../../GraphView';
 import { SettingsView } from '../settings/SettingsView';
 import { TasksView } from '../tasks/TasksView';
-import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, type Task, type TaskStatus, type Project } from '../tasks/api';
-import { TasksSidebar, type TaskFilter } from '../tasks/components/TasksSidebar';
+import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, type Task, type Project } from '../tasks/api';
+import { TasksSidebar } from '../tasks/components/TasksSidebar';
+import { useTaskWorkbenchState } from '../tasks/useTaskWorkbenchState';
 import { useDialog } from '../../components/Dialog';
 import { NavView } from '../nav/NavView';
 import type { MainRoute, PageDetail, Space, TreeNode, User, Workspace } from '../../types';
@@ -335,9 +336,14 @@ export function ShellLayout({ me }: { me: User }) {
   );
   const onPickSpace = useCallback(
     (s: Space) => {
-      if (workspace) navigate(urls.spaceHome(workspace.id, s.id));
+      if (!workspace || s.id === space?.id) return;
+      // Preserve the current view (wiki tab, search query, ...) on the target
+      // space. Never carry a page/topic id from the previous space.
+      const url = spaceSwitchUrl(location.pathname, location.search, workspace.id, s.id);
+      saveLastSpace({ workspaceId: workspace.id, spaceId: s.id });
+      navigate(url);
     },
-    [navigate, workspace]
+    [navigate, workspace, space?.id, location.pathname, location.search]
   );
   const onLogout = useCallback(() => logout.mutate(), [logout]);
 
@@ -367,15 +373,6 @@ export function ShellLayout({ me }: { me: User }) {
     }
   }, [workspace, dialog, qc, navigate, toast]);
 
-  const TASK_FILTER_KEY = 'zp.taskFilter';
-  const [taskFilter, setTaskFilter] = useState<TaskFilter>(() => {
-    try { const v = sessionStorage.getItem(TASK_FILTER_KEY); if (v) return v as TaskFilter; } catch { /* ignore */ }
-    return 'inbox';
-  });
-  const onTaskFilterChange = useCallback((f: TaskFilter) => {
-    setTaskFilter(f);
-    try { sessionStorage.setItem(TASK_FILTER_KEY, f); } catch { /* ignore */ }
-  }, []);
   const selectedTaskId = selectedTask?.id ?? null;
   const onSelectTask = useCallback((t: Task | null) => setSelectedTask(t), []);
 
@@ -387,19 +384,19 @@ export function ShellLayout({ me }: { me: User }) {
   const sidebarTasks = sidebarTasksQ.data?.tasks ?? [];
   const sidebarProjects = sidebarProjectsQ.data?.projects ?? [];
 
-  // A project deleted in an earlier session can leave a stale `p_<id>` filter
-  // in sessionStorage. Clear it once projects are known so quick-add never
-  // targets a missing project (and the sidebar doesn't show a phantom view).
-  useEffect(() => {
-    if (activeRoute !== 'tasks' || sidebarProjectsQ.isLoading) return;
-    if (typeof taskFilter === 'string' && taskFilter.startsWith('p_')) {
-      const id = taskFilter.slice(2);
-      if (!sidebarProjects.some((p) => p.id === id)) {
-        setTaskFilter('inbox');
-        try { sessionStorage.setItem(TASK_FILTER_KEY, 'inbox'); } catch { /* ignore */ }
-      }
-    }
-  }, [activeRoute, sidebarProjectsQ.isLoading, taskFilter, sidebarProjects]);
+  // Workspace-isolated workbench state. Project validation only runs after the
+  // projects query has actually succeeded (loading/error must not clear it).
+  const workbench = useTaskWorkbenchState(
+    meUser.id,
+    tasksWsForSidebar?.id,
+    sidebarProjectsQ.isSuccess ? sidebarProjects : null,
+    sidebarProjectsQ.isSuccess
+  );
+  const { state: workbenchState, update: updateWorkbench } = workbench;
+  const onProjectChange = useCallback((projectId: string | null) => {
+    setSelectedTask(null);
+    updateWorkbench({ projectId });
+  }, [updateWorkbench]);
 
   const invalidateSidebar = useCallback(() => {
     const id = tasksWsForSidebar?.id;
@@ -415,14 +412,12 @@ export function ShellLayout({ me }: { me: User }) {
   const sidebarDeleteProjectMut = useMutation({ mutationFn: (id: string) => deleteProject(tasksWsForSidebar!.id, id), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目删除失败：${(e as Error).message}`) });
 
   const sidebarAddTask = useCallback((title: string) => {
-    const status: TaskStatus = (typeof taskFilter === 'string' && ['inbox', 'today', 'next', 'scheduled', 'waiting', 'someday'].includes(taskFilter)) ? (taskFilter as TaskStatus) : 'inbox';
-    // sessionStorage can hold a filter pointing at a project that was deleted.
-    // Sending that id caused a FK 500 on the server ("快捷创建任务失败"), so
-    // only forward a project that actually exists right now.
-    const candidate = typeof taskFilter === 'string' && taskFilter.startsWith('p_') ? taskFilter.slice(2) : null;
+    // Quick capture always creates an inbox task in the current valid project;
+    // candidate filters never change the new task's status.
+    const candidate = workbenchState.projectId;
     const projectId = candidate && sidebarProjects.some((p) => p.id === candidate) ? candidate : null;
-    sidebarCreateTask.mutate({ title, status, projectId });
-  }, [sidebarCreateTask, taskFilter, sidebarProjects]);
+    sidebarCreateTask.mutate({ title, status: 'inbox', projectId });
+  }, [sidebarCreateTask, workbenchState.projectId, sidebarProjects]);
 
   const sidebarToggleStatus = useCallback((task: Task) => {
     const done = task.status === 'done';
@@ -441,6 +436,10 @@ export function ShellLayout({ me }: { me: User }) {
     queryFn: () => api(`/api/pages/tree?spaceId=${space!.id}`)
   });
 
+  // Remount space-scoped views on switch: stale topics, chat streams and graph
+  // camera/hover state must never carry over to another space.
+  const spaceViewKey = `${workspace?.id ?? ''}:${space?.id ?? ''}`;
+
   const renderCenter = () => {
     if (isSettings) return <SettingsView me={meUser} onLogout={onLogout} fullWidth={fullWidth} onToggleFullWidth={toggleFullWidth} />;
     if (archiveMatch) return <ArchiveCenter space={space} workspace={workspace} workspaces={workspaces} onNavigate={onNavigate} />;
@@ -453,10 +452,10 @@ export function ShellLayout({ me }: { me: User }) {
       return (
         <TasksView
           workspace={tasksWs}
-          filter={taskFilter}
+          state={workbenchState}
+          onStateChange={updateWorkbench}
           selectedTask={selectedTask}
           onSelectTask={onSelectTask}
-          onFilterChange={onTaskFilterChange}
         />
       );
     }
@@ -471,17 +470,17 @@ export function ShellLayout({ me }: { me: User }) {
     if (wikiMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
       if (!space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
-      return <WikiView space={space} onOpenPage={onOpenPage} />;
+      return <WikiView key={`wiki:${spaceViewKey}`} space={space} onOpenPage={onOpenPage} />;
     }
     if (askMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
       if (!workspace || !space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
-      return <AskView workspace={workspace} space={space} onOpenPage={onOpenPage} />;
+      return <AskView key={`ask:${spaceViewKey}`} workspace={workspace} space={space} onOpenPage={onOpenPage} />;
     }
     if (mapMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
       if (!space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
-      return <GraphView space={space} onOpenPage={onOpenPage} />;
+      return <GraphView key={`map:${spaceViewKey}`} space={space} onOpenPage={onOpenPage} />;
     }
     if (isSearch) {
       if (ctx.isResolving) return <EditorSkeleton />;
@@ -664,8 +663,9 @@ export function ShellLayout({ me }: { me: User }) {
           <TasksSidebar
             tasks={sidebarTasks}
             projects={sidebarProjects}
-            filter={taskFilter}
-            onFilterChange={onTaskFilterChange}
+            state={workbenchState}
+            onProjectChange={onProjectChange}
+            onCandidateBucketChange={(bucket) => updateWorkbench({ candidateBucket: bucket })}
             onAddTask={sidebarAddTask}
             onSelectTask={onSelectTask}
             onToggleStatus={sidebarToggleStatus}
@@ -690,7 +690,7 @@ export function ShellLayout({ me }: { me: User }) {
                 pageId={pageId}
                 pageTitle={ctx.pageTitle}
                 tree={treeData?.tree ?? []}
-                onSwitchSpace={(spId) => { const sp = spaces?.find((s) => s.id === spId); if (sp) onPickSpace(sp); }}
+                onPickSpace={onPickSpace}
                 onCreateSpace={onCreateSpace}
                 onCreateNote={openNewNote}
                 onOpenKbSettings={() => setKbSettingsOpen(true)}

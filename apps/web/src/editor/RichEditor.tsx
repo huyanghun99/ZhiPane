@@ -15,7 +15,8 @@ import TableRow from '@tiptap/extension-table-row';
 import TableHeader from '@tiptap/extension-table-header';
 import TableCell from '@tiptap/extension-table-cell';
 import TaskList from '@tiptap/extension-task-list';
-import TaskItem from '@tiptap/extension-task-item';
+import { LinkedTaskItem } from './LinkedTaskItem';
+import type { TaskSourceEditor } from './LinkedTaskItemView';
 import type { PMNode } from './prosemirror';
 import { emptyDoc, extractText, sanitizeProseMirrorDoc } from './prosemirror';
 import { SlashCommand, type MediaKind } from './slash-command';
@@ -43,6 +44,7 @@ import { UploadOverlay } from './UploadOverlay';
 import { classifyUrl, isSingleUrl, normalizeHref } from './url';
 import { useToast } from '../components/Toast';
 import { useDialog } from '../components/Dialog';
+import type { PageDetail } from '../types';
 
 type RichEditorProps = {
   content: PMNode;
@@ -52,6 +54,8 @@ type RichEditorProps = {
   pageId?: string | null;
   onChange?: (payload: { contentJson: PMNode }) => void;
   onSave?: () => void;
+  /** Wait until the saved note body contains the given source anchor. */
+  onEnsureSaved?: (sourceBlockId: string) => Promise<PageDetail>;
 };
 
 /** Split plain AI output into paragraph nodes for insertion. */
@@ -66,7 +70,7 @@ function textToParagraphs(text: string) {
     }));
 }
 
-export function RichEditor({ content, editable = true, workspaceId, spaceId, pageId, onChange, onSave }: RichEditorProps) {
+export function RichEditor({ content, editable = true, workspaceId, spaceId, pageId, onChange, onSave, onEnsureSaved }: RichEditorProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<Editor | null>(null);
   const [pendingKind, setPendingKind] = useState<MediaKind>('image');
@@ -81,6 +85,10 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   const lastJsonRef = useRef<string>('');
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
+  const onEnsureSavedRef = useRef(onEnsureSaved);
+  onEnsureSavedRef.current = onEnsureSaved;
+  const taskContextRef = useRef({ workspaceId, spaceId, pageId });
+  taskContextRef.current = { workspaceId, spaceId, pageId };
 
   // Open the streaming AI popover for a selection or block.
   const openAi = useCallback((kind: AiActionKind, sourceText: string, anchor: { top: number; left: number }, range: { from: number; to: number } | null) => {
@@ -178,7 +186,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       }
     }).configure({ inline: false, allowBase64: false }),
       TaskList,
-      TaskItem.configure({ nested: true }),
+      LinkedTaskItem.configure({ nested: true }),
       Table.configure({ resizable: true }),
       TableRow,
       TableHeader,
@@ -272,6 +280,13 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   });
 
   editorRef.current = editor;
+  if (editor) {
+    // Node views read this from the editor instance instead of a module-level
+    // "last opened page". The refs keep context/callback fresh across renders.
+    const sourceEditor = editor as TaskSourceEditor;
+    sourceEditor.taskSourceContext = taskContextRef.current;
+    sourceEditor.taskSourceEnsureSaved = (id) => onEnsureSavedRef.current?.(id) ?? Promise.reject(new Error('保存回调尚未就绪'));
+  }
 
   // Internal [[page]] links are rendered as ordinary anchors; route them in-app
   // instead of letting the browser navigate/reload.

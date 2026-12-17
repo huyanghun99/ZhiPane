@@ -330,12 +330,12 @@ button.ghost.ok:hover { background: color-mix(in srgb, var(--ok) 14%, var(--surf
 .app-shell-3.settings-module .shell-body { grid-template-columns: 1fr; }
 
 .sidebar { background: var(--surface-2); display: flex; flex-direction: column; min-height: 0; }
-.sidebar .sb-scroll, .sidebar .sb-foot {
+.sidebar .sb-fixed, .sidebar .sb-foot {
   transition: opacity var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
 }
 /* Grid tracks still snap between two fixed widths — no per-frame reflow — but
    the contents fade and nudge so the collapse doesn't feel like a hard cut. */
-.shell-body.sb-collapsed .sidebar .sb-scroll { opacity: .72; transform: translateX(-4px); }
+.shell-body.sb-collapsed .sidebar .sb-fixed { opacity: .72; transform: translateX(-4px); }
 
 /* ------- Collapsible sidebar (user-toggled, persisted in localStorage) ------- */
 .sidebar.collapsed { width: 60px; }
@@ -343,7 +343,7 @@ button.ghost.ok:hover { background: color-mix(in srgb, var(--ok) 14%, var(--surf
 .sidebar.collapsed .sb-nav-group-label,
 .sidebar.collapsed .sb-section-head,
 .sidebar.collapsed .sb-link-title,
-.sidebar.collapsed .sb-space-btn span,
+.sidebar.collapsed .sb-tool-label,
 .sidebar.collapsed .sb-foot-btn span,
 .sidebar.collapsed .sb-section-add { display: none; }
 .sidebar.collapsed .sb-foot { flex-direction: column; gap: 4px; padding: 8px 4px; }
@@ -351,13 +351,31 @@ button.ghost.ok:hover { background: color-mix(in srgb, var(--ok) 14%, var(--surf
 .sidebar.collapsed .sb-nav { grid-template-columns: 1fr; }
 .sidebar.collapsed .sb-nav-item,
 .sidebar.collapsed .sb-link { justify-content: center; padding-left: 0; padding-right: 0; }
-.sidebar.collapsed .sb-section { align-items: center; }
-.sidebar.collapsed .sb-space-row { justify-content: center; }
-.sidebar.collapsed .sb-scroll { padding: 8px 6px; gap: 10px; }
+.sidebar.collapsed .sb-tool-row { flex-direction: column; }
+.sidebar.collapsed .sb-tool-btn { justify-content: center; }
+.sidebar.collapsed .sb-fixed { padding: 8px 6px; gap: 10px; }
 .sb-space-count { margin-left: auto; padding-right: 6px; font-size: 11px; color: var(--muted); }
 .sb-foot-btn .flip { transform: rotate(180deg); }
 
-.sb-scroll { flex: 1; min-height: 0; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 14px; }
+/* Fixed chrome above the tree: never scrolls, so space switching, tools and
+   the "new note" affordance stay visible in a short viewport. */
+.sb-fixed { flex: 0 0 auto; display: flex; flex-direction: column; gap: 10px; padding: 8px 8px 0; }
+.sb-space-bar { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.sb-space-bar .space-picker { flex: 1; min-width: 0; }
+.sb-space-trigger {
+  width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  padding: 7px 8px; border-radius: var(--radius-md); font-size: 13px; cursor: pointer;
+}
+.sb-space-trigger:hover { background: var(--surface-3); }
+.sb-space-trigger.active { color: var(--primary); background: var(--primary-soft); }
+.space-picker-caret { margin-left: auto; color: var(--muted); flex-shrink: 0; }
+.sb-fav-toggle { border: 0; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; padding: 2px 4px; border-radius: var(--radius-sm); }
+.sb-fav-toggle:hover { color: var(--primary); background: var(--surface-3); }
+.sb-fav-list { display: flex; flex-direction: column; gap: 1px; }
+.sb-fav-list.expanded { max-height: 148px; overflow-y: auto; }
+.sb-tree-section { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px; }
+.sb-tree-section > .sb-section-head { flex: 0 0 auto; padding-left: 4px; padding-right: 4px; }
 .sb-nav { display: flex; flex-direction: column; gap: 4px; }
 .sb-nav-group { display: flex; flex-direction: column; gap: 4px; }
 .sb-nav-group + .sb-nav-group { margin-top: 10px; }
@@ -378,16 +396,18 @@ button.ghost.ok:hover { background: color-mix(in srgb, var(--ok) 14%, var(--surf
 .sb-link-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-pad { padding: 6px 10px; }
 
-.sb-space-row { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-md); }
-.sb-space-row:hover { background: var(--surface-2); }
-.sb-space-row.active { background: var(--primary-soft); }
-.sb-space-btn { flex: 1; border: 0; background: transparent; color: var(--text-2); padding: 7px 10px; border-radius: var(--radius-md); font-size: 13px; justify-content: flex-start; gap: 8px; }
-.sb-space-row.active .sb-space-btn { color: var(--primary); font-weight: 600; }
-.sb-space-actions { display: none; gap: 1px; padding-right: 4px; }
-.sb-space-row:hover .sb-space-actions { display: flex; }
-.sb-space-actions .icon-btn { padding: 5px; }
+.sb-tool-row { display: flex; gap: 4px; }
+.sb-tool-btn {
+  flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  padding: 6px 5px; border-radius: var(--radius-md); font-size: 11.5px; cursor: pointer; position: relative;
+}
+.sb-tool-btn:hover { background: var(--surface-3); }
+.sb-tool-btn.active { background: var(--primary-soft); border-color: color-mix(in srgb, var(--primary) 18%, var(--border)); color: var(--primary); font-weight: 600; }
+.sb-tool-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-tool-btn .sb-badge { top: -5px; right: -4px; }
 
-.sb-tree { display: flex; flex-direction: column; }
+.sb-tree { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .sb-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
 .sb-foot-btn { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--muted); font-size: 13px; padding: 6px 8px; border-radius: var(--radius-md); cursor: pointer; transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out); }
 .sb-foot-btn:hover { background: var(--surface-2); color: var(--text-2); }
@@ -648,9 +668,13 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
   .shell-body { grid-template-columns: 60px 1fr; }
   .app-shell-3.nav-module .shell-body,
   .app-shell-3.settings-module .shell-body { grid-template-columns: 1fr; }
-  .sb-nav-item span, .sb-nav-group-label, .sb-section-head, .sb-link-title, .sb-space-btn span, .sb-foot .sb-user { display: none; }
+  .sb-nav-item span, .sb-nav-group-label, .sb-section-head, .sb-link-title, .sb-tool-label, .sb-foot .sb-user { display: none; }
   .sb-nav { grid-template-columns: 1fr; }
   .sb-nav-item { justify-content: center; }
+  .sb-tool-row { flex-direction: column; }
+  .sb-tool-btn { justify-content: center; }
+  .sidebar .sb-tree-section > .sb-section-head { display: flex; justify-content: center; padding: 4px 0; }
+  .sidebar .sb-tree-section > .sb-section-head > span { display: none; }
   .home-cols { grid-template-columns: 1fr; }
   .topbar { grid-template-columns: minmax(0, auto) minmax(120px, 1fr) minmax(0, auto); gap: 8px; }
   .topbar-brand-name { display: none; }
@@ -895,6 +919,49 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
 .crumb-pop-sep { height: 1px; background: var(--border); margin: 4px 0; }
 .crumb-pop-head { font-size: 11px; font-weight: 600; color: var(--muted); padding: 4px 10px 6px; letter-spacing: .04em; }
 .crumb-pop-empty { font-size: 12px; color: var(--muted); padding: 8px 10px; }
+
+/* ===== Space picker (sidebar row + breadcrumb trigger share this popover) =====
+   Portalled to <body> with fixed positioning: sidebar overflow and the
+   horizontally scrolling crumbs cannot clip it. */
+.space-picker { display: inline-flex; align-items: center; min-width: 0; }
+.space-picker-sidebar { width: 100%; }
+.space-trigger-compact { flex-shrink: 0; }
+.space-pop, .space-action-pop {
+  position: fixed; z-index: 120; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); padding: 4px;
+  animation: popIn var(--duration-fast) var(--ease-out);
+}
+.space-pop { display: flex; flex-direction: column; max-height: min(380px, calc(100vh - 16px)); overflow: hidden; }
+.space-pop-compact { box-shadow: 0 8px 28px rgba(0,0,0,.18); }
+.space-pop-search {
+  display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  padding: 5px 8px 7px; border-bottom: 1px solid var(--border); color: var(--muted);
+}
+.space-pop-search input {
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+  color: var(--text); font: inherit; font-size: 12.5px;
+}
+.space-pop-search input::placeholder { color: var(--muted); }
+.space-pop-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px 0; }
+.space-pop-row { display: flex; align-items: center; border-radius: var(--radius-sm); }
+.space-pop-row:hover, .space-pop-row.focused { background: var(--surface-2); }
+.space-pop-row.active .space-pop-item { color: var(--primary); font-weight: 600; }
+.space-pop-item {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border: 0; background: transparent; color: var(--text-2);
+  font-size: 12.5px; text-align: left; cursor: pointer; border-radius: var(--radius-sm);
+}
+.space-pop-item:hover { background: var(--surface-2); }
+.space-pop-item.danger { color: var(--danger); }
+.space-pop-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.space-pop-more {
+  flex-shrink: 0; border: 0; background: transparent; color: var(--muted);
+  padding: 5px; margin-right: 2px; border-radius: var(--radius-sm); cursor: pointer;
+}
+.space-pop-more:hover { background: var(--surface-3); color: var(--text); }
+.space-pop-empty { font-size: 12px; color: var(--muted); padding: 14px 10px; text-align: center; }
+.space-pop-foot { flex: 0 0 auto; border-top: 1px solid var(--border); padding-top: 4px; }
+.space-action-pop { z-index: 130; min-width: 168px; display: flex; flex-direction: column; gap: 1px; }
 
 /* Windows-Explorer style crumbs: label navigates, chevron opens peers. */
 .crumb-host { display: inline-flex; align-items: center; flex-shrink: 0; }

@@ -5,43 +5,79 @@ import {
   Calendar as CalendarIcon, BarChart2 as GanttIcon, Columns as KanbanIcon,
   ChevronLeft, ChevronRight, CalendarDays, Plus, X
 } from 'lucide-react';
-import type { PageDetail, Workspace } from '../../types';
-import { post, listSpaces } from '../../api';
-import { urls } from '../../nav';
+import type { Workspace } from '../../types';
 import { useToast } from '../../components/Toast';
 import { useSlidingPill } from '../../hooks/useSlidingPill';
 import {
-  GTD_COLUMNS,
   listProjects, createProject, updateProject,
   listTasks, createTask, updateTask, deleteTask, duplicateTask,
-  linkTaskPage,
-  type Task, type TaskStatus, type Project,
-  type ViewMode, type CalendarMode
+  type Task, type Project,
+  type ViewMode
 } from './api';
-import { isTodayTask, type TaskFilter } from './components/TasksSidebar';
+import { isTodayTask, selectCalendarTasks, selectCandidates, tasksInProject } from './taskSelectors';
+import type { TaskWorkbenchState, CalendarMode } from './taskWorkbenchState';
 import { RightPanel } from './components/RightPanel';
 import { KanbanView } from './components/KanbanView';
 import { CalendarView } from './components/CalendarView';
 import { GanttView } from './components/GanttView';
 import { ConfirmModal } from './components/ConfirmModal';
 import { ProjectModal } from './components/ProjectModal';
-import { addDays, addMonths, format, startOfDay, endOfDay } from './dateUtils';
+import { addDays, addMonths, format, startOfDay, endOfDay, startOfWeek, startOfMonth, endOfMonth } from './dateUtils';
 
 // Static, render-independent constants — hoisted so they are built once
 // instead of on every render.
-const GTD_STATUS_KEYS = new Set<string>(GTD_COLUMNS.map((c) => c.key));
 const NAV_ITEMS: { id: ViewMode; label: string; icon: typeof CalendarIcon }[] = [
   { id: 'calendar', label: '日历', icon: CalendarIcon },
   { id: 'gantt', label: '甘特图', icon: GanttIcon },
   { id: 'kanban', label: '看板', icon: KanbanIcon }
 ];
 
-export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFilterChange }: {
+function parseLocalDate(key: string): Date {
+  const [y, m, d] = key.split('-').map(Number);
+  return new Date(y!, m! - 1, d!);
+}
+
+function taskInScope(task: Task, state: TaskWorkbenchState, now: Date): boolean {
+  if (state.projectId !== null && task.projectId !== state.projectId) return false;
+  if (state.view === 'calendar') {
+    if (!dateOverlapsScope(task, calendarRangeStart(state), calendarRangeEnd(state))) return false;
+  } else if (state.view === 'gantt') {
+    if (!dateOverlapsScope(task, state.rangeStart, state.rangeEnd)) return false;
+  } else if (state.todayOnly && !isTodayTask(task, now)) {
+    return false;
+  }
+  return true;
+}
+
+function calendarRangeStart(state: TaskWorkbenchState): string {
+  const date = parseLocalDate(state.calendarDate);
+  if (state.calendarMode === 'month') return format(startOfMonth(date), 'yyyy-MM-dd');
+  if (state.calendarMode === 'week') return format(startOfWeek(date), 'yyyy-MM-dd');
+  return state.calendarDate;
+}
+
+function calendarRangeEnd(state: TaskWorkbenchState): string {
+  const date = parseLocalDate(state.calendarDate);
+  if (state.calendarMode === 'month') return format(endOfMonth(date), 'yyyy-MM-dd');
+  if (state.calendarMode === 'week') return format(addDays(startOfWeek(date), 6), 'yyyy-MM-dd');
+  return state.calendarDate;
+}
+
+function dateOverlapsScope(task: Task, startKey: string, endKey: string): boolean {
+  if (!task.startDate) return false;
+  const start = startOfDay(parseLocalDate(startKey)).getTime();
+  const end = endOfDay(parseLocalDate(endKey)).getTime();
+  const taskStart = new Date(task.startDate).getTime();
+  const taskEnd = task.endDate ? new Date(task.endDate).getTime() : taskStart;
+  return Number.isFinite(taskStart) && taskStart <= end && taskEnd >= start;
+}
+
+export function TasksView({ workspace, state, onStateChange, selectedTask, onSelectTask }: {
   workspace: Workspace;
-  filter: TaskFilter;
+  state: TaskWorkbenchState;
+  onStateChange: (patch: Partial<TaskWorkbenchState>) => void;
   selectedTask: Task | null;
   onSelectTask: (t: Task | null) => void;
-  onFilterChange?: (f: TaskFilter) => void;
 }) {
   const qc = useQueryClient();
   const toast = useToast();
@@ -51,58 +87,68 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
   const setSelectedTask = onSelectTask;
   const openedFromUrlRef = useRef<string | null>(null);
 
-  const [view, setView] = useState<ViewMode>('kanban');
+  const view = state.view;
   const viewPill = useSlidingPill(view);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [currentDate, setCurrentDate] = useState<Date>(new Date());
-  const [calendarMode, setCalendarMode] = useState<CalendarMode>('week');
-  const [filterStart, setFilterStart] = useState<string>(format(startOfDay(new Date()), 'yyyy-MM-dd'));
-  const [filterEnd, setFilterEnd] = useState<string>(format(addDays(new Date(), 14), 'yyyy-MM-dd'));
+  // Date baseline for "今日关注" — refreshed on midnight / window focus, not
+  // every second, and fully cleaned up on unmount.
+  const [focusNow, setFocusNow] = useState(() => new Date());
+  useEffect(() => {
+    if (!state.todayOnly) return;
+    const refresh = () => setFocusNow(new Date());
+    const timer = window.setInterval(refresh, 60_000);
+    window.addEventListener('focus', refresh);
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh); };
+  }, [state.todayOnly]);
+  const currentDate = useMemo(() => parseLocalDate(state.calendarDate), [state.calendarDate]);
+  const calendarMode = state.calendarMode;
+  const filterStart = state.rangeStart;
+  const filterEnd = state.rangeEnd;
   const [confirm, setConfirm] = useState<{ open: boolean; title: string; message: string; onConfirm: () => void } | null>(null);
   const [projModal, setProjModal] = useState<{ open: boolean; project: Project | null }>({ open: false, project: null });
+  // T07: deep-link scope conflict explanation. Null means no notice.
+  const [scopeNotice, setScopeNotice] = useState<'out-of-scope' | 'not-found' | null>(null);
 
   const projectsQ = useQuery({ queryKey: ['tasks-projects', workspaceId], queryFn: () => listProjects(workspaceId) });
   const projects = projectsQ.data?.projects ?? [];
 
-  // All tasks are loaded once; the kanban / calendar / gantt views render the
-  // full set so every status and date stays visible (R3-2). The sidebar filter
-  // only drives the rail's own selection, not the workbench data.
+  // All tasks are loaded once; every view derives its own scope from them.
   const allTasksQ = useQuery({
     queryKey: ['tasks-all', workspaceId],
     queryFn: () => listTasks(workspaceId, {})
   });
   const allTasks = allTasksQ.data?.tasks ?? [];
 
-  // Same scope rules as the rail: project selections and GTD buckets show
-  // active tasks only; "today" shares the sidebar's single isTodayTask rule.
-  const scopedTasks = useMemo(() => {
-    if (filter.startsWith('p_')) {
-      const projectId = filter.slice(2);
-      return allTasks.filter((t) => t.projectId === projectId && t.status !== 'done' && t.status !== 'cancelled');
+  const projectScoped = useMemo(
+    () => tasksInProject(allTasks, state.projectId),
+    [allTasks, state.projectId]
+  );
+
+  // Calendar events only respect project scope. Status buckets (inbox/next/today)
+  // must not hide tasks that have already been scheduled — an inbox task dragged
+  // into a week stays visible on the calendar even if the sidebar stops listing it.
+  const calendarTasks = useMemo(() => {
+    const placed = selectCalendarTasks(allTasks, state.projectId);
+    return state.showCompleted ? placed : placed.filter((t) => t.status !== 'done');
+  }, [allTasks, state.projectId, state.showCompleted]);
+  const calendarLookupTasks = projectScoped;
+  const candidateCount = useMemo(
+    () => selectCandidates(allTasks, state.projectId, state.candidateBucket).length,
+    [allTasks, state.projectId, state.candidateBucket]
+  );
+
+  // Kanban shows the full project scope (all columns). "今日关注" narrows the
+  // set but never reshuffles the status columns. Gantt/calendar keep their own
+  // date scope and are unaffected by todayOnly.
+  const visibleTasks = useMemo(() => {
+    if (view === 'kanban') {
+      return state.todayOnly ? projectScoped.filter((t) => isTodayTask(t, focusNow)) : projectScoped;
     }
-    if (filter === 'all') return allTasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled');
-    if (filter === 'today') return allTasks.filter(isTodayTask);
-    return allTasks.filter((t) => t.status === filter);
-  }, [allTasks, filter]);
-
-  // Kanban keeps every column so tasks can still be dragged across statuses;
-  // project selections and the date-based views follow the sidebar scope.
-  const visibleTasks = useMemo(
-    () => (filter.startsWith('p_') || view !== 'kanban' ? scopedTasks : allTasks),
-    [filter, view, allTasks, scopedTasks]
-  );
-
-  // The task right panel now resolves notes from every active space of the
-  // workspace itself (grouped by space). Never pick a hard-coded "first space"
-  // here: a task without an explicit space must not borrow another space's
-  // notes. Keep the spaces query only as the creation target for output notes.
-  const spacesQ = useQuery({
-    queryKey: ['spaces', workspaceId],
-    queryFn: () => listSpaces(workspaceId)
-  });
-  const activeSpaces = (spacesQ.data?.spaces ?? []).filter(
-    (s) => s.workspaceId === workspaceId && s.lifecycleStatus !== 'archived'
-  );
+    if (view === 'gantt' && !state.showCompleted) {
+      return projectScoped.filter((t) => t.status !== 'done');
+    }
+    return projectScoped;
+  }, [view, state.todayOnly, state.showCompleted, projectScoped, focusNow]);
 
   const review = useMemo(() => {
     const now = Date.now();
@@ -122,31 +168,6 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
     // non-existent ['tasks', workspaceId] key was a no-op.
     qc.invalidateQueries({ queryKey: ['tasks-all', workspaceId] });
   }, [qc, workspaceId]);
-
-  // "生成成果笔记" action on the done toast: create a note, link it back as an
-  // output, then jump straight into the editor. No confirmation dialog.
-  const generateOutputNote = useCallback(async (task: Task) => {
-    // Trust the task's own space when present; only an unscoped task falls back
-    // to the first ACTIVE space of THIS workspace (never a blind spaces[0]).
-    const spaceId = task.spaceId || activeSpaces[0]?.id;
-    if (!spaceId) {
-      toast.error('当前工作区没有可用于创建成果笔记的空间');
-      return;
-    }
-    try {
-      const { page } = await post<{ page: PageDetail }>('/api/pages', {
-        spaceId,
-        title: `《「${task.title}」成果》`,
-        textContent: ''
-      });
-      await linkTaskPage(workspaceId, task.id, { pageId: page.id, relationType: 'output' });
-      qc.invalidateQueries({ queryKey: ['task-links', workspaceId, task.id] });
-      qc.invalidateQueries({ queryKey: ['page-tree', spaceId] });
-      navigate(urls.page(page.id));
-    } catch (e) {
-      toast.error(`生成成果笔记失败：${(e as Error).message}`);
-    }
-  }, [activeSpaces, workspaceId, qc, navigate, toast]);
 
   const createTaskMut = useMutation({
     mutationFn: (input: Partial<Task>) => createTask(workspaceId, input),
@@ -188,20 +209,20 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
       onSuccess: () => {
         if (updates.status === 'done' && before && before.status !== 'done') {
           toast.success('任务已完成', {
-            action: { label: '生成成果笔记', onClick: () => { void generateOutputNote(before); } },
+            action: { label: '查看任务', onClick: () => setSelectedTask(before) },
             duration: 8000
           });
         }
       }
     });
-  }, [updateTaskMut, allTasks, toast, generateOutputNote]);
+  }, [updateTaskMut, allTasks, toast, setSelectedTask]);
 
   const addTask = useCallback((title: string, overrides: Partial<Task> = {}) => {
-    const status: TaskStatus = GTD_STATUS_KEYS.has(filter) ? (filter as TaskStatus) : 'inbox';
-    const candidate = typeof filter === 'string' && filter.startsWith('p_') ? filter.slice(2) : null;
+    // Quick capture never borrows a candidate filter to decide status.
+    const candidate = state.projectId;
     const projectId = candidate && projects.some((p) => p.id === candidate) ? candidate : null;
-    createTaskMut.mutate({ title, status, projectId, ...overrides });
-  }, [createTaskMut, filter, projects]);
+    createTaskMut.mutate({ title, status: 'inbox', projectId, ...overrides });
+  }, [createTaskMut, state.projectId, projects]);
 
   const addSubtasks = useCallback((subs: Partial<Task>[]) => {
     for (const s of subs) createTaskMut.mutate(s);
@@ -216,13 +237,13 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
       onSuccess: () => {
         if (!done) {
           toast.success('任务已完成', {
-            action: { label: '生成成果笔记', onClick: () => { void generateOutputNote(task); } },
+            action: { label: '查看任务', onClick: () => setSelectedTask(task) },
             duration: 8000
           });
         }
       }
     });
-  }, [updateTaskMut, toast, generateOutputNote]);
+  }, [updateTaskMut, toast, setSelectedTask]);
 
   const deleteTaskHandler = useCallback((id: string) => {
     setConfirm({
@@ -244,7 +265,8 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
   // --- gantt/calendar range helpers --------------------------------------
 
   const handleAutoFitRange = useCallback(() => {
-    const scheduled = allTasks.filter((t) => t.startDate && (t.status === 'scheduled' || t.status === 'done'));
+    // Only the current project's range counts, and completed events are kept.
+    const scheduled = selectCalendarTasks(allTasks, state.projectId);
     if (scheduled.length === 0) return;
     const times = scheduled.flatMap((t) => {
       const s = new Date(t.startDate!);
@@ -255,9 +277,8 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
     min.setDate(min.getDate() - 1);
     const max = endOfDay(new Date(Math.max(...times.map((d) => d.getTime()))));
     max.setDate(max.getDate() + 2);
-    setFilterStart(format(min, 'yyyy-MM-dd'));
-    setFilterEnd(format(max, 'yyyy-MM-dd'));
-  }, [allTasks]);
+    onStateChange({ rangeStart: format(min, 'yyyy-MM-dd'), rangeEnd: format(max, 'yyyy-MM-dd') });
+  }, [allTasks, state.projectId, onStateChange]);
 
   const selectedTaskId = selectedTask?.id ?? null;
 
@@ -268,21 +289,58 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
     if (fresh && fresh !== selectedTask) setSelectedTask(fresh);
   }, [allTasks, selectedTask]);
 
-  // Deep link from the global palette: /tasks?taskId=<id>. Resolve it once the
-  // task list is loaded, then drop the query so a refresh never reopens it.
+  // A manual task selection supersedes any stale deep-link notice, but the
+  // deep-link effect itself must not be wiped by this cleanup.
+  const skipNoticeClearRef = useRef(false);
+
+  // Deep link from the global palette / notes: /tasks?taskId=<id>. Always
+  // resolve from the full workspace task set (never the filtered array), then
+  // explain if the task is outside the currently displayed scope.
   const urlTaskId = new URLSearchParams(location.search).get('taskId');
   useEffect(() => {
     if (!urlTaskId || allTasksQ.isLoading) return;
     const marker = `${location.key}:${urlTaskId}`;
     if (openedFromUrlRef.current === marker) return;
-    const hit = allTasks.find((t) => t.id === urlTaskId);
-    if (hit) setSelectedTask(hit);
     openedFromUrlRef.current = marker;
+    skipNoticeClearRef.current = true;
+    // Resolve from the complete set, not from visibleTasks/projectScoped.
+    const hit = allTasks.find((t) => t.id === urlTaskId);
+    if (hit) {
+      setSelectedTask(hit);
+      setScopeNotice(taskInScope(hit, state, focusNow) ? null : 'out-of-scope');
+    } else {
+      setSelectedTask(null);
+      setScopeNotice('not-found');
+    }
+    // Remove the param without closing the detail panel.
     const params = new URLSearchParams(location.search);
     params.delete('taskId');
     const search = params.toString();
     navigate({ pathname: location.pathname, search: search ? `?${search}` : '' }, { replace: true });
-  }, [urlTaskId, allTasksQ.isLoading, allTasks, location.key, location.pathname, location.search, navigate, setSelectedTask]);
+  }, [urlTaskId, allTasksQ.isLoading, allTasks, location.key, location.pathname, location.search, navigate, setSelectedTask, state, focusNow]);
+
+  useEffect(() => {
+    if (skipNoticeClearRef.current) { skipNoticeClearRef.current = false; return; }
+    setScopeNotice(null);
+  }, [selectedTask?.id]);
+
+  const revealSelectedTask = useCallback(() => {
+    const task = selectedTask;
+    if (!task) return;
+    const patch: Partial<TaskWorkbenchState> = { projectId: task.projectId, todayOnly: false };
+    if (state.view === 'calendar' && task.startDate) {
+      patch.calendarDate = format(new Date(task.startDate), 'yyyy-MM-dd');
+    }
+    if (state.view === 'gantt' && task.startDate) {
+      const s = format(new Date(task.startDate), 'yyyy-MM-dd');
+      patch.rangeStart = s;
+      patch.rangeEnd = task.endDate
+        ? format(new Date(task.endDate), 'yyyy-MM-dd')
+        : s;
+    }
+    onStateChange(patch);
+    setScopeNotice(null);
+  }, [selectedTask, state.view, onStateChange]);
 
   if (projectsQ.isLoading || allTasksQ.isLoading) {
     return (
@@ -311,6 +369,19 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
   return (
     <div className="tasks-view">
       <div className="tasks-main">
+        {scopeNotice === 'out-of-scope' && selectedTask && (
+          <div className="tasks-scope-notice">
+            <span>该任务不在当前显示范围</span>
+            <button className="btn-ghost sm" onClick={revealSelectedTask}>显示此任务</button>
+            <button className="icon-btn" title="关闭提示" onClick={() => setScopeNotice(null)}><X size={14} /></button>
+          </div>
+        )}
+        {scopeNotice === 'not-found' && (
+          <div className="tasks-scope-notice is-error">
+            <span>任务不存在或当前无权访问</span>
+            <button className="icon-btn" title="关闭提示" onClick={() => setScopeNotice(null)}><X size={14} /></button>
+          </div>
+        )}
         {reviewOpen && (
           <div className="tasks-review">
             <b>过去 7 天回顾</b>
@@ -324,41 +395,61 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
           <div className="tasks-viewswitch segmented active-pill" ref={viewPill.containerRef}>
             <span className="segmented-pill" style={viewPill.pillStyle} aria-hidden="true" />
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
-              <button key={id} className={view === id ? 'active' : ''} onClick={() => setView(id)}>
+              <button key={id} className={view === id ? 'active' : ''} onClick={() => onStateChange({ view: id })}>
                 <Icon size={14} /> {label}
               </button>
             ))}
           </div>
 
-          {filter.startsWith('p_') && (
-            <div className="tasks-filter-chip">
-              <span
-                className="tasks-filter-chip-dot"
-                style={{ background: projects.find((p) => `p_${p.id}` === filter)?.color }}
-              />
-              项目：{projects.find((p) => `p_${p.id}` === filter)?.name ?? '已选项目'}
-              <button className="tasks-filter-chip-clear" title="清除筛选" onClick={() => onFilterChange?.('all')}>
-                <X size={13} /> 清除筛选
+          <div className="tasks-filter-chip">
+            <span className="tasks-filter-chip-dot" style={{ background: state.projectId ? projects.find((p) => p.id === state.projectId)?.color : undefined }} />
+            {state.projectId ? (projects.find((p) => p.id === state.projectId)?.name ?? '已选项目') : '全部项目'}
+            {state.projectId && (
+              <button className="tasks-filter-chip-clear" title="清除项目筛选" onClick={() => onStateChange({ projectId: null })}>
+                <X size={13} /> 清除
               </button>
-            </div>
-          )}
+            )}
+          </div>
 
           <div className="tasks-toolbar-right">
+            {view === 'kanban' && (
+              <label className="tasks-toggle">
+                <input
+                  type="checkbox"
+                  checked={state.todayOnly}
+                  onChange={(e) => onStateChange({ todayOnly: e.target.checked })}
+                />
+                仅看今日关注
+                {state.todayOnly && (
+                  <button className="tasks-toggle-clear" onClick={() => onStateChange({ todayOnly: false })}>清除</button>
+                )}
+              </label>
+            )}
+            {(view === 'calendar' || view === 'gantt') && (
+              <label className="tasks-toggle">
+                <input
+                  type="checkbox"
+                  checked={state.showCompleted}
+                  onChange={(e) => onStateChange({ showCompleted: e.target.checked })}
+                />
+                显示已完成
+              </label>
+            )}
             <button className={`ghost sm${reviewOpen ? ' is-active' : ''}`} onClick={() => setReviewOpen((v) => !v)}>周回顾</button>
             {view === 'calendar' ? (
               <div className="tasks-calnav">
-                <button className="icon-btn" onClick={() => setCurrentDate((d) => calendarMode === 'month' ? addMonths(d, -1) : addDays(d, calendarMode === 'week' ? -7 : -1))}>
+                <button className="icon-btn" onClick={() => onStateChange({ calendarDate: format(calendarMode === 'month' ? addMonths(currentDate, -1) : addDays(currentDate, calendarMode === 'week' ? -7 : -1), 'yyyy-MM-dd') })}>
                   <ChevronLeft size={18} />
                 </button>
                 <span className="tasks-calnav-label">
                   {format(currentDate, calendarMode === 'month' ? 'yyyy年 MM月' : 'yyyy年 MM月 dd日')}
                 </span>
-                <button className="icon-btn" onClick={() => setCurrentDate((d) => calendarMode === 'month' ? addMonths(d, 1) : addDays(d, calendarMode === 'week' ? 7 : 1))}>
+                <button className="icon-btn" onClick={() => onStateChange({ calendarDate: format(calendarMode === 'month' ? addMonths(currentDate, 1) : addDays(currentDate, calendarMode === 'week' ? 7 : 1), 'yyyy-MM-dd') })}>
                   <ChevronRight size={18} />
                 </button>
                 <div className="tasks-mode-switch">
                   {(['day', 'week', 'month'] as CalendarMode[]).map((m) => (
-                    <button key={m} className={calendarMode === m ? 'active' : ''} onClick={() => setCalendarMode(m)}>
+                    <button key={m} className={calendarMode === m ? 'active' : ''} onClick={() => onStateChange({ calendarMode: m })}>
                       {m === 'day' ? '日' : m === 'week' ? '周' : '月'}
                     </button>
                   ))}
@@ -370,9 +461,9 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
                 <span className="muted">包含无日期任务</span>
                 <button className="btn-ghost sm" onClick={handleAutoFitRange}>自动伸缩范围</button>
                 <div className="tasks-range-inputs">
-                  <input type="date" value={filterStart} onChange={(e) => setFilterStart(e.target.value)} />
+                  <input type="date" value={filterStart} onChange={(e) => onStateChange({ rangeStart: e.target.value })} />
                   <span className="muted">至</span>
-                  <input type="date" value={filterEnd} onChange={(e) => setFilterEnd(e.target.value)} />
+                  <input type="date" value={filterEnd} onChange={(e) => onStateChange({ rangeEnd: e.target.value })} />
                 </div>
               </div>
             ) : null}
@@ -386,7 +477,10 @@ export function TasksView({ workspace, filter, selectedTask, onSelectTask, onFil
         <div className="tasks-canvas">
           {view === 'calendar' && (
             <CalendarView
-              tasks={visibleTasks}
+              tasks={calendarTasks}
+              lookupTasks={calendarLookupTasks}
+              candidateCount={candidateCount}
+              workspaceId={workspaceId}
               projects={projects}
               onTaskUpdate={updateTaskHandler}
               onSelectTask={setSelectedTask}

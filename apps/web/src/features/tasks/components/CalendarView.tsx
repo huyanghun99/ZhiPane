@@ -1,13 +1,21 @@
 import { useMemo, useState, useEffect, useRef } from 'react';
 import { Check, Circle } from 'lucide-react';
 import type { Task, Project, CalendarMode } from '../api';
+import { isPlacedTask } from '../taskSelectors';
+import { buildCopyPatch, buildMovePatch, canScheduleTask } from '../calendarTaskPatch';
 import {
   format, addDays, startOfDay, startOfWeek, startOfMonth, endOfMonth, endOfWeek,
   eachDayOfInterval, isSameDay, isSameMonth
 } from '../dateUtils';
 
 interface CalendarViewProps {
+  /** Events to draw (project-scoped, includes completed). */
   tasks: Task[];
+  /** Full project-scoped tasks for duration lookup during drops. */
+  lookupTasks: Task[];
+  /** Unscheduled candidates — only used for the empty-state hint. */
+  candidateCount?: number;
+  workspaceId?: string;
   projects: Project[];
   onTaskUpdate: (taskId: string, updates: Partial<Task>) => void;
   onSelectTask: (task: Task) => void;
@@ -23,18 +31,13 @@ const SLOT_HEIGHT = 60;   // px per hour
 const SNAP_INTERVAL = 15; // minutes
 const WEEK_DAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
-/** A task occupies the calendar grid when it has a start and is scheduled/done. */
-function isPlaced(t: Task) {
-  return !!t.startDate && (t.status === 'scheduled' || t.status === 'done');
-}
-
 /**
  * Lay overlapping tasks out side by side: greedily pack into columns where each
  * column holds tasks that don't overlap, then split the width between columns.
  */
 function calculateOverlap(tasks: Task[], day: Date) {
   const dayTasks = tasks
-    .filter((t) => isPlaced(t) && isSameDay(t.startDate!, day))
+    .filter((t) => isPlacedTask(t) && isSameDay(t.startDate!, day))
     .sort((a, b) => new Date(a.startDate!).getTime() - new Date(b.startDate!).getTime());
 
   const layout: Record<string, { left: string; width: string; zIndex: number }> = {};
@@ -71,7 +74,8 @@ function calculateOverlap(tasks: Task[], day: Date) {
 }
 
 export function CalendarView({
-  tasks, projects, onTaskUpdate, onSelectTask, onAddTask, onDuplicateTask, date, mode, selectedTaskId
+  tasks, lookupTasks, candidateCount = 0, workspaceId, projects,
+  onTaskUpdate, onSelectTask, onAddTask, onDuplicateTask, date, mode, selectedTaskId
 }: CalendarViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [now, setNow] = useState(new Date());
@@ -146,8 +150,12 @@ export function CalendarView({
     const taskId = e.dataTransfer.getData('taskId') || e.dataTransfer.getData('text/plain');
     if (!taskId) return;
 
-    const task = tasks.find((t) => t.id === taskId);
-    const duration = task?.estimatedDuration || 60;
+    // Drop sources may be sidebar candidates not present in the drawn event
+    // array; resolve from the project-scoped lookup set. Unknown / cancelled /
+    // cross-workspace ids are ignored rather than silently writing a 60-min block.
+    const task = lookupTasks.find((t) => t.id === taskId) ?? tasks.find((t) => t.id === taskId);
+    if (!canScheduleTask(task, workspaceId)) return;
+    const duration = task.estimatedDuration || 60;
 
     let start: Date;
     if (mode === 'month') {
@@ -169,15 +177,13 @@ export function CalendarView({
       start.setHours(Math.floor(snapped / 60), snapped % 60, 0, 0);
     }
 
-    const end = new Date(start.getTime() + duration * 60000);
-    const patch: Partial<Task> = {
-      status: 'scheduled',
-      startDate: start.toISOString(),
-      endDate: end.toISOString()
-    };
-    // Ctrl/Cmd-drag copies instead of moving.
-    if (e.ctrlKey || e.metaKey) onDuplicateTask(taskId, patch);
-    else onTaskUpdate(taskId, { ...patch, progress: 0 });
+    // Ctrl/Cmd-drag explicitly creates a new task; a normal drag keeps the
+    // source's progress and (if completed) its completion state.
+    if (e.ctrlKey || e.metaKey) {
+      onDuplicateTask(taskId, buildCopyPatch(task, start, duration));
+    } else {
+      onTaskUpdate(taskId, buildMovePatch(task, start, duration));
+    }
   };
 
   const isTodayVisible = daysToShow.some((d) => isSameDay(d, now));
@@ -227,7 +233,7 @@ export function CalendarView({
           <div className="cal-overlay-grid" style={{ gridTemplateColumns: `repeat(${daysToShow.length}, 1fr)` }}>
             {daysToShow.map((day, i) => {
               const layout = calculateOverlap(tasks, day);
-              const dayTasks = tasks.filter((t) => isPlaced(t) && isSameDay(t.startDate!, day));
+              const dayTasks = tasks.filter((t) => isPlacedTask(t) && isSameDay(t.startDate!, day));
               return (
                 <div
                   key={i}
@@ -328,7 +334,7 @@ export function CalendarView({
             <div key={d} className="cal-month-dow">{d}</div>
           ))}
           {days.map((day) => {
-            const dayTasks = tasks.filter((t) => isPlaced(t) && isSameDay(t.startDate!, day));
+            const dayTasks = tasks.filter((t) => isPlacedTask(t) && isSameDay(t.startDate!, day));
             return (
               <div
                 key={day.toISOString()}
@@ -376,8 +382,17 @@ export function CalendarView({
     );
   };
 
+  const noEvents = tasks.length === 0;
+
   return (
     <div className="cal-view">
+      {noEvents && (
+        <div className="cal-empty-events">
+          <span>当前范围没有已排期事件。{candidateCount > 0
+            ? `侧栏还有 ${candidateCount} 个待排期任务，拖动即可安排。`
+            : '待排期池也是空的，可先新建任务。'}</span>
+        </div>
+      )}
       {mode !== 'month' && (
         <div className="cal-daybar" style={{ paddingLeft: 50 }}>
           {daysToShow.map((day) => (

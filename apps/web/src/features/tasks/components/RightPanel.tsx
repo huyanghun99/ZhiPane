@@ -13,6 +13,7 @@ import {
 import { api, post, listSpaces } from '../../../api';
 import { useToast } from '../../../components/Toast';
 import { urls } from '../../../nav';
+import { setBlockScroll } from '../../../editor/scrollTo';
 import type { Space } from '../../../types';
 import { addDays, format } from '../dateUtils';
 
@@ -38,20 +39,26 @@ const RELATION_GROUPS: { key: TaskPageRelation; label: string }[] = [
 ];
 
 type PageGroup = { spaceId: string; spaceName: string; pages: { id: string; title: string }[] };
-type PagePickerData = { groups: PageGroup[]; activeSpaces: Space[] };
+type CreateKind = 'link' | 'output';
+type FailedLink = { pageId: string; title: string; relation: TaskPageRelation };
 
 /**
- * Multi-select task ↔ note links. The picker lists pages from *every* active
- * space of the current workspace (grouped by space); it never falls back to a
- * hard-coded "first space" when the task has no explicit space.
+ * Multi-select task ↔ note links. Note creation always resolves an explicit
+ * target space: task space first, then the workspace's remembered space, and
+ * otherwise asks the user instead of silently using the first space.
  */
-function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: string }) {
+function TaskLinks({ workspaceId, taskId, spaceId: taskSpaceId, taskTitle, taskNotes }: {
+  workspaceId: string; taskId: string; spaceId: string | null; taskTitle: string; taskNotes: string | null;
+}) {
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [relation, setRelation] = useState<TaskPageRelation>('reference');
   const [pageQuery, setPageQuery] = useState('');
+  const [pendingCreate, setPendingCreate] = useState<CreateKind | null>(null);
+  const [failedLink, setFailedLink] = useState<FailedLink | null>(null);
+  const [lastCreated, setLastCreated] = useState<{ pageId: string; title: string } | null>(null);
 
   const linksQ = useQuery({
     queryKey: ['task-links', workspaceId, taskId],
@@ -59,37 +66,51 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
   });
   const links = linksQ.data?.links ?? [];
 
-  // Listing pages needs one request per space, so only load them when the
-  // picker is actually opened instead of on every task selection.
-  const pagesQ = useQuery<PagePickerData>({
+  const spacesQ = useQuery<{ spaces: Space[] }>({
+    queryKey: ['task-note-spaces', workspaceId],
+    queryFn: () => listSpaces(workspaceId)
+  });
+  const validSpaces = useMemo(
+    () => (spacesQ.data?.spaces ?? []).filter((s: Space) => s.lifecycleStatus !== 'archived'),
+    [spacesQ.data]
+  );
+  const memoryKey = `zhipane:task-note-space:${workspaceId}`;
+  const rememberedSpaceId = (() => {
+    try { return localStorage.getItem(memoryKey); } catch { return null; }
+  })();
+  const explicitSpaceId = taskSpaceId && validSpaces.some((s) => s.id === taskSpaceId)
+    ? taskSpaceId
+    : rememberedSpaceId && validSpaces.some((s) => s.id === rememberedSpaceId)
+      ? rememberedSpaceId
+      : null;
+  const rememberSpace = (spaceId: string) => {
+    try { localStorage.setItem(memoryKey, spaceId); } catch { /* storage disabled */ }
+  };
+
+  const pagesQ = useQuery<PageGroup[]>({
     queryKey: ['workspace-page-groups', workspaceId],
     enabled: pickerOpen,
-    queryFn: async () => {
-      const { spaces } = await listSpaces(workspaceId);
-      const active: Space[] = spaces.filter((s: Space) => s.lifecycleStatus !== 'archived');
-      const groups: PageGroup[] = await Promise.all(active.map(async (s: Space) => {
-        const { pages } = await api<{ pages: { id: string; title: string }[] }>(`/api/pages?spaceId=${s.id}`);
-        return { spaceId: s.id, spaceName: s.name, pages };
-      }));
-      return { groups: groups.filter((g: PageGroup) => g.pages.length > 0), activeSpaces: active };
-    }
+    queryFn: () => Promise.all(validSpaces.map(async (s) => {
+      const { pages } = await api<{ pages: { id: string; title: string }[] }>(`/api/pages?spaceId=${s.id}`);
+      return { spaceId: s.id, spaceName: s.name, pages };
+    }))
   });
+  const groups = pagesQ.data ?? [];
 
   const q = pageQuery.trim().toLowerCase();
   const candidates = useMemo(() => {
-    const all = (pagesQ.data?.groups ?? []).flatMap((g) =>
-      g.pages.map((p) => ({ ...p, spaceName: g.spaceName }))
-    );
+    const all = groups.flatMap((g) => g.pages.map((p) => ({ ...p, spaceName: g.spaceName })));
     return (q ? all.filter((p) => p.title.toLowerCase().includes(q)) : all).slice(0, 30);
-  }, [pagesQ.data, q]);
-  const hasExactMatch = (pagesQ.data?.groups ?? []).some((g) =>
-    g.pages.some((p) => p.title.trim().toLowerCase() === q)
-  );
+  }, [groups, q]);
+  const hasExactMatch = groups.some((g) => g.pages.some((p) => p.title.trim().toLowerCase() === q));
 
   const invalidate = useCallback(() => {
     qc.invalidateQueries({ queryKey: ['task-links', workspaceId, taskId] });
-    // The note-side panel renders the same links from a different endpoint.
     qc.invalidateQueries({ queryKey: ['page-tasks'] });
+    qc.invalidateQueries({ queryKey: ['tasks-all', workspaceId] });
+    qc.invalidateQueries({ queryKey: ['page-tree', workspaceId] });
+    qc.invalidateQueries({ queryKey: ['workspace-page-groups', workspaceId] });
+    qc.invalidateQueries({ queryKey: ['task-note-spaces', workspaceId] });
   }, [qc, workspaceId, taskId]);
 
   const addMut = useMutation({
@@ -103,31 +124,118 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
     onSuccess: invalidate,
     onError: (e: Error) => toast.error(`移除失败：${e.message}`)
   });
+  const retryLinkMut = useMutation({
+    mutationFn: (link: FailedLink) => linkTaskPage(workspaceId, taskId, {
+      pageId: link.pageId, relationType: link.relation
+    }),
+    onSuccess: () => { setFailedLink(null); invalidate(); toast.success('已重新关联笔记'); },
+    onError: (e: Error) => toast.error(`重试关联失败：${e.message}`)
+  });
 
-  const createAndLinkMut = useMutation({
-    mutationFn: async (title: string) => {
-      const spaceId = pagesQ.data?.activeSpaces?.[0]?.id;
-      if (!spaceId) throw new Error('当前工作区没有可用空间');
-      const { page } = await post<{ page: { id: string } }>('/api/pages', { spaceId, title, textContent: '' });
-      await linkTaskPage(workspaceId, taskId, { pageId: page.id, relationType: relation });
-      return page;
-    },
-    onSuccess: (page) => {
+  const createNote = async (kind: CreateKind, spaceId: string, title: string) => {
+    const output = kind === 'output';
+    const noteRelation: TaskPageRelation = output ? 'output' : relation;
+    const source = links.find((l) => l.relationType === 'source');
+    const sourceLine = source ? `来源页面：${source.title || '来源笔记'}（/p/${source.pageId}）` : '';
+    const body = output
+      ? `成果：${taskTitle}\n\n任务说明：${taskNotes || '（暂无说明）'}\n${sourceLine}\n\n成果记录：\n`
+      : '';
+    try {
+      const { page } = await post<{ page: { id: string } }>('/api/pages', {
+        spaceId,
+        title,
+        textContent: body,
+        ...(output ? {
+          contentJson: {
+            type: 'doc',
+            content: [
+              { type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: `成果：${taskTitle}` }] },
+              { type: 'paragraph', content: [{ type: 'text', text: `任务说明：${taskNotes || '（暂无说明）'}` }] },
+              ...(source ? [{
+                type: 'paragraph',
+                content: [
+                  { type: 'text', text: '来源页面：' },
+                  { type: 'text', text: source.title || '来源笔记', marks: [{ type: 'link', attrs: { href: `/p/${source.pageId}` } }] }
+                ]
+              }] : []),
+              { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '成果记录' }] },
+              { type: 'paragraph' }
+            ]
+          }
+        } : {})
+      });
+      rememberSpace(spaceId);
+      setLastCreated({ pageId: page.id, title });
+      await invalidate();
+      try {
+        await linkTaskPage(workspaceId, taskId, { pageId: page.id, relationType: noteRelation });
+        setFailedLink(null);
+        toast.success(output ? '已生成成果笔记' : '已新建并关联笔记');
+      } catch {
+        setFailedLink({ pageId: page.id, title, relation: noteRelation });
+        toast.error('笔记已创建，但关联失败：可打开笔记或重试关联');
+      }
       setPageQuery('');
       setPickerOpen(false);
-      invalidate();
-      toast.success('已新建并关联笔记');
-      navigate(urls.page(page.id));
-    },
-    onError: (e: Error) => toast.error(`新建关联失败：${e.message}`)
-  });
+      setPendingCreate(null);
+    } catch (e) {
+      toast.error(`创建笔记失败：${(e as Error).message}`);
+    }
+  };
+
+  const requestCreate = (kind: CreateKind) => {
+    const title = kind === 'output' ? `成果：${taskTitle}` : pageQuery.trim();
+    if (!title) return;
+    if (!explicitSpaceId) {
+      setPendingCreate(kind);
+      return;
+    }
+    void createNote(kind, explicitSpaceId, title);
+  };
 
   return (
     <div className="rp-section rp-links">
       <div className="rp-section-head">
         <label><Link2 size={12} /> 关联笔记</label>
-        <button className="ghost sm" onClick={() => setPickerOpen((v) => !v)}>+ 添加关联笔记</button>
+        <div className="rp-link-head-actions">
+          <button className="ghost sm" onClick={() => requestCreate('output')}>+ 生成成果笔记</button>
+          <button className="ghost sm" onClick={() => setPickerOpen((v) => !v)}>+ 添加关联笔记</button>
+        </div>
       </div>
+
+      {pendingCreate && !explicitSpaceId && (
+        <div className="rp-link-space-pick">
+          <div className="rp-link-empty">选择新建笔记的目标空间</div>
+          {spacesQ.isLoading && <div className="rp-link-empty">加载空间…</div>}
+          {validSpaces.map((s) => (
+            <button
+              key={s.id}
+              className="rp-link-candidate"
+              onClick={() => {
+                const kind = pendingCreate;
+                void createNote(kind, s.id, kind === 'output' ? `成果：${taskTitle}` : pageQuery.trim());
+              }}
+            >
+              <FileText size={12} /> {s.name}
+            </button>
+          ))}
+          <button className="rp-link-candidate" onClick={() => setPendingCreate(null)}>取消</button>
+        </div>
+      )}
+
+      {lastCreated && (
+        <div className="rp-link-row rp-link-created">
+          <span className="muted small">已创建「{lastCreated.title}」</span>
+          <button className="rp-link-open" onClick={() => navigate(urls.page(lastCreated.pageId))}>打开笔记</button>
+        </div>
+      )}
+      {failedLink && (
+        <div className="rp-link-row rp-link-failed">
+          <span className="muted small">笔记已创建，关联未完成</span>
+          <button className="rp-link-open" onClick={() => navigate(urls.page(failedLink.pageId))}>打开笔记</button>
+          <button className="ghost sm" disabled={retryLinkMut.isPending} onClick={() => retryLinkMut.mutate(failedLink)}>重试关联</button>
+        </div>
+      )}
 
       {pickerOpen && (
         <div className="rp-link-picker">
@@ -164,8 +272,8 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
               {q && !hasExactMatch && (
                 <button
                   className="rp-link-create"
-                  disabled={createAndLinkMut.isPending}
-                  onClick={() => createAndLinkMut.mutate(pageQuery.trim())}
+                  disabled={!!pendingCreate}
+                  onClick={() => requestCreate('link')}
                 >
                   <PlusCircle size={13} /> 新建笔记「{pageQuery.trim()}」并关联
                 </button>
@@ -189,7 +297,15 @@ function TaskLinks({ workspaceId, taskId }: { workspaceId: string; taskId: strin
             <div className="rp-link-group-head">{g.label}<span>{group.length}</span></div>
             {group.map((l) => (
               <div key={l.linkId} className="rp-link-row">
-                <button className="rp-link-open" onClick={() => navigate(urls.page(l.pageId))}>
+                <button className="rp-link-open" onClick={() => {
+                  // Only source links carry a block identity. Reference/output
+                  // links keep opening the whole page.
+                  const target = l.relationType === 'source' && l.sourceBlockId
+                    ? `${urls.page(l.pageId)}?blockId=${l.sourceBlockId}`
+                    : urls.page(l.pageId);
+                  if (l.relationType === 'source' && l.sourceBlockId) setBlockScroll(l.pageId, l.sourceBlockId);
+                  navigate(target);
+                }}>
                   <FileText size={12} />
                   <span>{l.title || '未命名笔记'}</span>
                 </button>
@@ -502,7 +618,14 @@ export function RightPanel({
               </div>
             )}
 
-            <TaskLinks key={task.id} workspaceId={workspaceId} taskId={task.id} />
+            <TaskLinks
+              key={task.id}
+              workspaceId={workspaceId}
+              taskId={task.id}
+              spaceId={task.spaceId}
+              taskTitle={task.title}
+              taskNotes={task.notes}
+            />
 
             <div className="rp-field">
               <label><Briefcase size={10} /> 所属项目</label>

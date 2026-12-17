@@ -538,19 +538,27 @@ function TasksTab({ workspaceId, pageId }: { workspaceId: string; pageId: string
           <p className="muted small">还没有关联任务，可从下方直接创建。</p>
         )}
         {tasks.map((t) => (
-          <div key={t.linkId} className="rp-task-row">
-            <button
-              className={`home-check${t.status === 'done' ? ' checked' : ''}`}
-              title={t.status === 'done' ? '标记为未完成' : '标记完成'}
-              onClick={() => toggleMut.mutate(t)}
-            >
-              {t.status === 'done' ? <Check size={13} /> : <CheckSquare size={13} />}
-            </button>
-            <button className="rp-task-open" onClick={() => navigate(`${urls.tasks()}?taskId=${t.taskId}`)}>
-              <span className={t.status === 'done' ? 'rp-task-done' : ''}>{t.title}</span>
-              <small className="muted">{TASK_STATUS_LABEL[t.status] ?? t.status}</small>
-            </button>
-          </div>
+          t.taskDeleted ? (
+            <div key={t.linkId} className="rp-task-row rp-task-tombstone" title="原任务已删除，正文中的待办仍保留">
+              <span className="rp-task-deleted-mark">—</span>
+              <span className="muted">{t.title} · 任务已删除</span>
+            </div>
+          ) : (
+            <div key={t.linkId} className="rp-task-row">
+              <button
+                className={`home-check${t.status === 'done' ? ' checked' : ''}`}
+                title={t.status === 'done' ? '标记为未完成' : '标记完成'}
+                disabled={toggleMut.isPending}
+                onClick={() => toggleMut.mutate(t)}
+              >
+                {t.status === 'done' ? <Check size={13} /> : <CheckSquare size={13} />}
+              </button>
+              <button className="rp-task-open" onClick={() => navigate(`${urls.tasks()}?taskId=${t.taskId}`)}>
+                <span className={t.status === 'done' ? 'rp-task-done' : ''}>{t.title}</span>
+                <small className="muted">{t.status === 'done' ? '已完成' : (TASK_STATUS_LABEL[t.status] ?? t.status)}</small>
+              </button>
+            </div>
+          )
         ))}
         <div className="rp-task-add">
           <input

@@ -64,7 +64,7 @@ export interface Task {
 /** GTD buckets shown in the sidebar and as kanban columns. */
 export const GTD_COLUMNS: { key: TaskStatus; label: string; hint: string }[] = [
   { key: 'inbox', label: '收件箱', hint: '临时捕获，待处理' },
-  { key: 'today', label: '今日', hint: '今天要做的' },
+  { key: 'today', label: '今日计划', hint: '手动安排的今日任务' },
   { key: 'next', label: '下一步', hint: '可立即行动' },
   { key: 'scheduled', label: '已排期', hint: '已安排到日历' },
   { key: 'waiting', label: '等待中', hint: '等待他人/外部' },
@@ -158,6 +158,7 @@ export interface TaskPageLink {
   title: string;
   spaceId: string;
   relationType: TaskPageRelation;
+  sourceBlockId: string | null;
   updatedAt: string;
 }
 
@@ -171,6 +172,9 @@ export interface PageTaskLink {
   dueDate: string | null;
   projectId: string | null;
   relationType: TaskPageRelation;
+  sourceBlockId: string | null;
+  /** Only anchored source links keep a tombstone row for deleted tasks. */
+  taskDeleted?: boolean;
 }
 
 export function listTaskLinks(workspaceId: string, taskId: string): Promise<{ links: TaskPageLink[] }> {
@@ -195,6 +199,14 @@ export function createTaskFromPage(
   input: { title: string; status?: TaskStatus; priority?: TaskPriority; projectId?: string; dueDate?: string }
 ): Promise<{ task: Task }> {
   return post(`/api/pages/${pageId}/tasks`, wsBody(workspaceId, input));
+}
+
+/** Create/reuse a task for a saved note todo. Scope is derived from the page. */
+export function createTaskFromBlock(
+  pageId: string,
+  input: { sourceBlockId: string; contentVersion: number }
+): Promise<{ task: Task; source: { pageId: string; sourceBlockId: string }; reused: boolean }> {
+  return post(`/api/pages/${pageId}/tasks/from-block`, input);
 }
 
 // ------------------------------------------------------------------- AI

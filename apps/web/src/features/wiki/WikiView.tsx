@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAdaptivePolling } from '../../hooks/useAdaptivePolling';
 import { Archive, Brain, Check, ChevronRight, Layers, Link2, Network, Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Trash2, X, Zap } from 'lucide-react';
 import { api, post, consolidateSpace, getJob, skipPageLlm, updateTopic, archiveTopic, reactivateTopic, deleteTopic } from '../../api';
+import { wikiUrl, parseWikiTab, type WikiTab } from '../../nav';
 import { GraphView } from '../../GraphView';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
@@ -102,9 +103,19 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const toast = useToast();
   const dialog = useDialog();
   const location = useLocation();
-  // Knowledge work starts from the readable topic index; the inbox is a
-  // processing queue, not the front door of the Wiki.
-  const [tab, setTab] = useState<'inbox' | 'suggestions' | 'topics' | 'graph'>('topics');
+  const navigate = useNavigate();
+  // The tab is derived from the URL, never mirrored into local state: browser
+  // back/forward, refresh and space switches all restore it without an effect
+  // that could fight `navigate`. Missing/invalid => topics.
+  const search = new URLSearchParams(location.search);
+  const topicIdParam = search.get('topicId');
+  const tab: WikiTab = topicIdParam ? 'topics' : parseWikiTab(search.get('tab'));
+  const selectTab = useCallback((next: WikiTab) => {
+    if (next === tab) return;
+    // Leaving topics drops the detail-only topicId so it can never leak into
+    // another tab or a later space switch.
+    navigate(wikiUrl(space.id, next, next === 'topics' ? topicIdParam : null));
+  }, [navigate, space.id, tab, topicIdParam]);
   // Phase B3.2: Topic list dimension filters (lifecycle + source).
   const [topicLifecycle, setTopicLifecycle] = useState<'active' | 'archived'>('active');
   const [topicSource, setTopicSource] = useState<'all' | 'ai' | 'user'>('all');
@@ -299,15 +310,22 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   /* ----------------------------------------------------- Topics ---------- */
   const [activeTopic, setActiveTopic] = useState<WikiTopic | null>(null);
 
-  // Deep link from the note right panel: ?topicId=<id> selects that topic.
+  // Deep link from the note right panel: ?topicId=<id> selects that topic and
+  // forces the topics tab (see `tab` above).
   useEffect(() => {
-    const tid = new URLSearchParams(location.search).get('topicId');
-    if (!tid) return;
-    const hit = topics.find((t) => t.id === tid);
+    if (!topicIdParam) return;
+    const hit = topics.find((t) => t.id === topicIdParam);
     if (!hit) return;
-    setTab('topics');
-    setActiveTopic((prev) => prev?.id === tid ? prev : hit);
-  }, [location.search, topics]);
+    setActiveTopic((prev) => prev?.id === hit.id ? prev : hit);
+  }, [topicIdParam, topics]);
+
+  // Topic detail state is only meaningful on the topics tab.
+  useEffect(() => {
+    if (tab !== 'topics') {
+      setActiveTopic(null);
+      setEditingTitle(false);
+    }
+  }, [tab]);
 
   const { data: topicSources } = useQuery<{ sources: { id: string; title: string }[] }>({
     queryKey: ['topic-sources', activeTopic?.id], enabled: !!activeTopic,
@@ -409,7 +427,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
 
-  const TABS: { key: typeof tab; label: string; icon: React.ReactNode; count: number }[] = [
+  const TABS: { key: WikiTab; label: string; icon: React.ReactNode; count: number }[] = [
     { key: 'inbox', label: '待整理', icon: <Layers size={16} />, count: inbox.length },
     { key: 'suggestions', label: '整理建议', icon: <Brain size={16} />, count: visibleSuggestions.length },
     { key: 'topics', label: '知识主题', icon: <Network size={16} />, count: topics.length },
@@ -434,7 +452,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
       )}
       <div className="wiki-tabs">
         {TABS.map((t) => (
-          <button key={t.key} className={`wiki-tab${tab === t.key ? ' active' : ''}`} onClick={() => setTab(t.key)}>
+          <button key={t.key} className={`wiki-tab${tab === t.key ? ' active' : ''}`} onClick={() => selectTab(t.key)}>
             {t.icon}<span>{t.label}</span>{t.count > 0 && <span className="tab-count">{t.count}</span>}
           </button>
         ))}

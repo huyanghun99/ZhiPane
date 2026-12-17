@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RotateCw } from 'lucide-react';
 import { api, post, put, archivePage } from '../../api';
@@ -15,9 +16,12 @@ import { useFavorites } from '../../hooks/useFavorites';
 import { useEditorStatus, type SaveState } from '../shell/editorStatus';
 import { useDeletePage } from './useDeletePage';
 import { loadDraft, saveDraft, clearDraft, draftEquals, type LocalDraft } from '../../editor/draft';
-import { consumePendingScroll, scrollEditorToText } from '../../editor/scrollTo';
+import {
+  consumeBlockScroll, consumePendingScroll, parseBlockTarget, scrollEditorToBlock, scrollEditorToText
+} from '../../editor/scrollTo';
 import { ConflictModal } from './ConflictModal';
 import { RevisionModal } from './RevisionModal';
+import { SaveBarrier, ensureSaved as ensureSavedPage } from './saveBarrier';
 import type { PageDetail, Space, TreeNode, Workspace } from '../../types';
 
 /**
@@ -43,6 +47,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
 }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const location = useLocation();
   const dialog = useDialog();
   const { setStatus } = useEditorStatus();
   const { isFavorite, toggle: toggleFavorite } = useFavorites();
@@ -124,6 +129,35 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     };
     tryScroll(0);
   }, [ek]);
+
+  // Task → note jumps carry a source anchor in the URL. Re-run on query changes
+  // so a second jump to another anchor on the same page also lands correctly.
+  const reportedBlockRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!page?.id) return;
+    const fromUrl = parseBlockTarget(location.search, page.id);
+    const blockId = fromUrl?.blockId ?? consumeBlockScroll(page.id);
+    if (!blockId) return;
+    const key = `${page.id}|${blockId}`;
+    let attempts = 0;
+    let timer: number | undefined;
+    const tryScroll = () => {
+      const root = document.querySelector('.editor-content') as HTMLElement | null;
+      if (scrollEditorToBlock(root, blockId)) return;
+      if (attempts < 6) {
+        attempts += 1;
+        timer = window.setTimeout(tryScroll, 250);
+        return;
+      }
+      // The row may have been deleted or reverted: still show the whole note.
+      if (!reportedBlockRef.current.has(key)) {
+        reportedBlockRef.current.add(key);
+        toast.info('来源待办已移动或删除，已打开整篇笔记');
+      }
+    };
+    tryScroll();
+    return () => { if (timer) window.clearTimeout(timer); };
+  }, [location.search, page?.id, ek, toast]);
 
   const patchTreeNode = useCallback((p: PageDetail) => {
     qc.setQueryData<{ tree: TreeNode[] }>(['page-tree', space.id], (old) => {
@@ -219,6 +253,30 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const saveNow = useCallback(() => {
     if (dirtyRef.current && !autoSave.isPending) autoSave.mutate();
   }, [autoSave]);
+
+  // Awaitable path for actions (e.g. linking a note todo to a task) that must
+  // not run against an unsaved snapshot. Coalesces concurrent callers onto one
+  // in-flight mutation; the ordinary `onSave(): void` contract is unchanged.
+  const barrierRef = useRef(new SaveBarrier());
+  const savePromiseRef = useRef<Promise<{ page: PageDetail }> | null>(null);
+  const autoSaveAsyncRef = useRef(autoSave.mutateAsync);
+  autoSaveAsyncRef.current = autoSave.mutateAsync;
+  const runSave = useCallback(() => {
+    if (!savePromiseRef.current) {
+      const pending = autoSaveAsyncRef.current().finally(() => { savePromiseRef.current = null; });
+      savePromiseRef.current = pending;
+    }
+    return savePromiseRef.current;
+  }, []);
+  const ensureSaved = useCallback((anchor: string) => ensureSavedPage(barrierRef.current, {
+    anchor,
+    pending: () => savePromiseRef.current,
+    savedSnapshot: () => savedSnapshotRef.current?.doc ?? null,
+    currentDoc: () => docRef.current,
+    savedPageDoc: (res) => res.page.contentJson as PMNode,
+    cleanPage: () => (!dirtyRef.current && !savePromiseRef.current && pageRef.current ? { page: pageRef.current } : null),
+    save: runSave
+  }), [runSave]);
 
   const savingRef = useRef(false);
   useEffect(() => { savingRef.current = autoSave.isPending; }, [autoSave.isPending]);
@@ -496,6 +554,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         pageId={page.id}
         onChange={({ contentJson }) => { pausedUntilEditRef.current = false; docRef.current = contentJson; setDoc(contentJson); setDirty(true); }}
         onSave={() => saveNow()}
+        onEnsureSaved={(sourceBlockId) => ensureSaved(sourceBlockId).then((res) => res.page)}
       />
 
       {conflict && (

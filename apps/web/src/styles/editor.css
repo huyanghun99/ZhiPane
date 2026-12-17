@@ -72,6 +72,36 @@
 .editor-content ul[data-type=taskList] { list-style: none; padding-left: 4px; }
 .editor-content ul[data-type=taskList] li { display: flex; gap: 8px; align-items: flex-start; }
 .editor-content ul[data-type=taskList] li > label { margin-top: 4px; }
+/* Linked todo node view: keep the checkbox/label/content structure editable. */
+.editor-content li.ml-task-item { display: flex; gap: 8px; align-items: flex-start; }
+.editor-content li.ml-task-item > .ml-task-check { margin-top: 3px; flex: 0 0 auto; }
+.editor-content li.ml-task-item > .ml-task-content { flex: 1 1 auto; min-width: 0; }
+.editor-content li.ml-task-item > .ml-task-content > * > p { margin: 0; }
+.editor-content li.ml-task-item.ml-task-linked > .ml-task-content > p > strong { font-weight: 600; }
+.ml-task-status {
+  display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto;
+  margin-top: 2px; padding: 1px 6px; border-radius: 999px;
+  font-size: 11px; line-height: 18px; color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.ml-task-status-done { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); }
+.ml-task-status-cancelled, .ml-task-status-deleted { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
+.ml-task-item-selected { outline: 2px solid color-mix(in srgb, var(--primary) 55%, transparent); border-radius: 4px; }
+.ml-task-action {
+  display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto;
+  margin-top: 1px; padding: 1px 5px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); color: var(--muted);
+  font-size: 11px; line-height: 18px; cursor: pointer;
+}
+.ml-task-action:hover, .ml-task-action:focus-visible { color: var(--primary); border-color: var(--primary); outline: none; }
+.ml-task-action:disabled { opacity: .5; cursor: default; }
+.ml-task-include { opacity: 0; transition: opacity var(--duration-fast) var(--ease-out); }
+.ml-task-item:hover .ml-task-include,
+.ml-task-item:focus-within .ml-task-include,
+.ml-task-include:focus-visible { opacity: 1; }
+@media (hover: none) { .ml-task-include { opacity: 1; } }
+.ml-task-detach { color: var(--danger); }
+.ml-task-open { color: var(--primary); }
 .editor-content table { border-collapse: collapse; width: 100%; margin: 8px 0; border-radius: 8px; }
 /* Compact by default: the old 8px padding + 1.75 line-height made single-line
    cells ~44px tall. Density is user-adjustable via the table toolbar. */
