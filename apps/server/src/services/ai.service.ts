@@ -188,18 +188,34 @@ class HybridAiProvider implements AiProvider {
   getLastUsage() { return this.chat.getLastUsage?.() ?? null; }
 }
 
+export type AiProviderMode = 'remote' | 'chat-only' | 'embedding-only' | 'local';
+
+/**
+ * Chat and embeddings are selected independently. Configuring only one of
+ * them must not disable the other: a chat-only setup should still answer with
+ * the real model (retrieval stays local), and an embedding-only setup should
+ * still vectorise remotely (generation stays local).
+ */
+export function selectProviderMode(cfg: ResolvedAiRuntime): AiProviderMode {
+  const embeddingApiKey = cfg.embeddingApiKey || cfg.apiKey;
+  const embeddingBaseUrl = cfg.embeddingBaseUrl || cfg.baseUrl;
+  const embeddingReady = !!embeddingApiKey && !!embeddingBaseUrl
+    && !!cfg.embeddingModel && cfg.embeddingModel !== 'mock-embedding';
+  const chatReady = cfg.driver !== 'mock' && !!cfg.apiKey && !!cfg.baseUrl;
+  if (chatReady && embeddingReady) return 'remote';
+  if (chatReady) return 'chat-only';
+  if (embeddingReady) return 'embedding-only';
+  return 'local';
+}
+
 function buildProvider(cfg: ResolvedAiRuntime): AiProvider {
   // Automated tests must never reach the network.
   if (process.env.NODE_ENV === 'test') return new MockAiProvider(DB_VECTOR_DIM);
 
   const embeddingBaseUrl = cfg.embeddingBaseUrl || cfg.baseUrl;
   const embeddingApiKey = cfg.embeddingApiKey || cfg.apiKey;
-  const chatReady = cfg.driver !== 'mock' && !!cfg.apiKey;
-  const embeddingReady = !!embeddingApiKey && !!embeddingBaseUrl
-    && !!cfg.embeddingModel && cfg.embeddingModel !== 'mock-embedding';
-
   const local = () => new MockAiProvider(DB_VECTOR_DIM);
-  const remote = () => new OpenAICompatibleProvider({
+  const remoteOptions = {
     baseUrl: cfg.baseUrl,
     apiKey: cfg.apiKey || embeddingApiKey,
     completionModel: cfg.completionModel,
@@ -207,12 +223,15 @@ function buildProvider(cfg: ResolvedAiRuntime): AiProvider {
     embeddingApiKey,
     embeddingModel: cfg.embeddingModel,
     embeddingDimension: DB_VECTOR_DIM
-  });
+  };
+  const remote = () => new OpenAICompatibleProvider(remoteOptions);
 
-  if (chatReady && embeddingReady) return remote();
-  // The common case for a locally-configured embedding-only setup.
-  if (embeddingReady) return new HybridAiProvider(local(), remote());
-  return local();
+  switch (selectProviderMode(cfg)) {
+    case 'remote': return remote();
+    case 'chat-only': return new HybridAiProvider(remote(), local());
+    case 'embedding-only': return new HybridAiProvider(local(), remote());
+    default: return local();
+  }
 }
 
 /**

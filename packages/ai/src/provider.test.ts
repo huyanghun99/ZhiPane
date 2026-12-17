@@ -79,6 +79,36 @@ describe('OpenAICompatibleProvider fetchWithRetry (Phase G S2)', () => {
   });
 });
 
+describe('reasoning-model responses', () => {
+  it('uses reasoning_content when content is empty', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonRes({
+      choices: [{ message: { content: '', reasoning_content: '这是回答' } }]
+    })));
+    expect(await makeProvider().generateText([{ role: 'user', content: 'hi' }])).toBe('这是回答');
+  });
+
+  it('streams normal content only, falling back to reasoning when no content arrives', async () => {
+    const sse = (chunks: unknown[]) => chunks
+      .map((c) => `data: ${JSON.stringify({ choices: [{ delta: c }] })}\n\n`)
+      .join('') + 'data: [DONE]\n\n';
+    const collect = async (body: string) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, {
+        status: 200, headers: { 'Content-Type': 'text/event-stream' }
+      })));
+      const out: string[] = [];
+      for await (const part of makeProvider().streamText([{ role: 'user', content: 'hi' }])) out.push(part);
+      return out.join('');
+    };
+
+    expect(await collect(sse([
+      { reasoning_content: '思考' }, { content: '正式回答' }
+    ]))).toBe('正式回答');
+    expect(await collect(sse([
+      { reasoning_content: '思考' }, { reasoning_content: '后的回答' }
+    ]))).toBe('思考后的回答');
+  });
+});
+
 describe('MockAiProvider topic naming regressions', () => {
   const mock = new MockAiProvider();
 

@@ -389,7 +389,11 @@ export class OpenAICompatibleProvider implements AiProvider {
     } else {
       this.lastUsage = null;
     }
-    return data?.choices?.[0]?.message?.content ?? '';
+    // Reasoning models (e.g. GLM flash) may put the whole reply in
+    // `reasoning_content` while leaving `content` empty. Never return a blank
+    // answer when the upstream actually responded.
+    const message = data?.choices?.[0]?.message ?? {};
+    return message.content || message.reasoning_content || '';
   }
 
   async *streamText(messages: AiMessage[]): AsyncGenerator<string> {
@@ -404,6 +408,13 @@ export class OpenAICompatibleProvider implements AiProvider {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let reasoning = '';
+    let emittedContent = false;
+    const flush = function* (): Generator<string> {
+      // Only surface reasoning when the model never produced a normal answer;
+      // otherwise we would leak its chain-of-thought into the user's answer.
+      if (!emittedContent && reasoning.trim()) yield reasoning.trim();
+    };
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -414,16 +425,22 @@ export class OpenAICompatibleProvider implements AiProvider {
         const trimmed = line.trim();
         if (!trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') return;
+        if (payload === '[DONE]') { yield* flush(); return; }
         try {
           const json = JSON.parse(payload);
-          const delta = json?.choices?.[0]?.delta?.content;
-          if (delta) yield delta as string;
+          const delta = json?.choices?.[0]?.delta;
+          if (typeof delta?.content === 'string' && delta.content) {
+            emittedContent = true;
+            yield delta.content;
+          } else if (typeof delta?.reasoning_content === 'string') {
+            reasoning += delta.reasoning_content;
+          }
         } catch {
           /* ignore keep-alive / partial chunks */
         }
       }
     }
+    yield* flush();
   }
 
   async embed(text: string): Promise<number[]> {
