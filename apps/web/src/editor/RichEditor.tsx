@@ -18,12 +18,14 @@ import TaskList from '@tiptap/extension-task-list';
 import { LinkedTaskItem } from './LinkedTaskItem';
 import type { TaskSourceEditor } from './LinkedTaskItemView';
 import type { PMNode } from './prosemirror';
-import { emptyDoc, extractText, sanitizeProseMirrorDoc } from './prosemirror';
+import { emptyDoc, sanitizeProseMirrorDoc } from './prosemirror';
 import { SlashCommand, type MediaKind } from './slash-command';
 import { WikiLinkSuggestion } from './WikiLinkSuggestion';
 import { EditorKeymap } from './editor-keymap';
 import { AiPopover, type AiRequest } from './AiPopover';
 import { AI_ACTIONS, type AiActionKind } from './ai-actions';
+import type { AiTransformSource } from '@zhipane/shared';
+import { cursorSource, minimalSnapshotDoc, selectionSource, snapshotText } from './ai-source';
 import { Mermaid } from './Mermaid';
 import { HtmlBlock } from './HtmlBlock';
 import { Video, Audio, Pdf, FileCard } from './Media';
@@ -56,6 +58,11 @@ type RichEditorProps = {
   onSave?: () => void;
   /** Wait until the saved note body contains the given source anchor. */
   onEnsureSaved?: (sourceBlockId: string) => Promise<PageDetail>;
+  /** Saved content version used for page-scoped full-text operations. */
+  contentVersion?: number;
+  /** Unsaved edits force a temporary snapshot for full-text operations. */
+  dirty?: boolean;
+  title?: string;
 };
 
 /** Split plain AI output into paragraph nodes for insertion. */
@@ -70,7 +77,7 @@ function textToParagraphs(text: string) {
     }));
 }
 
-export function RichEditor({ content, editable = true, workspaceId, spaceId, pageId, onChange, onSave, onEnsureSaved }: RichEditorProps) {
+export function RichEditor({ content, editable = true, workspaceId, spaceId, pageId, onChange, onSave, onEnsureSaved, contentVersion, dirty, title }: RichEditorProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<Editor | null>(null);
   const [pendingKind, setPendingKind] = useState<MediaKind>('image');
@@ -89,16 +96,28 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   onEnsureSavedRef.current = onEnsureSaved;
   const taskContextRef = useRef({ workspaceId, spaceId, pageId });
   taskContextRef.current = { workspaceId, spaceId, pageId };
+  const pageStateRef = useRef({ contentVersion, dirty, title });
+  pageStateRef.current = { contentVersion, dirty, title };
 
-  // Open the streaming AI popover for a selection or block.
-  const openAi = useCallback((kind: AiActionKind, sourceText: string, anchor: { top: number; left: number }, range: { from: number; to: number } | null) => {
+  // Open the streaming AI popover for a selection or block. A result can only
+  // be applied while the editor document and page identity are unchanged.
+  const openAi = useCallback((kind: AiActionKind, source: AiTransformSource, anchor: { top: number; left: number }, range: { from: number; to: number } | null) => {
     const ed = editorRef.current;
     if (!ed) return;
     const insertAt = range ? range.to : ed.state.selection.to;
+    const docSignature = JSON.stringify(ed.getJSON());
+    const capturedPageId = taskContextRef.current.pageId;
+    const canApply = () => {
+      const current = editorRef.current;
+      return !!current
+        && JSON.stringify(current.getJSON()) === docSignature
+        && taskContextRef.current.pageId === capturedPageId;
+    };
     setAiReq({
       kind,
-      sourceText,
+      source,
       anchor,
+      canApply,
       onReplace: range && AI_ACTIONS[kind].canReplace
         ? (t) => ed.chain().focus().insertContentAt({ from: range.from, to: range.to }, t).run()
         : undefined,
@@ -107,6 +126,18 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
         ed.chain().focus().insertContentAt(insertAt, nodes.length ? nodes : t).run();
       }
     });
+  }, []);
+
+  const makeApplyGuard = useCallback((pageIdAtRequest?: string | null) => {
+    const ed = editorRef.current;
+    if (!ed) return () => false;
+    const signature = JSON.stringify(ed.getJSON());
+    return () => {
+      const current = editorRef.current;
+      return !!current
+        && JSON.stringify(current.getJSON()) === signature
+        && taskContextRef.current.pageId === pageIdAtRequest;
+    };
   }, []);
 
   const uploads = useUploads({
@@ -222,16 +253,46 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
         onAiAction: (kind, range) => {
           const ed = editorRef.current;
           if (!ed) return;
-          const fullText = extractText(ed.getJSON() as PMNode).trim();
           let rect: { top: number; left: number } = { top: window.innerHeight / 2, left: window.innerWidth / 2 };
           try { const c = ed.view.coordsAtPos(range.from); rect = { top: c.bottom, left: c.left }; } catch { /* fall back to center */ }
+
+          if (kind === 'continue') {
+            // Read the cursor window BEFORE deleting the slash command; the
+            // helper also strips the trailing slash token from the input.
+            const source = cursorSource(ed, range.from);
+            ed.chain().focus().deleteRange(range).run();
+            const insertAt = ed.state.selection.to;
+            const guard = makeApplyGuard(taskContextRef.current.pageId);
+            setAiReq({
+              kind,
+              source,
+              anchor: rect,
+              canApply: guard,
+              onInsert: (t) => {
+                const nodes = textToParagraphs(t);
+                ed.chain().focus().insertContentAt(insertAt, nodes.length ? nodes : t).run();
+              }
+            });
+            return;
+          }
+
+          // Slash "AI 总结" is the existing full-page entry. The slash command
+          // itself must not be part of the document snapshot.
           ed.chain().focus().deleteRange(range).run();
-          const insertAt = ed.state.selection.to;
+          const guard = makeApplyGuard(taskContextRef.current.pageId);
+          const doc = minimalSnapshotDoc(ed.getJSON() as PMNode);
+          const state = pageStateRef.current;
+          const source: AiTransformSource = (!state.dirty && pageId && state.contentVersion)
+            ? { type: 'page', pageId, contentVersion: state.contentVersion }
+            : { type: 'snapshot', snapshotId: '' };
           setAiReq({
             kind,
-            sourceText: fullText,
+            source,
             anchor: rect,
+            canApply: guard,
+            snapshotPayload: { title: state.title ?? '', contentJson: doc, textContent: snapshotText(doc) },
             onInsert: (t) => {
+              const insertAt = Math.min(ed.state.selection.to, ed.state.doc.content.size);
               const nodes = textToParagraphs(t);
               ed.chain().focus().insertContentAt(insertAt, nodes.length ? nodes : t).run();
             }
@@ -340,7 +401,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
         editor={editor}
         onAi={workspaceId && spaceId ? (kind, text, anchor) => {
           const { from, to } = editor.state.selection;
-          openAi(kind, text, anchor, { from, to });
+          openAi(kind, selectionSource(editor, text, from, to), anchor, { from, to });
         } : undefined}
       />
       <BlockHandle editor={editor} />

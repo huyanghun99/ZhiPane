@@ -4,8 +4,10 @@ import {
   navGroups, navLinks, pageRevisions, pages, projects,
   tasks, topicSources, wikiTopics
 } from '@zhipane/db';
-import { BACKUP_TABLES, createBackupDump } from '../services/backup.service';
-import { cleanDb, makeSpace, makeUser, makeWorkspace } from './test-utils';
+import {
+  BACKUP_TABLES, createBackupDump, backupFilePathFromKey, readBackupPayload, restoreBackup
+} from '../services/backup.service';
+import { cleanDb, makeSpace, makeUser, makeWorkspace, makeApp, sessionCookie } from './test-utils';
 
 /** Insert the rows that exercise child tables without a workspace_id column. */
 async function seedWorkspace(owner: { id: string }, name: string) {
@@ -66,5 +68,62 @@ describe('createBackupDump', () => {
     expect(payload.tables.nav_links).toHaveLength(1);
     expect(JSON.stringify(payload.tables)).toContain('own task');
     expect(JSON.stringify(payload.tables)).not.toContain('other task');
+  });
+});
+
+describe('T1-4 backup storage key and restore workspace binding', () => {
+  beforeEach(async () => { await cleanDb(); });
+
+  it('stores only a filename and rejects path traversal in storage keys', async () => {
+    const app = makeApp();
+    const user = await makeUser('backup-key@example.com');
+    const ws = await makeWorkspace(user, 'ws');
+    const cookie = await sessionCookie(user);
+    const created = await app.request('/api/backups?workspaceId=' + ws.id, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ includeSecrets: false })
+    });
+    expect(created.status).toBe(200);
+    const { backup } = await created.json() as { backup: { storageKey: string } };
+    expect(backup.storageKey).toMatch(/^[0-9a-f-]{36}\.json$/i);
+    expect(backup.storageKey).not.toContain('/');
+    expect(backup.storageKey).not.toContain('..');
+    expect(readBackupPayload(backup.storageKey).backupVersion).toBe(1);
+    expect(() => backupFilePathFromKey('../../evil.json')).toThrow();
+
+    const listed = await app.request('/api/backups', { headers: { cookie } });
+    const { backups } = await listed.json() as { backups: Array<Record<string, unknown>> };
+    expect(backups).toHaveLength(1);
+    expect(backups[0]).toHaveProperty('createdById', user.id);
+    expect(backups[0]).toHaveProperty('storageKey', backup.storageKey);
+  });
+
+  it('refuses to restore a backup into a different workspace', async () => {
+    const app = makeApp();
+    const user = await makeUser('backup-restore@example.com');
+    const wsA = await makeWorkspace(user, 'wsA');
+    const wsB = await makeWorkspace(user, 'wsB');
+    const cookie = await sessionCookie(user);
+    const created = await app.request('/api/backups?workspaceId=' + wsA.id, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ includeSecrets: false })
+    });
+    const { backup } = await created.json() as { backup: { id: string; storageKey: string } };
+
+    await expect(restoreBackup(backup.storageKey, wsB.id)).rejects.toThrow(/workspace does not match/i);
+    const res = await app.request('/api/backups/restore?workspaceId=' + wsB.id, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ backupId: backup.id })
+    });
+    expect(res.status).toBe(500);
+    const same = await app.request('/api/backups/restore?workspaceId=' + wsA.id, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ backupId: backup.id })
+    });
+    expect(same.status).toBe(200);
   });
 });

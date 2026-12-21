@@ -20,6 +20,8 @@ import { isBoilerplateTitle } from '../utils/text';
  */
 
 export const PROMPT_VERSION = 'topic-extraction-v3';
+/** A claimed external job is reclaimed if the Agent stops heartbeating. */
+export const EXTERNAL_JOB_LEASE_MINUTES = 10;
 export const SYSTEM_PROMPT =
   '你是知识库整理助手。根据给定笔记内容提取结构化知识：摘要、主题、关键论断、标签。只输出 JSON，不要解释。' +
   '【主题的定义】主题是可以跨笔记复用的知识概念、方法、结论或机制，不是文档的章节标题、小节名、目录项或文件格式名。' +
@@ -88,6 +90,7 @@ export interface JobRow {
   status: string;
   locked_by: string | null;
   locked_at: string | null;
+  lease_expires_at?: string | null;
   attempts?: number;
 }
 
@@ -102,6 +105,7 @@ export interface ExternalJobDto {
   status: string;
   lockedBy: string | null;
   lockedAt: string | null;
+  leaseExpiresAt: string | null;
   attempts?: number;
 }
 
@@ -112,6 +116,7 @@ export function toExternalJobDto(r: JobRow): ExternalJobDto {
     workspaceId: r.workspace_id, spaceId: r.space_id,
     payload: r.payload, sourceVersion: r.source_version,
     status: r.status, lockedBy: r.locked_by, lockedAt: r.locked_at,
+    leaseExpiresAt: r.lease_expires_at ?? null,
     attempts: r.attempts
   };
 }
@@ -133,10 +138,39 @@ function actorId(actor: AgentActor): string {
 }
 
 // ------------------------------------------------------------------ queries
+/**
+ * Reap claims whose lease expired. `attempts`/`max_attempts` already exist on
+ * `jobs`: once the limit is reached the job fails instead of being retried
+ * forever. SKIP LOCKED keeps concurrent list/claim calls from reaping the
+ * same row; a bound token only touches its own workspace.
+ */
+async function reclaimExpiredExternalJobs(actor: AgentActor): Promise<void> {
+  await db.execute(sql`
+    WITH expired AS (
+      SELECT id FROM jobs
+      WHERE type LIKE 'external.%'
+        AND status = 'running'
+        AND locked_at IS NOT NULL
+        AND COALESCE(lease_expires_at, locked_at + interval '10 minutes') < now()
+        ${actor.workspaceId ? sql`AND workspace_id = ${actor.workspaceId}::uuid` : sql``}
+      FOR UPDATE SKIP LOCKED
+    )
+    UPDATE jobs j SET
+      status = CASE WHEN j.attempts >= j.max_attempts
+                    THEN 'failed'::job_status ELSE 'pending'::job_status END,
+      locked_by = NULL, locked_at = NULL, lease_expires_at = NULL,
+      error_message = CASE WHEN j.attempts >= j.max_attempts
+                    THEN 'Lease expired and max attempts reached' ELSE j.error_message END,
+      updated_at = now()
+    FROM expired e WHERE j.id = e.id
+  `);
+}
+
 export async function listExternalJobs(actor: AgentActor): Promise<ExternalJobDto[]> {
+  await reclaimExpiredExternalJobs(actor);
   const found = await rows<JobRow>(sql`
     SELECT id, type, entity_id, workspace_id, space_id, payload, source_version,
-           status, locked_by, locked_at, attempts
+           status, locked_by, locked_at, lease_expires_at, attempts
     FROM jobs
     WHERE type LIKE 'external.%' AND status IN ('pending','running')
       ${actor.workspaceId ? sql`AND workspace_id = ${actor.workspaceId}::uuid` : sql``}
@@ -146,24 +180,62 @@ export async function listExternalJobs(actor: AgentActor): Promise<ExternalJobDt
 }
 
 export async function claimExternalJob(actor: AgentActor): Promise<ExternalJobDto | null> {
+  await reclaimExpiredExternalJobs(actor);
   const claimed = await rows<JobRow>(sql`
     WITH candidate AS (
       SELECT id FROM jobs
       WHERE type LIKE 'external.%'
         AND status IN ('pending','running')
         AND run_after <= now()
-        AND (locked_at IS NULL OR locked_at < now() - interval '10 minutes')
+        AND (locked_at IS NULL
+             OR COALESCE(lease_expires_at, locked_at + interval '10 minutes') < now())
         ${actor.workspaceId ? sql`AND workspace_id = ${actor.workspaceId}::uuid` : sql``}
       ORDER BY priority DESC, run_after ASC
       LIMIT 1 FOR UPDATE SKIP LOCKED
     )
     UPDATE jobs j SET status='running', locked_by=${actorId(actor)}, locked_at=now(),
-                      attempts = j.attempts + 1, updated_at=now()
+                      lease_expires_at=now() + make_interval(mins => ${EXTERNAL_JOB_LEASE_MINUTES}::int),
+                      attempts = j.attempts + 1, error_message = NULL, updated_at=now()
     FROM candidate cd WHERE j.id = cd.id
     RETURNING j.id, j.type, j.entity_id, j.workspace_id, j.space_id, j.payload,
-              j.source_version, j.status
+              j.source_version, j.status, j.locked_by, j.locked_at,
+              j.lease_expires_at, j.attempts
   `);
   return claimed[0] ? toExternalJobDto(claimed[0]) : null;
+}
+
+/** Renew the lease of a job this actor is currently holding. */
+export async function heartbeatExternalJob(actor: AgentActor, jobId: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(jobId)) throw new ExternalJobError('Invalid job id', 400);
+  const current = await rows<{
+    workspace_id: string | null; type: string; status: string; locked_by: string | null;
+  }>(sql`
+    SELECT workspace_id, type, status, locked_by FROM jobs WHERE id=${jobId}::uuid LIMIT 1
+  `);
+  const job = current[0];
+  if (!job) throw new ExternalJobError('Job not found', 404);
+  if (!job.type.startsWith('external.')) throw new ExternalJobError('Not an external AI job', 400);
+  if (actor.workspaceId && job.workspace_id !== actor.workspaceId) {
+    throw new ExternalJobError('Forbidden', 403);
+  }
+  if (job.status !== 'running' || !job.locked_by) {
+    throw new ExternalJobError('Job is not claimed', 409);
+  }
+  const owner = actorId(actor);
+  if (job.locked_by !== owner) {
+    throw new ExternalJobError('Job is locked by another agent', 409);
+  }
+  // The guarded UPDATE is authoritative: a concurrent reclaim may have
+  // cleared the lock between the read above and this write.
+  const renewed = await rows<{ lease_expires_at: string }>(sql`
+    UPDATE jobs SET
+      lease_expires_at = now() + make_interval(mins => ${EXTERNAL_JOB_LEASE_MINUTES}::int),
+      updated_at = now()
+    WHERE id=${jobId}::uuid AND status='running' AND locked_by=${owner}
+    RETURNING lease_expires_at
+  `);
+  if (!renewed[0]) throw new ExternalJobError('Job is no longer claimed by this agent', 409);
+  return { ok: true, jobId, leaseExpiresAt: renewed[0].lease_expires_at };
 }
 
 export async function getExternalJobPayload(actor: AgentActor, jobId: string) {
@@ -450,7 +522,7 @@ export async function submitExternalResult(actor: AgentActor, jobId: string, bod
   `);
   const applied = await applyExternalWikiResult(job, parsed.data);
   await db.execute(sql`
-    UPDATE jobs SET status='succeeded',
+    UPDATE jobs SET status='succeeded', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL,
       progress = '{"done":1,"total":1,"stage":"external-agent"}'::jsonb,
       updated_at=now() WHERE id=${jobId}::uuid
   `);
@@ -464,7 +536,7 @@ export async function failExternalJob(actor: AgentActor, jobId: string, reason: 
   if (!job) throw new ExternalJobError('Job not found', 404);
   if (actor.workspaceId && job.workspace_id !== actor.workspaceId) throw new ExternalJobError('Forbidden', 403);
   await db.execute(sql`
-    UPDATE jobs SET status='pending', locked_by=NULL, locked_at=NULL,
+    UPDATE jobs SET status='pending', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL,
       error_message=${reason}, updated_at=now() WHERE id=${jobId}::uuid
   `);
   return { ok: true };

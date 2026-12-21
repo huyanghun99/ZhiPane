@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import type { Workspace } from '../../types';
 import { useToast } from '../../components/Toast';
+import { useDialog } from '../../components/Dialog';
 import { useSlidingPill } from '../../hooks/useSlidingPill';
 import {
   listProjects, createProject, updateProject,
@@ -20,7 +21,6 @@ import { RightPanel } from './components/RightPanel';
 import { KanbanView } from './components/KanbanView';
 import { CalendarView } from './components/CalendarView';
 import { GanttView } from './components/GanttView';
-import { ConfirmModal } from './components/ConfirmModal';
 import { ProjectModal } from './components/ProjectModal';
 import { addDays, addMonths, format, startOfDay, endOfDay, startOfWeek, startOfMonth, endOfMonth } from './dateUtils';
 
@@ -81,6 +81,7 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
 }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const dialog = useDialog();
   const location = useLocation();
   const navigate = useNavigate();
   const workspaceId = workspace.id;
@@ -104,7 +105,6 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
   const calendarMode = state.calendarMode;
   const filterStart = state.rangeStart;
   const filterEnd = state.rangeEnd;
-  const [confirm, setConfirm] = useState<{ open: boolean; title: string; message: string; onConfirm: () => void } | null>(null);
   const [projModal, setProjModal] = useState<{ open: boolean; project: Project | null }>({ open: false, project: null });
   // T07: deep-link scope conflict explanation. Null means no notice.
   const [scopeNotice, setScopeNotice] = useState<'out-of-scope' | 'not-found' | null>(null);
@@ -245,18 +245,17 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
     });
   }, [updateTaskMut, toast, setSelectedTask]);
 
-  const deleteTaskHandler = useCallback((id: string) => {
-    setConfirm({
-      open: true,
+  const deleteTaskHandler = useCallback(async (id: string) => {
+    const ok = await dialog.confirm({
       title: '确认删除任务',
       message: '确定要删除此任务吗？相关子任务和分段也会一并删除，删除后可在回收站恢复。',
-      onConfirm: () => {
-        const childIds = allTasks.filter((t) => t.parentTaskId === id).map((t) => t.id);
-        for (const cid of childIds) deleteTaskMut.mutate(cid);
-        deleteTaskMut.mutate(id);
-      }
+      danger: true
     });
-  }, [allTasks, deleteTaskMut]);
+    if (!ok) return;
+    const childIds = allTasks.filter((t) => t.parentTaskId === id).map((t) => t.id);
+    for (const cid of childIds) deleteTaskMut.mutate(cid);
+    deleteTaskMut.mutate(id);
+  }, [allTasks, deleteTaskMut, dialog]);
 
   const duplicateTaskHandler = useCallback((id: string, overrides: Partial<Task> = {}) => {
     duplicateMut.mutate({ id, overrides });
@@ -526,16 +525,6 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
         onSelectTask={setSelectedTask}
         onClose={() => setSelectedTask(null)}
       />
-
-      {confirm?.open && (
-        <ConfirmModal
-          isOpen
-          title={confirm.title}
-          message={confirm.message}
-          onConfirm={confirm.onConfirm}
-          onCancel={() => setConfirm(null)}
-        />
-      )}
 
       {projModal.open && (
         <ProjectModal

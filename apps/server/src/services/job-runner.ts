@@ -156,7 +156,8 @@ async function processPageLlm(job: any) {
   }
 
   await db.execute(sql`UPDATE pages SET llm_process_status = 'processing' WHERE id = ${page.id}`);
-  await db.execute(sql`DELETE FROM document_chunks WHERE page_id = ${page.id}`);
+  // The old index stays intact until segmentation + embedding both succeed.
+  // DELETE and INSERT then happen in ONE transaction (see below).
 
   // P0-2 (LLM wiki优化.md): 结构化语义分段 — 优先按章节/段落切分,
   // 禁止从句子中间截断。保留标题层级用于 headingPath 上下文。
@@ -184,6 +185,11 @@ async function processPageLlm(job: any) {
         }
       })
     );
+    // Total embedding failure is NOT a reason to replace a good index with an
+    // empty one: rethrow so the job retries and the old chunks stay visible.
+    if (chunks.length > 0 && embeddings.every((e) => e === null)) {
+      throw err instanceof Error ? err : new Error('embedding failed for every chunk');
+    }
   }
 
   // Record the model/dimension that actually produced these vectors, not the
@@ -193,26 +199,29 @@ async function processPageLlm(job: any) {
   const firstVector = embeddings.find((e): e is number[] => Array.isArray(e) && e.length > 0);
   const embeddingDim: number | null = firstVector?.length ?? env.EMBEDDING_DIMENSION;
 
-  // ---- Batch INSERT (Phase 2 perf) ----
-  // All chunks land in ONE insert statement, not N sequential writes.
-  if (chunks.length > 0) {
-    const values: any[] = chunks.map((content, i) => {
-      const emb = embeddings[i];
-      return {
-        workspaceId: page.workspace_id,
-        spaceId: page.space_id,
-        pageId: page.id,
-        chunkIndex: i,
-        title: page.title,
-        content,
-        ftsTokens: tokenizeChineseFriendly(content),
-        embedding: emb ? sql`${vectorToSqlLiteral(emb)}::vector` : null,
-        embeddingModel,
-        embeddingDimension: embeddingDim
-      };
-    });
-    await db.insert(documentChunks).values(values);
-  }
+  // ---- Atomic rebuild ----
+  // Segmentation and every embedding call have completed by now. Swap the old
+  // index for the new one in ONE transaction: an embedding failure (thrown
+  // above) leaves the previous chunks completely untouched.
+  const values: any[] = chunks.map((content, i) => {
+    const emb = embeddings[i];
+    return {
+      workspaceId: page.workspace_id,
+      spaceId: page.space_id,
+      pageId: page.id,
+      chunkIndex: i,
+      title: page.title,
+      content,
+      ftsTokens: tokenizeChineseFriendly(content),
+      embedding: emb ? sql`${vectorToSqlLiteral(emb)}::vector` : null,
+      embeddingModel,
+      embeddingDimension: embeddingDim
+    };
+  });
+  await db.transaction(async (tx) => {
+    await tx.delete(documentChunks).where(eq(documentChunks.pageId, page.id));
+    if (values.length > 0) await tx.insert(documentChunks).values(values);
+  });
 
   await generatePageKnowledgeArtifacts(page.id);
 

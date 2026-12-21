@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { and, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lte, ne, sql } from 'drizzle-orm';
 import { projects, tasks, workspaceMembers, workspaces } from '@zhipane/db';
 import { db } from '../db/client';
 
@@ -136,7 +136,15 @@ export function nextRecurrenceInput(row: typeof tasks.$inferSelect): TaskCreateI
   switch (row.recurrenceUnit) {
     case 'day': next.setDate(next.getDate() + interval); break;
     case 'week': next.setDate(next.getDate() + 7 * interval); break;
-    case 'month': next.setMonth(next.getMonth() + interval); break;
+    case 'month': {
+      // Jan 31 + 1 month must land on Feb 28/29, not spill into March.
+      const day = next.getDate();
+      next.setDate(1);
+      next.setMonth(next.getMonth() + interval);
+      const lastDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+      next.setDate(Math.min(day, lastDay));
+      break;
+    }
     case 'year': next.setFullYear(next.getFullYear() + interval); break;
     default: return null;
   }
@@ -267,14 +275,20 @@ export async function restoreTask(id: string, scope: TaskScope) {
 
 export async function completeTask(id: string, scope: TaskScope) {
   return db.transaction(async (tx) => {
-    const where = and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt));
-    const [prev] = await tx.select().from(tasks).where(where).limit(1);
+    // Claim the transition atomically: the guarded UPDATE returns a row only
+    // to the caller that actually moved the task out of a non-done status,
+    // so concurrent completions can derive at most one recurring instance.
     const rows = await tx.update(tasks)
       .set({ status: 'done', progress: 100, completedAt: new Date(), updatedAt: new Date() })
-      .where(where)
+      .where(and(
+        eq(tasks.id, id),
+        eq(tasks.workspaceId, scope.workspaceId),
+        isNull(tasks.deletedAt),
+        ne(tasks.status, 'done')
+      ))
       .returning();
     const row = rows[0];
-    if (row && prev?.status !== 'done' && row.recurrenceUnit) {
+    if (row && row.recurrenceUnit) {
       const next = nextRecurrenceInput(row);
       if (next) await tx.insert(tasks).values(taskInsertValues(scope, next));
     }
@@ -293,7 +307,7 @@ export async function listTasks(scope: TaskScope, filter: {
   if (filter.to) conditions.push(lte(tasks.startDate, new Date(filter.to)));
   return db.select().from(tasks).where(and(...conditions))
     .orderBy(tasks.position, desc(tasks.createdAt))
-    .limit(Math.min(filter.limit ?? 100, 200));
+    .limit(Math.min(Math.max(1, filter.limit ?? 200), 500));
 }
 
 export async function getTask(id: string) {

@@ -5,6 +5,18 @@ vi.mock('../services/search.service', () => ({
   rrfFuse: vi.fn()
 }));
 
+// These RAG unit tests use synthetic ids with no database row. The production
+// provider factory now fails closed on unresolvable context, so pin it to the
+// deterministic mock here (the policy behaviour is covered by integration tests).
+vi.mock('../services/ai.service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/ai.service')>();
+  const { MockAiProvider } = await import('@zhipane/ai');
+  return {
+    ...actual,
+    createAiProviderForContext: vi.fn().mockResolvedValue(new MockAiProvider(1536))
+  };
+});
+
 import { hybridSearch } from '../services/search.service';
 import { askRag } from '../services/rag.service';
 

@@ -555,6 +555,9 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         onChange={({ contentJson }) => { pausedUntilEditRef.current = false; docRef.current = contentJson; setDoc(contentJson); setDirty(true); }}
         onSave={() => saveNow()}
         onEnsureSaved={(sourceBlockId) => ensureSaved(sourceBlockId).then((res) => res.page)}
+        contentVersion={page.contentVersion}
+        dirty={dirty}
+        title={title}
       />
 
       {conflict && (

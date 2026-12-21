@@ -1,5 +1,9 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { cleanDb, makeApp, makeUser, makeWorkspace, makeSpace, sessionCookie, cookieFromResponse } from './test-utils';
+import { cleanDb, makeApp, makeUser, makeWorkspace, makeSpace, sessionCookie, cookieFromResponse, db, sql } from './test-utils';
+import { knowledgeEdges, pages } from '@zhipane/db';
+import { deterministicVector, vectorToSqlLiteral } from '../services/ai.service';
+import { tokenizeChineseFriendly } from '../utils/text';
+import { sha256 } from '../utils/crypto';
 
 describe('phase1 page creation security', () => {
   let app: ReturnType<typeof makeApp>;
@@ -171,5 +175,183 @@ describe('phase1 session management', () => {
       body
     });
     expect(evil.status).toBe(403);
+  });
+});
+
+describe('T1-1 Agent Token scope / workspace boundary', () => {
+  let app: ReturnType<typeof makeApp>;
+  let user: Awaited<ReturnType<typeof makeUser>>;
+  let wsA: Awaited<ReturnType<typeof makeWorkspace>>;
+  let wsB: Awaited<ReturnType<typeof makeWorkspace>>;
+  let token: string;
+
+  beforeEach(async () => {
+    await cleanDb();
+    app = makeApp();
+    user = await makeUser('agent-boundary@example.com');
+    wsA = await makeWorkspace(user, 'wsA');
+    wsB = await makeWorkspace(user, 'wsB');
+    const cookie = await sessionCookie(user);
+    const res = await app.request('/api/agent/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ name: 'low-privilege', scopes: ['kb:read'], workspaceId: wsA.id })
+    });
+    expect(res.status).toBe(201);
+    token = (await res.json() as { token: string }).token;
+  });
+
+  const bearer = () => ({ Authorization: `Bearer ${token}` });
+
+  it('blocks a low-privilege Agent Token from ordinary REST routes', async () => {
+    for (const path of [`/api/workspaces?workspaceId=${wsA.id}`, '/api/backups']) {
+      const res = await app.request(path, { headers: bearer() });
+      expect(res.status).toBe(403);
+    }
+    // The agent surface itself remains reachable.
+    const ok = await app.request('/api/agent/tokens', { headers: bearer() });
+    expect(ok.status).toBe(200);
+  });
+
+  it('rejects MCP access to a workspace other than the bound one', async () => {
+    const call = (workspaceId: string) => app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer() },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'kb_search_hybrid', arguments: { query: 'hello', workspaceId } }
+      })
+    });
+    const bad = await call(wsB.id);
+    const badBody = await bad.json() as { result?: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(badBody.result?.isError).toBe(true);
+    expect(badBody.result?.content[0].text).toContain('not allowed to access this workspace');
+
+    const good = await call(wsA.id);
+    expect(good.status).toBe(200);
+    const goodBody = await good.json() as { result?: { isError?: boolean } };
+    expect(goodBody.result?.isError).not.toBe(true);
+  });
+
+  it('rejects a body workspaceId outside the token binding', async () => {
+    const res = await app.request('/api/agent/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer() },
+      body: JSON.stringify({ name: 'evil', scopes: ['kb:read'], workspaceId: wsB.id })
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it('throttles last_used_at to one write per five minutes', async () => {
+    const read = async () => {
+      const { rows } = await db.execute<{ last_used_at: Date | null }>(
+        sql`SELECT last_used_at FROM agent_tokens WHERE token_hash = ${sha256(token)}`
+      );
+      return rows[0]?.last_used_at ? new Date(rows[0].last_used_at).getTime() : 0;
+    };
+    // Start from a known fresh timestamp: two quick calls must not rewrite it.
+    await db.execute(sql`UPDATE agent_tokens SET last_used_at = now()`);
+    const before = await read();
+    for (let i = 0; i < 2; i++) {
+      const res = await app.request('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer() },
+        body: JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/list' })
+      });
+      expect(res.status).toBe(200);
+    }
+    expect(await read()).toBe(before);
+
+    // An old timestamp is refreshed on the next call.
+    await db.execute(sql`UPDATE agent_tokens SET last_used_at = now() - interval '10 minutes'`);
+    await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer() },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
+    });
+    expect(await read()).toBeGreaterThan(before);
+  });
+});
+
+describe('T1-2 graph evidence and hybrid search permissions', () => {
+  let app: ReturnType<typeof makeApp>;
+
+  beforeEach(async () => {
+    await cleanDb();
+    app = makeApp();
+  });
+
+  it('returns 403 for edge evidence in a space the caller cannot view', async () => {
+    const owner = await makeUser('graph-owner@example.com');
+    const ws = await makeWorkspace(owner, 'graph-ws');
+    const space = await makeSpace(ws, owner, 'graph-space');
+    const [page] = await db.insert(pages).values({
+      workspaceId: ws.id, spaceId: space.id, title: 'source',
+      createdById: owner.id, updatedById: owner.id
+    }).returning();
+    const [edge] = await db.insert(knowledgeEdges).values({
+      workspaceId: ws.id, spaceId: space.id,
+      sourceType: 'page', sourceId: page.id,
+      targetType: 'page', targetId: page.id,
+      relationType: 'related'
+    }).returning();
+
+    const outsider = await makeUser('graph-outsider@example.com');
+    const outsiderCookie = await sessionCookie(outsider);
+    const blocked = await app.request(`/api/graph/edges/${edge.id}/evidence`, { headers: { cookie: outsiderCookie } });
+    expect(blocked.status).toBe(403);
+
+    const ownerCookie = await sessionCookie(owner);
+    const allowed = await app.request(`/api/graph/edges/${edge.id}/evidence`, { headers: { cookie: ownerCookie } });
+    expect(allowed.status).toBe(200);
+  });
+
+  it('never returns chunks from an undeclared space in explicit or global search', async () => {
+    const owner = await makeUser('search-owner@example.com');
+    const ws = await makeWorkspace(owner, 'search-ws');
+    const space = await makeSpace(ws, owner, 'search-space');
+    const secret = 'privatekeywordneverseenelsewhere';
+    const embedding = vectorToSqlLiteral(deterministicVector(secret));
+    await db.execute(sql`
+      INSERT INTO document_chunks
+        (workspace_id, space_id, page_id, chunk_index, title, content, fts_tokens,
+         embedding, embedding_model, embedding_dimension)
+      VALUES (${ws.id}::uuid, ${space.id}::uuid, NULL, 0, 'secret', ${secret},
+              ${tokenizeChineseFriendly(secret)}, ${embedding}::vector, 'mock-embedding', 1536)
+    `);
+
+    const outsider = await makeUser('search-outsider@example.com');
+    const outsiderWs = await makeWorkspace(outsider, 'outsider-ws');
+    const outsiderCookie = await sessionCookie(outsider);
+    const body = (spaceId?: string) => JSON.stringify({
+      workspaceId: outsiderWs.id, ...(spaceId ? { spaceId } : {}),
+      query: secret, limit: 10, mode: 'hybrid'
+    });
+
+    const explicit = await app.request('/api/search/hybrid', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie: outsiderCookie },
+      body: body(space.id)
+    });
+    expect(explicit.status).toBe(200);
+    expect((await explicit.json() as { results: unknown[] }).results).toEqual([]);
+
+    const global = await app.request('/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie: outsiderCookie },
+      body: body()
+    });
+    expect((await global.json() as { results: unknown[] }).results).toEqual([]);
+
+    // The real owner still sees the chunk (the guard is not simply disabling search).
+    const ownerCookie = await sessionCookie(owner);
+    const own = await app.request('/api/search/hybrid', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie: ownerCookie },
+      body: JSON.stringify({ workspaceId: ws.id, spaceId: space.id, query: secret, limit: 10 })
+    });
+    expect((await own.json() as { results: Array<{ title: string }> }).results).toEqual(
+      expect.arrayContaining([expect.objectContaining({ title: 'secret' })])
+    );
   });
 });

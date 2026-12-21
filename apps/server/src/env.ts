@@ -24,6 +24,26 @@ const envSchema = z.object({
   AGENT_MCP_ENABLED: z.coerce.boolean().default(true),
   AGENT_TOKEN_MAX_TTL_DAYS: z.coerce.number().int().positive().default(90),
   CALDAV_ENABLED: z.coerce.boolean().default(true),
+  // Independent AI text-transform limits. Model budgets are token based;
+  // HTTP limits below are request-protection only (bytes / characters).
+  AI_TRANSFORM_MODEL_CONTEXT_TOKENS: z.coerce.number().int().positive().optional(),
+  AI_TRANSFORM_MODEL_OUTPUT_TOKENS: z.coerce.number().int().positive().optional(),
+  AI_TRANSFORM_DIRECT_TARGET_TOKENS: z.coerce.number().int().positive().default(6000),
+  AI_TRANSFORM_SEGMENT_TARGET_TOKENS: z.coerce.number().int().positive().default(3000),
+  AI_TRANSFORM_CONTINUE_CONTEXT_TOKENS: z.coerce.number().int().positive().default(2000),
+  AI_TRANSFORM_MAX_SEGMENTS: z.coerce.number().int().positive().default(32),
+  AI_TRANSFORM_MAX_CALLS: z.coerce.number().int().positive().default(32),
+  AI_TRANSFORM_MAX_TOTAL_INPUT_TOKENS: z.coerce.number().int().positive().default(64000),
+  AI_TRANSFORM_CONCURRENCY: z.coerce.number().int().positive().default(2),
+  AI_TRANSFORM_CONCURRENCY_PER_USER: z.coerce.number().int().positive().default(2),
+  AI_TRANSFORM_TOTAL_TIMEOUT_MS: z.coerce.number().int().positive().default(120_000),
+  AI_TRANSFORM_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(30 * 60_000),
+  AI_TRANSFORM_SNAPSHOT_MAX_ENTRIES: z.coerce.number().int().positive().default(256),
+  AI_TRANSFORM_SNAPSHOT_MAX_BYTES: z.coerce.number().int().positive().default(32 * 1024 * 1024),
+  AI_TRANSFORM_CACHE_TTL_MS: z.coerce.number().int().positive().default(30 * 60_000),
+  AI_TRANSFORM_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().default(512),
+  AI_TRANSFORM_CACHE_MAX_BYTES: z.coerce.number().int().positive().default(32 * 1024 * 1024),
+  AI_TRANSFORM_MAX_REQUEST_BYTES: z.coerce.number().int().positive().default(4 * 1024 * 1024),
   // When NODE_ENV=test, tests MUST use a separate database (see db/client.ts).
   TEST_DATABASE_URL: z.string().optional()
 });

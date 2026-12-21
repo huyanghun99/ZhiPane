@@ -1,8 +1,9 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { Context } from 'hono';
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { env } from '../env';
+import { sha256 } from '../utils/crypto';
 import type { AppEnv, SessionUser } from './auth';
 
 /** Scopes are additive and workspace-bounded; never a blanket admin scope. */
@@ -21,21 +22,24 @@ export interface AgentAuth {
   workspaceId: string | null;
 }
 
-function sha256Hex(v: string) { return createHash('sha256').update(v).digest('hex'); }
 export function generateAgentToken() { return `zp_${randomBytes(32).toString('hex')}`; }
 
 type TokenRow = {
   id: string; user_id: string; workspace_id: string | null;
   scopes: string[]; expires_at: string | null; revoked_at: string | null;
+  last_used_at: string | Date | null;
 };
+
+/** last_used_at is a usage hint, not an audit trail: one write per 5 minutes. */
+const LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
 /** Resolve a Bearer token against agent_tokens; null when missing/expired/revoked. */
 export async function resolveAgentToken(raw: string | undefined): Promise<AgentAuth | null> {
   if (!raw) return null;
   const res = await db.execute<{ rows: TokenRow[] }>(sql`
-    SELECT id, user_id, workspace_id, scopes, expires_at, revoked_at
+    SELECT id, user_id, workspace_id, scopes, expires_at, revoked_at, last_used_at
     FROM agent_tokens
-    WHERE token_hash = ${sha256Hex(raw)}
+    WHERE token_hash = ${sha256(raw)}
       AND revoked_at IS NULL
       AND (expires_at IS NULL OR expires_at > now())
     LIMIT 1
@@ -49,7 +53,10 @@ export async function resolveAgentToken(raw: string | undefined): Promise<AgentA
   const u = (ures as unknown as { rows: Array<{ id: string; email: string; name: string; is_instance_owner: boolean }> }).rows?.[0];
   if (!u) return null;
 
-  await db.execute(sql`UPDATE agent_tokens SET last_used_at = now() WHERE id = ${row.id}::uuid`);
+  const lastUsed = row.last_used_at ? new Date(row.last_used_at).getTime() : 0;
+  if (!Number.isFinite(lastUsed) || Date.now() - lastUsed >= LAST_USED_THROTTLE_MS) {
+    await db.execute(sql`UPDATE agent_tokens SET last_used_at = now() WHERE id = ${row.id}::uuid`);
+  }
   return {
     user: { id: u.id, email: u.email, name: u.name, isInstanceOwner: u.is_instance_owner },
     tokenId: row.id,
@@ -70,7 +77,7 @@ export async function createAgentToken(input: {
   const scopesLiteral = `{${input.scopes.map((s) => `"${s.replace(/"/g, '\\"')}"`).join(',')}}`;
   const res = await db.execute<{ rows: Array<{ id: string; expires_at: string | null }> }>(sql`
     INSERT INTO agent_tokens (user_id, workspace_id, name, token_hash, scopes, expires_at)
-    VALUES (${input.userId}::uuid, ${input.workspaceId}::uuid, ${input.name}, ${sha256Hex(token)},
+    VALUES (${input.userId}::uuid, ${input.workspaceId}::uuid, ${input.name}, ${sha256(token)},
             ${scopesLiteral}::text[], now() + make_interval(days => ${days}::int))
     RETURNING id, expires_at
   `);
@@ -104,6 +111,31 @@ export function requireScope(c: Context<AppEnv>, scope: AgentScope): boolean {
 
 export function agentWorkspaceId(c: Context<AppEnv>): string | null {
   return c.get('agentWorkspaceId') ?? null;
+}
+
+/**
+ * Agent Tokens are scoped credentials, not a replacement for a browser
+ * session. They may only reach the agent-facing surfaces below, plus REST
+ * routes that explicitly opt in via `declareAgentScopedRoute` (and therefore
+ * call `requireScope` in their handler). Every ordinary front-end REST route
+ * is closed to them by default — fail closed, not fail open.
+ */
+const AGENT_SURFACES = ['/mcp', '/api/agent', '/caldav'] as const;
+const agentScopedRoutes = new Set<string>();
+
+/** Opt a REST route into Agent Token access. Pair with a `requireScope` check. */
+export function declareAgentScopedRoute(method: string, path: string): void {
+  agentScopedRoutes.add(`${method.toUpperCase()} ${path}`);
+}
+
+export function isAgentRouteAllowed(method: string, path: string): boolean {
+  if (AGENT_SURFACES.some((p) => path === p || path.startsWith(`${p}/`))) return true;
+  return agentScopedRoutes.has(`${method.toUpperCase()} ${path}`);
+}
+
+/** Workspace-binding check shared by the auth middleware and agent tools. */
+export function workspaceMatchesBinding(bound: string | null | undefined, target: string | null | undefined): boolean {
+  return !bound || !target || bound === target;
 }
 
 /** Redact obviously sensitive keys before writing an audit row. */

@@ -6,6 +6,17 @@ vi.mock('../services/search.service', () => ({
   hybridSearch: vi.fn()
 }));
 
+// Synthetic ids have no DB row; pin the context provider to the mock so this
+// test stays a pure streaming test (fail-closed policy is tested separately).
+vi.mock('../services/ai.service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/ai.service')>();
+  const { MockAiProvider } = await import('@zhipane/ai');
+  return {
+    ...actual,
+    createAiProviderForContext: vi.fn().mockResolvedValue(new MockAiProvider(1536))
+  };
+});
+
 import { hybridSearch } from '../services/search.service';
 import { streamRag } from '../services/rag.service';
 

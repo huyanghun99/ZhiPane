@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { eq, sql } from 'drizzle-orm';
+import { desc, eq, sql } from 'drizzle-orm';
 import { createBackupSchema, restoreBackupSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
@@ -53,8 +53,11 @@ backupRoutes.post('/', zValidator('json', createBackupSchema), async (c) => {
 
 backupRoutes.get('/', async (c) => {
   const user = c.get('user');
-  const rows = await db.execute(sql`SELECT * FROM backups WHERE created_by_id = ${user.id} ORDER BY created_at DESC LIMIT 50`);
-  return c.json({ backups: rows.rows });
+  const rows = await db.select().from(backups)
+    .where(eq(backups.createdById, user.id))
+    .orderBy(desc(backups.createdAt))
+    .limit(50);
+  return c.json({ backups: rows });
 });
 
 backupRoutes.get('/:id', async (c) => {
@@ -87,15 +90,17 @@ backupRoutes.get('/:id/download', async (c) => {
 backupRoutes.post('/restore', zValidator('json', restoreBackupSchema), async (c) => {
   const user = c.get('user');
   const input = c.req.valid('json');
+  const workspaceId = c.req.query('workspaceId');
+  if (!workspaceId) return c.json({ error: 'workspaceId is required' }, 400);
   const [backup] = await db.select().from(backups).where(eq(backups.id, input.backupId)).limit(1);
   if (!backup) return c.json({ error: 'Not found' }, 404);
   if (backup.createdById !== user.id) return c.json({ error: 'Forbidden' }, 403);
   if (!backup.storageKey) return c.json({ error: 'Backup payload not stored' }, 409);
-  if (!(await canManageWorkspace(user.id, c.req.query('workspaceId') ?? ''))) {
+  if (!(await canManageWorkspace(user.id, workspaceId))) {
     return c.json({ error: 'Forbidden — workspace admin required' }, 403);
   }
   try {
-    const { restored } = await restoreBackup(backup.storageKey);
+    const { restored } = await restoreBackup(backup.storageKey, workspaceId);
     return c.json({ ok: true, backupId: backup.id, restored });
   } catch (err) {
     return c.json({ error: 'Restore failed', message: err instanceof Error ? err.message : String(err) }, 500);

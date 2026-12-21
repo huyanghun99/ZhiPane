@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { sql, type SQL } from 'drizzle-orm';
 import { db, pool } from '../db/client';
 
@@ -43,8 +43,25 @@ export interface BackupPayload {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
+const BACKUP_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/i;
+
+/** Only a plain filename is ever persisted / accepted as a storage key. */
+export function backupFileName(backupId: string): string {
+  const name = `${backupId}.json`;
+  if (!BACKUP_FILE_RE.test(name)) throw new Error('Invalid backup id');
+  return name;
+}
+
+/** Resolve a stored filename to a path inside BACKUP_DIR, rejecting traversal. */
+export function backupFilePathFromKey(storageKey: string): string {
+  if (basename(storageKey) !== storageKey || !BACKUP_FILE_RE.test(storageKey)) {
+    throw new Error('Invalid backup storage key');
+  }
+  return join(BACKUP_DIR, storageKey);
+}
+
 export function backupFilePath(backupId: string): string {
-  return join(BACKUP_DIR, `${backupId}.json`);
+  return join(BACKUP_DIR, backupFileName(backupId));
 }
 
 /** Dump workspace tables into a JSON-serializable payload. */
@@ -66,18 +83,19 @@ export async function createBackupDump(workspaceId: string): Promise<{ payload: 
   return { payload, sizeBytes };
 }
 
-/** Persist a backup payload to disk and return the storage key (file path). */
+/** Persist a backup payload to disk and return a filename-only storage key. */
 export function storeBackupPayload(backupId: string, payload: BackupPayload): string {
   mkdirSync(BACKUP_DIR, { recursive: true });
   const filePath = backupFilePath(backupId);
   writeFileSync(filePath, JSON.stringify(payload), 'utf8');
-  return filePath;
+  return backupFileName(backupId);
 }
 
 /** Read and validate a backup payload from disk. */
 export function readBackupPayload(storageKey: string): BackupPayload {
-  if (!existsSync(storageKey)) throw new Error('Backup file not found');
-  const payload = JSON.parse(readFileSync(storageKey, 'utf8')) as BackupPayload;
+  const filePath = backupFilePathFromKey(storageKey);
+  if (!existsSync(filePath)) throw new Error('Backup file not found');
+  const payload = JSON.parse(readFileSync(filePath, 'utf8')) as BackupPayload;
   if (payload.backupVersion !== BACKUP_VERSION) {
     throw new Error(`Unsupported backup version: ${payload.backupVersion}`);
   }
@@ -87,8 +105,25 @@ export function readBackupPayload(storageKey: string): BackupPayload {
 const IDENT_RE = /^[a-z_][a-z0-9_]*$/;
 
 /** Restore workspace tables from a backup payload via upserts. */
-export async function restoreBackup(storageKey: string): Promise<{ restored: Record<string, number> }> {
+export async function restoreBackup(
+  storageKey: string, expectedWorkspaceId?: string
+): Promise<{ restored: Record<string, number> }> {
   const payload = readBackupPayload(storageKey);
+  if (expectedWorkspaceId) {
+    const workspaceRows = payload.tables.workspaces ?? [];
+    if (workspaceRows.length !== 1 || workspaceRows[0].id !== expectedWorkspaceId) {
+      throw new Error('Backup workspace does not match the target workspace');
+    }
+    for (const [name, rows] of Object.entries(payload.tables)) {
+      if (name === 'workspaces') continue;
+      for (const row of rows) {
+        const rowWorkspaceId = row.workspace_id;
+        if (rowWorkspaceId != null && rowWorkspaceId !== expectedWorkspaceId) {
+          throw new Error(`Backup table ${name} contains a foreign workspace row`);
+        }
+      }
+    }
+  }
   const restored: Record<string, number> = {};
   const client = await pool.connect();
   try {

@@ -114,7 +114,13 @@ export async function hybridSearch(params: {
   intent?: 'current' | 'historical';
 }): Promise<HybridSearchResult[]> {
   const mode = params.mode ?? 'hybrid';
-  const readable = params.spaceId ? [params.spaceId] : await getReadableSpaceIds(params.userId, params.workspaceId);
+  // A caller-supplied spaceId must be intersected with the spaces the user can
+  // actually read — never trusted as an implicit grant. This covers keyword,
+  // vector and fused branches (including Topic-backed chunks).
+  const readableSpaces = await getReadableSpaceIds(params.userId, params.workspaceId);
+  const readable = params.spaceId
+    ? (readableSpaces.includes(params.spaceId) ? [params.spaceId] : [])
+    : readableSpaces;
   if (readable.length === 0) return [];
   const ftsQuery = tokenizeChineseFriendly(params.query);
   const pageFilter = params.pageId ? sql` AND page_id = ${params.pageId}::uuid` : sql``;
@@ -175,7 +181,7 @@ export async function hybridSearch(params: {
   if (bm25Res.status === 'rejected') logger.warn('search bm25 branch failed', { err: bm25Res.reason instanceof Error ? bm25Res.reason.message : String(bm25Res.reason) });
   if (vectorRes.status === 'rejected') logger.warn('search vector branch failed', { err: vectorRes.reason instanceof Error ? vectorRes.reason.message : String(vectorRes.reason) });
   const fused = rrfFuse(bm25Rows, vectorRows, params.limit);
-  const ranked = await applyLifecycleRanking(fused, params.spaceId, params.intent ?? 'current');
+  const ranked = await applyLifecycleRanking(fused, readable, params.spaceId, params.intent ?? 'current');
   return ranked.map((r) => ({ ...r, excerpt: buildExcerpt(r.content) }));
 }
 
@@ -195,12 +201,14 @@ const NONARCHIVED_HISTORICAL_MULT = 0.9;
 
 async function applyLifecycleRanking(
   results: HybridSearchResult[],
+  readableSpaceIds: string[],
   currentSpaceId: string | undefined,
   intent: 'current' | 'historical'
 ): Promise<HybridSearchResult[]> {
   if (results.length === 0) return results;
   const topicIds = [...new Set(results.filter((r) => r.topicId).map((r) => r.topicId!))];
   const spaceIds = [...new Set(results.map((r) => r.spaceId))];
+  const readableArray = sql.join(readableSpaceIds.map((id) => sql`${id}::uuid`), sql`, `);
 
   const topicMap = new Map<string, { lifecycleStatus: string; spaceId: string; archivedAt: string | null; mergedInto: string | null }>();
   if (topicIds.length) {
@@ -208,6 +216,7 @@ async function applyLifecycleRanking(
       SELECT id, lifecycle_status, space_id, archived_at, merged_into_topic_id
       FROM wiki_topics
       WHERE id = ANY(ARRAY[${sql.join(topicIds.map((id) => sql`${id}::uuid`), sql`, `)}])
+        AND space_id = ANY(ARRAY[${readableArray}])
     `);
     for (const r of rows.rows) {
       topicMap.set(r.id, {
@@ -224,6 +233,7 @@ async function applyLifecycleRanking(
     const rows = await db.execute<any>(sql`
       SELECT id, space_kind, lifecycle_status, name FROM spaces
       WHERE id = ANY(ARRAY[${sql.join(spaceIds.map((id) => sql`${id}::uuid`), sql`, `)}])
+        AND id = ANY(ARRAY[${readableArray}])
     `);
     for (const r of rows.rows) {
       spaceMap.set(r.id, { spaceKind: r.space_kind, lifecycleStatus: r.lifecycle_status, name: r.name });

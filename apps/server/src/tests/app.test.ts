@@ -17,11 +17,9 @@ describe('server app smoke', () => {
 });
 
 describe('R4 static route ordering (Hono matches by registration order)', () => {
-  it('registers /focus and /metrics before their /:id catch-alls', () => {
+  it('registers /metrics before its /:id catch-all', () => {
     const app = createApp();
     const getPaths = app.routes.filter((r) => r.method === 'GET').map((r) => r.path);
-    expect(getPaths.indexOf('/api/tasks/focus')).toBeGreaterThanOrEqual(0);
-    expect(getPaths.indexOf('/api/tasks/focus')).toBeLessThan(getPaths.indexOf('/api/tasks/:id'));
     expect(getPaths.indexOf('/api/jobs/metrics')).toBeGreaterThanOrEqual(0);
     expect(getPaths.indexOf('/api/jobs/metrics')).toBeLessThan(getPaths.indexOf('/api/jobs/:id'));
     expect(getPaths.indexOf('/api/pages/archived')).toBeLessThan(getPaths.indexOf('/api/pages/:pageId'));
@@ -80,29 +78,11 @@ describe('M1 workspace/space/page extension routes auth', () => {
   });
 });
 
-describe('M1 group routes auth', () => {
-  it('rejects group list without auth', async () => {
+describe('M1 group routes removed', () => {
+  it('no longer mounts /api/groups', async () => {
     const app = createApp();
     const res = await app.request('/api/groups?workspaceId=abc');
-    expect(res.status).toBe(401);
-  });
-
-  it('rejects group create without auth', async () => {
-    const app = createApp();
-    const res = await app.request('/api/groups', { method: 'POST', body: '{}' });
-    expect(res.status).toBe(401);
-  });
-
-  it('rejects group PATCH without auth', async () => {
-    const app = createApp();
-    const res = await app.request('/api/groups/abc', { method: 'PATCH', body: '{}' });
-    expect(res.status).toBe(401);
-  });
-
-  it('rejects group DELETE without auth', async () => {
-    const app = createApp();
-    const res = await app.request('/api/groups/abc', { method: 'DELETE' });
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(404);
   });
 });
 

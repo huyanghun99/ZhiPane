@@ -1,4 +1,7 @@
-import type { StreamRagEvent, AiProfile } from '@zhipane/shared';
+import type {
+  StreamRagEvent, AiProfile, AiTransformEvent,
+  AiTransformOptions, SnapshotResponse, TransformRequest
+} from '@zhipane/shared';
 import type { WikiSuggestion, PageDetail, TopicCandidate, ArchivedPage } from './types';
 
 export class ApiError extends Error {
@@ -52,6 +55,65 @@ export function patch<T>(path: string, body: unknown): Promise<T> {
 
 export function del<T>(path: string): Promise<T> {
   return api<T>(path, { method: 'DELETE' });
+}
+
+/* --------------------------- independent AI transform (text actions) ----- */
+
+export function createAiSnapshot(body: {
+  workspaceId: string;
+  spaceId: string;
+  pageId?: string;
+  draftId?: string;
+  title?: string;
+  contentJson: unknown;
+}): Promise<SnapshotResponse> {
+  return post('/api/ai/snapshots', body);
+}
+
+/**
+ * POST /api/ai/transform/stream. No retrieval, citations or chat history.
+ * Events: meta → progress* → token* → done | error.
+ */
+export async function streamAiTransform(
+  body: Omit<TransformRequest, 'requestId'> & { requestId?: string; options?: AiTransformOptions },
+  onEvent: (event: AiTransformEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch('/api/ai/transform/stream', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal
+  });
+  if (!res.ok || !res.body) {
+    let message = res.statusText;
+    try {
+      const data = (await res.json()) as { error?: string };
+      message = data.error ?? message;
+    } catch { /* non-JSON error body */ }
+    onEvent({ type: 'error', code: res.status === 403 ? 'FORBIDDEN' : 'UPSTREAM_ERROR', message, retryable: res.status !== 403 });
+    return;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload) continue;
+      try {
+        onEvent(JSON.parse(payload) as AiTransformEvent);
+      } catch { /* ignore keep-alive / malformed frames */ }
+    }
+  }
 }
 
 /* ----------------------------------------------- streaming RAG (SSE) ----- */

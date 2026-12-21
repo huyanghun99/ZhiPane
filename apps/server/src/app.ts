@@ -9,10 +9,10 @@ import { csrfGuard } from './middleware/csrf';
 import { authRoutes } from './routes/auth';
 import { workspaceRoutes } from './routes/workspaces';
 import { spaceRoutes } from './routes/spaces';
-import { groupRoutes } from './routes/groups';
 import { pageRoutes } from './routes/pages';
 import { searchRoutes } from './routes/search';
 import { ragRoutes } from './routes/rag';
+import { aiTransformRoutes } from './routes/ai-transform';
 import { llmWikiRoutes } from './routes/llm-wiki';
 import { captureRoutes } from './routes/capture';
 import { attachmentRoutes } from './routes/attachments';
@@ -81,9 +81,9 @@ export function createApp() {
     { path: '/api/workspaces', methods: ['*'], description: 'Knowledge bases' },
     { path: '/api/spaces', methods: ['*'], description: 'Spaces inside a knowledge base' },
     { path: '/api/pages', methods: ['*'], description: 'Notes (create needs spaceId + title)' },
-    { path: '/api/groups', methods: ['*'], description: 'Page groups' },
     { path: '/api/search', methods: ['*'], description: 'Full-text search' },
     { path: '/api/rag', methods: ['*'], description: 'RAG / knowledge Q&A' },
+    { path: '/api/ai', methods: ['*'], description: 'Independent AI text transforms (snapshots + streaming)' },
     { path: '/api/llm-wiki', methods: ['*'], description: 'LLM Wiki jobs' },
     { path: '/api/capture', methods: ['*'], description: 'Quick capture' },
     { path: '/api/attachments', methods: ['*'], description: 'Upload/list/download assets (POST /upload is multipart)' },
@@ -114,10 +114,10 @@ export function createApp() {
   app.route('/api/auth', authRoutes);
   app.route('/api/workspaces', workspaceRoutes);
   app.route('/api/spaces', spaceRoutes);
-  app.route('/api/groups', groupRoutes);
   app.route('/api/pages', pageRoutes);
   app.route('/api/search', searchRoutes);
   app.route('/api/rag', ragRoutes);
+  app.route('/api/ai', aiTransformRoutes);
   app.route('/api/llm-wiki', llmWikiRoutes);
   app.route('/api/capture', captureRoutes);
   app.route('/api/attachments', attachmentRoutes);

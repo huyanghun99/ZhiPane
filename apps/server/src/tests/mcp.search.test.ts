@@ -71,26 +71,28 @@ describe('MCP knowledge retrieval tools', () => {
     const body = await res.json() as { result: { tools: Array<{ name: string }> } };
     const names = body.result.tools.map((t) => t.name);
     expect(names).toEqual(expect.arrayContaining([
-      'kb_search_fulltext', 'kb_search_semantic', 'kb_search_hybrid', 'kb_rag_ask'
+      'kb_browse', 'kb_get_page', 'kb_search', 'kb_rag_ask', 'kb_manage_page'
     ]));
+    expect(names).toHaveLength(27);
+    expect(names).not.toContain('kb_search_hybrid');
   });
 
-  it('runs fulltext, semantic and hybrid searches through MCP', async () => {
-    const fulltext = await callTool('kb_search_fulltext', { query: QUERY, workspaceId });
-    expect(fulltext.mode).toBe('keyword');
-    expect(fulltext.results).toEqual(expect.arrayContaining([
-      expect.objectContaining({ title: '燃气鸿蒙底座' })
-    ]));
+  it('runs every retrieval mode through the single kb_search tool', async () => {
+    for (const mode of ['fulltext', 'semantic', 'hybrid']) {
+      const result = await callTool('kb_search', { mode, query: QUERY, workspaceId });
+      expect(result.mode).toBe(mode);
+      expect(result.results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ title: '燃气鸿蒙底座' })
+      ]));
+    }
+    const substring = await callTool('kb_search', { mode: 'substring', query: '燃气鸿蒙', workspaceId });
+    expect(substring.mode).toBe('substring');
+    expect(substring.pages).toBeDefined();
+  });
 
-    const semantic = await callTool('kb_search_semantic', { query: QUERY, workspaceId });
-    expect(semantic.mode).toBe('vector');
-    expect(semantic.results).toEqual(expect.arrayContaining([
-      expect.objectContaining({ title: '燃气鸿蒙底座' })
-    ]));
-
-    const hybrid = await callTool('kb_search_hybrid', { query: QUERY, workspaceId });
-    expect(hybrid.mode).toBe('hybrid');
-    expect(hybrid.results).toEqual(expect.arrayContaining([
+  it('keeps old tool names callable as compatibility aliases', async () => {
+    const legacy = await callTool('kb_search_hybrid', { query: QUERY, workspaceId });
+    expect(legacy.results).toEqual(expect.arrayContaining([
       expect.objectContaining({ title: '燃气鸿蒙底座' })
     ]));
   });
@@ -117,8 +119,8 @@ describe('MCP knowledge retrieval tools', () => {
       body: JSON.stringify({
         jsonrpc: '2.0', id: 2, method: 'tools/call',
         params: {
-          name: 'kb_search_hybrid',
-          arguments: { query: QUERY, workspaceId, spaceId: otherSpace.id }
+          name: 'kb_search',
+          arguments: { mode: 'hybrid', query: QUERY, workspaceId, spaceId: otherSpace.id }
         }
       })
     });

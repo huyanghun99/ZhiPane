@@ -13,7 +13,7 @@ function loadMermaid(): Promise<MermaidLib> {
   if (!mermaidPromise) {
     mermaidPromise = import('mermaid').then((m) => {
       const lib = m.default;
-      lib.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose', fontFamily: 'inherit' });
+      lib.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict', fontFamily: 'inherit' });
       return lib;
     });
   }

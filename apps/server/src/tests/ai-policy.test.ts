@@ -2,7 +2,9 @@ import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
 import { cleanDb, makeApp, makeUser, makeWorkspace, makeSpace, sessionCookie, db, sql, runPendingJob } from './test-utils';
 import { pages, documentChunks, jobs } from '@zhipane/db';
 import { eq } from 'drizzle-orm';
+import { MockAiProvider } from '@zhipane/ai';
 import { enqueueJob } from '../services/job-runner';
+import { resolveWorkspaceRuntimeConfig } from '../services/ai.service';
 
 describe('phase1 AI privacy policy', () => {
   let app: ReturnType<typeof makeApp>;
@@ -97,5 +99,63 @@ describe('phase1 AI privacy policy', () => {
     expect(job.status).toBe('cancelled');
     const chunks = await db.select().from(documentChunks).where(eq(documentChunks.pageId, p));
     expect(chunks.length).toBe(0);
+  });
+});
+
+describe('T1-3 AI fail-closed and atomic index rebuild', () => {
+  let app: ReturnType<typeof makeApp>;
+
+  beforeEach(async () => {
+    await cleanDb();
+    app = makeApp();
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('disables AI instead of falling back to cloud_allowed on a failed context lookup', async () => {
+    const user = await makeUser('failclosed@example.com');
+    const ws = await makeWorkspace(user, 'ws');
+    // Malformed UUIDs make the workspace/space SELECT throw; an unknown but
+    // well-formed UUID makes it return no row. Both must fail closed.
+    const byError = await resolveWorkspaceRuntimeConfig({ workspaceId: ws.id, spaceId: 'not-a-uuid' });
+    expect(byError.policy).toBe('disabled');
+    const byMissing = await resolveWorkspaceRuntimeConfig({
+      workspaceId: ws.id, spaceId: '00000000-0000-0000-0000-000000000000'
+    });
+    expect(byMissing.policy).toBe('disabled');
+    const badWorkspace = await resolveWorkspaceRuntimeConfig({ workspaceId: 'not-a-uuid' });
+    expect(badWorkspace.policy).toBe('disabled');
+  });
+
+  it('keeps the previous document_chunks when embedding throws', async () => {
+    const user = await makeUser('embed-fail@example.com');
+    const ws = await makeWorkspace(user, 'ws');
+    const space = await makeSpace(ws, user, 'sp', 'cloud_allowed');
+    const cookie = await sessionCookie(user);
+    const res = await app.request('/api/pages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ spaceId: space.id, title: 'doc', textContent: 'hello world zhipane' })
+    });
+    expect(res.status).toBe(201);
+    const pageId = (await res.json() as { page: { id: string } }).page.id;
+
+    // Simulate an existing, valid index for this page.
+    await db.insert(documentChunks).values({
+      workspaceId: ws.id, spaceId: space.id, pageId, chunkIndex: 0,
+      title: 'old', content: 'OLD-CHUNK-KEEP-ME', ftsTokens: 'old chunk keep me'
+    });
+    const before = await db.select().from(documentChunks).where(eq(documentChunks.pageId, pageId));
+    expect(before).toHaveLength(1);
+
+    vi.spyOn(MockAiProvider.prototype, 'embedBatch').mockRejectedValue(new Error('embedding offline'));
+    vi.spyOn(MockAiProvider.prototype, 'embed').mockRejectedValue(new Error('embedding offline'));
+
+    await db.execute(sql`UPDATE jobs SET run_after = now() WHERE entity_id = ${pageId} AND status = 'pending'`);
+    await runPendingJob();
+
+    const after = await db.select().from(documentChunks).where(eq(documentChunks.pageId, pageId));
+    expect(after).toHaveLength(1);
+    expect(after[0].content).toBe('OLD-CHUNK-KEEP-ME');
   });
 });

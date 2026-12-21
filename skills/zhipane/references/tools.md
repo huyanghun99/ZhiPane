@@ -2,48 +2,41 @@
 
 端点：`POST <base>/mcp`，JSON-RPC 2.0。先 `initialize`，再 `tools/list`，最后 `tools/call`：
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_list_spaces","arguments":{"workspaceId":"<uuid>"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kb_browse","arguments":{"target":"spaces","workspaceId":"<uuid>"}}}
 ```
 
-所有写工具支持可选 `idempotencyKey`（字符串，重试时复用）。所有 id 均为 UUID。
+`tools/list` 只暴露 27 个规范工具。所有写工具支持可选 `idempotencyKey`（字符串，重试时复用）。所有 id 均为 UUID。旧工具名由服务端透明翻译，**不展示但继续可用**。
 
 ## 知识库 · 读（`kb:read`）
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
-| `kb_list_workspaces` | 无 | `{workspaces:[{id,name,role}]}` |
-| `kb_list_spaces` | `workspaceId` | `{spaces:[{id,name,kind,status}]}`，不含已归档 |
-| `kb_get_tree` | `spaceId` | `{tree:[...]}`，笔记目录树 |
-| `kb_get_page` | `pageId` | `{page:{...,contentVersion,contentJson}}` |
-| `kb_search_pages` | `q`, 可选 `workspaceId`, `limit` | `{pages:[{id,title,spaceId,...}]}`，标题/正文子串匹配 |
-| `kb_search_fulltext` | 见下方“检索参数” | `{mode:'keyword',results:[...]}`，PostgreSQL `tsvector` + BM25 风格打分 |
-| `kb_search_semantic` | 见下方“检索参数” | `{mode:'vector',results:[...]}`，pgvector 余弦相似度 |
-| `kb_search_hybrid` | 见下方“检索参数” | `{mode:'hybrid',results:[...]}`，BM25 + 向量 RRF 融合 + 生命周期重排 |
-| `kb_rag_ask` | 见下方“检索参数”，另可选 `extendedThinking` | `{answer,citations,usedExtendedThinking,sessionId}` |
+| `kb_browse` | `target='workspaces'\|'spaces'\|'tree'`，`workspaceId?`（spaces 必填）/ `spaceId?`（tree 必填） | 工作区 / 空间 / 目录树 |
+| `kb_get_page` | `pageId`，`view?:'detail'\|'revisions'`（默认 detail），`includeMarkdown?` | 详情或版本列表（revisions 不拉正文） |
+| `kb_search` | 见下方“检索参数” | `{mode,results}`（substring 模式返回 `pages`） |
+| `kb_rag_ask` | 检索参数 + `extendedThinking?` | `{answer,citations,sessionId}` |
 
-### 检索参数（全文 / 语义 / 混合 / RAG）
+### 检索参数（`kb_search`）
 
-- `query`：必填，1–1000 字。
+- `query`：必填，1–1000 字；`mode`：`hybrid`（默认，BM25 + 向量 RRF 融合）/ `fulltext`（全文）/ `semantic`（向量）/ `substring`（标题与正文子串，已按可读空间过滤）。
 - `workspaceId`：可选；Token 绑定知识库时以 Token 为准，传其他值会报错。
 - `spaceId` / `pageId`：可选，限定空间或单篇笔记；必须属于目标知识库且有读权限。
-- `limit`：可选，默认 10，最大 50。
-- `intent`：可选 `current`（默认，偏重新现行知识）/ `historical`（提升归档内容权重）。
+- `limit`：可选，默认 10，最大 50；`intent`：`current`（默认）/ `historical`（提升归档内容权重）。
 
-优先用 `kb_search_hybrid`；用户明确要求“按原文关键词找”时用 `kb_search_fulltext`；要求“找含义相近的内容”时用 `kb_search_semantic`；需要直接回答并带引用时用 `kb_rag_ask`。语义与 RAG 依赖服务端 embedding / 模型配置；空间禁用 AI 时语义分支自动跳过，RAG 返回 `AI_DISABLED`。
+优先用 `kb_search(mode:'hybrid')`；需要直接回答并带引用时用 `kb_rag_ask`。语义与 RAG 依赖服务端 embedding / 模型配置；空间禁用 AI 时语义分支自动跳过，RAG 返回 `AI_DISABLED`。
 
 ## 知识库 · 写（`kb:write`）
 
 | 工具 | 必填 | 可选 | 说明 |
 | --- | --- | --- | --- |
-| `kb_create_page` | `spaceId`, `title` | `contentJson`, `blocks`, `markdown`, `parentPageId` | 新建笔记；Markdown 推荐用于导入，服务端会转成 ProseMirror（含 GFM 表格） |
-| `kb_update_page` | `pageId`, `contentVersion` | `title`, `contentJson`, `markdown` | 乐观锁；冲突时重新 `kb_get_page` |
-| `kb_delete_page` | `pageId` | — | 软删 |
-| `kb_archive_page` / `kb_unarchive_page` | `pageId` | — | 归档后从目录树隐藏 |
-| `kb_move_page` | `pageId` | `parentPageId`(可 null), `spaceId`, `position` | 跨空间需两端都有编辑权限 |
-| `kb_create_space` | `workspaceId`, `name` | — | 自动把调用者设为管理员 |
-| `kb_rename_space` / `kb_archive_space` | `spaceId` | `name` | — |
-| `kb_list_revisions` | `pageId` | — | 列出历史版本（含 contentVersion） |
-| `kb_restore_revision` | `pageId`, `revisionId` | `idempotencyKey` | 回滚到指定历史版本 |
+| `kb_create_page` | `spaceId`,`title` | `contentJson`,`blocks`,`markdown`,`parentPageId` | 新建笔记；Markdown 自动转 ProseMirror（含 GFM 表格） |
+| `kb_update_page` | `pageId`,`contentVersion` | `title`,`contentJson`,`blocks`,`markdown`,`forceOverwrite` | 乐观锁；富块防误覆盖；冲突时重新 `kb_get_page` |
+| `kb_insert_blocks` | `pageId`,`blocks` | `position`,`afterBlockId`,`contentVersion` | 插入富媒体块 |
+| `kb_upload_asset` | `pageId`,`fileName`,`mimeType`,`base64` | `idempotencyKey` | 上传附件，返回可嵌入 `src` |
+| `kb_manage_page` | `action`,`pageId` | `parentPageId`,`spaceId`,`position`,`revisionId` | `action=move\|archive\|unarchive\|delete\|restore_revision` |
+| `kb_manage_space` | `action` | `workspaceId`,`spaceId`,`name` | `action=create\|rename\|archive` |
+
+旧工具名（如 `kb_search_hybrid`、`kb_list_revisions`、`tasks_move`）仍可调用，但不在 `tools/list` 中展示。
 
 ## 富媒体块（`kb:write`）
 
@@ -106,29 +99,20 @@
 ```
 返回 `{ inserted, index, contentVersion, blockIds }`；`blockIds` 可用于后续 `afterBlockId` 定位。
 
-## 任务 · 读（`tasks:read`）
+## 任务（`tasks:read` / `tasks:write`）
 
-| 工具 | 参数 | 说明 |
-| --- | --- | --- |
-| `tasks_list` | `workspaceId?`, `status?`, `projectId?`, `from?`, `to?`, `limit?` | 状态：`inbox/today/next/waiting/someday/done/scheduled` |
-| `tasks_get` | `id` | 单任务全字段 |
-| `tasks_list_projects` | `workspaceId?` | 项目列表 |
-| `tasks_calendar` | `from`, `to`, `workspaceId?` | 按时间窗口返回日程字段 |
-
-## 任务 · 写（`tasks:write`）
-
-| 工具 | 必填 | 可选 |
-| --- | --- | --- |
-| `tasks_create` | `title` | `workspaceId`, `status`, `projectId`, `startDate`, `endDate`, `dueDate`, `notes` |
-| `tasks_update` | `id` | `title`, `status`, `progress` |
-| `tasks_move` | `id` | `status`, `projectId`, `startDate`, `endDate`, `position` |
-| `tasks_delete` / `tasks_complete` | `id` | — |
+| 工具 | Scope | 必填 | 可选 | 说明 |
+| --- | --- | --- | --- | --- |
+| `tasks_list` | tasks:read | — | `view:'list'\|'calendar'`,`workspaceId`,`status`,`projectId`,`from`,`to`,`limit` | calendar 视图需 from/to；状态枚举见下 |
+| `tasks_get` | tasks:read | `taskId` | `includeContext?` | true 时聚合项目/空间与关联笔记 Markdown |
+| `projects_get` | tasks:read | — | `projectId?`,`workspaceId?` | 不传 projectId 返回项目列表 |
+| `calendar_get_feed_url` | calendar:read | — | `workspaceId?` | 返回 `{caldavUrl,icsUrl,hint}` |
+| `tasks_create` | tasks:write | `title` | 全部 GTD/排期/循环/依赖字段 | 新建任务 |
+| `tasks_update` | tasks:write | `id` | 全部任务字段 | 更新与移动合并（含 projectId 跨库校验） |
+| `tasks_manage` | tasks:write | `action`,`taskId` | `pageId`,`relationType`,`idempotencyKey` | `action=complete\|delete\|link_page\|unlink_page` |
+| `tasks_submit_output` | tasks:write | `taskId`,`title` | `blocks`,`markdown`,`spaceId`,`markDone` | 创建产出笔记并异步触发知识更新 |
 
 时间均为 ISO 8601 字符串。`projectId` 必须属于当前知识库，否则服务端返回错误。
-
-## 日历（`calendar:read`）
-
-`calendar_get_feed_url` → `{caldavUrl, icsUrl, hint}`。
 
 ## 错误语义
 
@@ -138,7 +122,7 @@
 | `Token lacks scope xxx` | 让用户在全局设置补权限 |
 | `Token is not allowed to access this workspace` | Token 绑定了别的知识库，换 Token |
 | `Forbidden` | 当前用户对该对象无权限 |
-| `projectId does not belong to this workspace` | 先 `tasks_list_projects` 取合法 id |
+| `projectId does not belong to this workspace` | 先 `projects_get` 取合法 id |
 
 
 ## 通用约定（所有工具）
@@ -171,7 +155,7 @@
 
 ### 任务字段（与 REST 共用 service）
 
-`tasks_create` / `tasks_update` / `tasks_move` 支持全部字段并返回 **camelCase 完整实体**（含 `workspaceId` / `projectId`），与 `POST|PATCH /api/tasks` 行为一致。
+`tasks_create` / `tasks_update` 支持全部字段并返回 **camelCase 完整实体**（含 `workspaceId` / `projectId`），与 `POST|PATCH /api/tasks` 行为一致；`tasks_move` 已并入 `tasks_update`。
 
 - `status` 枚举：`inbox`（默认）、`today`、`next`、`waiting`、`someday`、`done`、`scheduled`
 - `priority` 枚举：`none`（默认）、`low`、`medium`、`high`
@@ -192,22 +176,28 @@
 
 ### 版本历史与回滚（N2）
 
-`kb_update_page` 每次成功更新会生成一条 `page_revisions`。用 `kb_list_revisions` 取 `revisionId` 与 `contentVersion`，再用 `kb_restore_revision` 回滚；回滚本身也会留下一条历史版本。
+`kb_update_page` 每次成功更新会生成一条 `page_revisions`。用 `kb_get_page(view:'revisions')` 取 `revisionId` 与 `contentVersion`，再用 `kb_manage_page(action:'restore_revision')` 回滚；回滚本身也会留下一条历史版本。
 
 
 ## 外部 AI 作业（ai:claim / ai:submit）
 
-仅 `external` 模式产生作业。完整工作流见 `references/ai-pipeline.md`。
+仅 `external` 模式产生作业。完整工作流见 `references/ai-pipeline.md`。4 个规范工具：
+
+| 工具 | scope | 参数与说明 |
+| --- | --- | --- |
+| `ai_jobs_inspect` | ai:claim | `view=mode\|list\|payload\|result`；后两者需 `jobId`。4 个纯查询合一 |
+| `ai_claim_job` | ai:claim | 默认认领一个作业（10 分钟租约，`idempotencyKey`）；`action=heartbeat` + `jobId` 续租 |
+| `ai_submit_job` | ai:submit | `jobId` + `outcome=succeeded\|failed`；成功需 `result`，失败可带 `reason` |
+| `ai_reindex` | ai:claim | 可选 `workspaceId` / `limit` / `force`，批量补排作业 |
+
+`result` 的 `topics` 必填、≤50，每项 `title` 必填；`claims` ≤100，`tags` ≤30，`summary` ≤4000 字。结构化错误码 `EXTERNAL_JOB_ERROR` 表示作业状态/版本问题（不可重试相同参数）。旧工具名（如 `ai_submit_result`、`ai_get_job_payload`）仍可调用但不展示。
+
+## LLM Wiki 外脑（kb:read / kb:write / ai:submit）
 
 | 工具 | scope | 说明 |
 | --- | --- | --- |
-| `ai_get_mode` | ai:claim | 查看 `internal` / `external` |
-| `ai_list_jobs` | ai:claim | 列出 pending/running 的 `external.*` 作业（camelCase） |
-| `ai_claim_job` | ai:claim | 领取一个作业，租约 10 分钟；无作业返回 `job:null` |
-| `ai_get_job_payload` | ai:claim | `jobId` → 笔记原文、prompt、outputSchema、sourceVersion |
-| `ai_get_job_result` | ai:claim | `jobId` → 最近一次提交结果 |
-| `ai_submit_result` | ai:submit | `jobId` + `result{summary,topics,claims,tags}`；写入摘要/主题候选 |
-| `ai_fail_job` | ai:submit | `jobId` + 可选 `reason`，放回 pending |
-| `ai_reindex` | ai:claim | 可选 `workspaceId` / `limit`，为未处理笔记补排队 |
-
-`ai_submit_result` 的 `topics` 必填、≤50，每项 `title` 必填；`claims` ≤100，`tags` ≤30，`summary` ≤4000 字。结构化错误码 `EXTERNAL_JOB_ERROR` 表示作业状态/版本问题（不可重试相同参数）。
+| `wiki_search_topics` | kb:read | 渐进式阅读第一跳，含 cursor 与冲突标记 |
+| `wiki_read` | kb:read | `target=topic\|evidence`；合并原读取主题与证据工具 |
+| `wiki_status` | kb:read | `view=job\|lint`；查整理任务进度或 Wiki 质量问题 |
+| `wiki_ingest` | kb:write | 提交页面到整理流水线 |
+| `wiki_writeback` | ai:submit | 把结论写回 Wiki |

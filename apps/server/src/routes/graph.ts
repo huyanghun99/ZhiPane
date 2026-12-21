@@ -66,8 +66,10 @@ graphRoutes.post('/rebuild', async (c) => {
 });
 
 graphRoutes.get('/edges/:edgeId/evidence', async (c) => {
+  const user = c.get('user');
   const edge = await getEvidenceCard(c.req.param('edgeId'));
   if (!edge) return c.json({ error: 'Not found' }, 404);
+  if (!(await canViewSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ edge });
 });
 

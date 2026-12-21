@@ -11,7 +11,7 @@ import { env } from '../env';
 import { getAppPreferences, saveAppPreferences } from '../services/app-preferences';
 import {
   ExternalJobError, type AgentActor,
-  listExternalJobs, claimExternalJob, getExternalJobPayload, getExternalJobResult,
+  listExternalJobs, claimExternalJob, heartbeatExternalJob, getExternalJobPayload, getExternalJobResult,
   reindexExternalJobs, submitExternalResult, failExternalJob, getExternalMode
 } from '../services/external-ai-jobs.service';
 
@@ -137,6 +137,15 @@ agentRoutes.get('/jobs', async (c) => {
 agentRoutes.post('/jobs/claim', async (c) => {
   if (!requireScope(c, 'ai:claim')) return c.json({ error: 'Forbidden: ai:claim required' }, 403);
   try { return c.json({ job: await claimExternalJob(actorOf(c)) }); }
+  catch (err) { return externalError(c, err); }
+});
+
+/** Renew the 10-minute lease of a claimed job (no-op after reclaim). */
+agentRoutes.post('/jobs/:id/heartbeat', async (c) => {
+  if (!requireScope(c, 'ai:claim')) return c.json({ error: 'Forbidden: ai:claim required' }, 403);
+  const id = c.req.param('id');
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return c.json({ error: 'Invalid id' }, 400);
+  try { return c.json(await heartbeatExternalJob(actorOf(c), id)); }
   catch (err) { return externalError(c, err); }
 });
 

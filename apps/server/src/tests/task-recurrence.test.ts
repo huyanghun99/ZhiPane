@@ -65,4 +65,17 @@ describe('nextRecurrenceInput (server-side recurrence derivation)', () => {
   it('returns null for a non-recurring task', () => {
     expect(nextRecurrenceInput(makeRow({ recurrenceUnit: null }))).toBeNull();
   });
+
+  it('clamps a Jan 31 monthly recurrence to the last day of February', () => {
+    const next = nextRecurrenceInput(makeRow({
+      recurrenceUnit: 'month',
+      recurrenceInterval: 1,
+      startDate: new Date('2026-01-31T09:00:00.000Z'),
+      endDate: new Date('2026-01-31T09:30:00.000Z'),
+      dueDate: null
+    }));
+    expect(next).not.toBeNull();
+    expect(next!.startDate).toBe('2026-02-28T09:00:00.000Z');
+    expect(next!.endDate).toBe('2026-02-28T09:30:00.000Z');
+  });
 });

@@ -30,19 +30,21 @@ import { useShellContext, loadLastSpace, saveLastSpace } from './useShellContext
 import { HomeView } from '../home/HomeView';
 import { ArchiveCenter } from './ArchiveCenter';
 import { WorkspaceSettingsModal } from './WorkspaceSettingsModal';
-import { PageEditor } from '../notes/PageEditor';
-import { WikiView } from '../wiki/WikiView';
 import { SearchView } from '../search/SearchView';
 import { AskView } from '../ask/AskView';
-import { GraphView } from '../../GraphView';
-import { SettingsView } from '../settings/SettingsView';
-import { TasksView } from '../tasks/TasksView';
-import { listProjects, listTasks, createTask, updateTask, deleteProject, createProject, updateProject, type Task, type Project } from '../tasks/api';
-import { TasksSidebar } from '../tasks/components/TasksSidebar';
-import { useTaskWorkbenchState } from '../tasks/useTaskWorkbenchState';
 import { useDialog } from '../../components/Dialog';
-import { NavView } from '../nav/NavView';
 import type { MainRoute, PageDetail, Space, TreeNode, User, Workspace } from '../../types';
+import { useTasksShell } from './useTasksShell';
+
+// Route-level views are fetched on first use. This keeps Tiptap / Excalidraw
+// (PageEditor), the task workbench and the graph renderer out of the entry chunk.
+const PageEditor = lazy(() => import('../notes/PageEditor').then((m) => ({ default: m.PageEditor })));
+const TasksView = lazy(() => import('../tasks/TasksView').then((m) => ({ default: m.TasksView })));
+const TasksSidebar = lazy(() => import('../tasks/components/TasksSidebar').then((m) => ({ default: m.TasksSidebar })));
+const WikiView = lazy(() => import('../wiki/WikiView').then((m) => ({ default: m.WikiView })));
+const GraphView = lazy(() => import('../../GraphView').then((m) => ({ default: m.GraphView })));
+const SettingsView = lazy(() => import('../settings/SettingsView').then((m) => ({ default: m.SettingsView })));
+const NavView = lazy(() => import('../nav/NavView').then((m) => ({ default: m.NavView })));
 
 const MODULE_POSITIONS_KEY = 'zhipane:modulePositions';
 const RIGHT_WIDE_KEY = 'zhipane:right-open-wide';
@@ -71,6 +73,15 @@ export function ShellLayout({ me }: { me: User }) {
   const { workspaces, workspacesLoaded, spaces, workspace, space, pageId, activeRoute, me: meUser } = ctx;
 
   const toast = useToast();
+  // All task hooks are called unconditionally here — before the root-scope
+  // skeleton early return — so the render never sees a changed hook count.
+  const tasksShell = useTasksShell({
+    userId: meUser.id,
+    workspace,
+    workspaces,
+    enabled: activeRoute === 'tasks'
+  });
+  const { clearSelectedTask } = tasksShell;
   // Phase 6: surface an "AI 已完成整理" toast when a page transitions out of
   // the pending state (client-side detection — no new backend endpoint).
   useAiCompletionNotify(space?.id);
@@ -300,7 +311,6 @@ export function ShellLayout({ me }: { me: User }) {
   // P2-2: remember the last position (URL) per module — the state is declared
   // here; the recording effect + wrapped navigator are defined after `moduleKey`.
   const [modulePositions, setModulePositions] = useState<Record<string, string>>(() => loadModulePositions());
-  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const onNewNote = useCallback(() => { if (space) openNewNote(); }, [space, openNewNote]);
   const onRunSearch = useCallback((q: string) => navigate(urls.search(q, space?.id)), [navigate, space]);
   const onPickWorkspace = useCallback(
@@ -318,7 +328,7 @@ export function ShellLayout({ me }: { me: User }) {
       if (!first) { toast.error('该知识库暂无可用空间'); return; }
       // A task from the previous knowledge base must never stay open in the
       // newly selected one (its id would resolve to nothing / the wrong row).
-      setSelectedTask(null);
+      clearSelectedTask();
       // Persist BEFORE navigating: the "/" redirect and context-less routes
       // read this, otherwise they would resolve to the previous workspace.
       saveLastSpace({ workspaceId: w.id, spaceId: first.id });
@@ -332,7 +342,7 @@ export function ShellLayout({ me }: { me: User }) {
         navigate(urls.spaceHome(w.id, first.id));
       }
     },
-    [navigate, qc, toast, activeRoute, location.pathname, location.search]
+    [navigate, qc, toast, activeRoute, location.pathname, location.search, clearSelectedTask]
   );
   const onPickSpace = useCallback(
     (s: Space) => {
@@ -347,9 +357,6 @@ export function ShellLayout({ me }: { me: User }) {
   );
   const onLogout = useCallback(() => logout.mutate(), [logout]);
 
-  // R2-3: lift the task module's filter + selection to the shell so the sidebar
-  // (rendered in the shell column, in parallel with the knowledge sidebar) and the
-  // task workbench stay in sync, and the filter survives module switches.
   const dialog = useDialog();
 
   // Space creation from the breadcrumb dropdown. Persist the new space as the
@@ -373,62 +380,6 @@ export function ShellLayout({ me }: { me: User }) {
     }
   }, [workspace, dialog, qc, navigate, toast]);
 
-  const selectedTaskId = selectedTask?.id ?? null;
-  const onSelectTask = useCallback((t: Task | null) => setSelectedTask(t), []);
-
-  // Tasks data for the shell-level sidebar (query keys are shared with TasksView
-  // so React Query dedupes the network requests).
-  const tasksWsForSidebar = workspace ?? workspaces[0] ?? null;
-  const sidebarTasksQ = useQuery({ queryKey: ['tasks-all', tasksWsForSidebar?.id], enabled: !!tasksWsForSidebar && activeRoute === 'tasks', queryFn: () => listTasks(tasksWsForSidebar!.id, {}) });
-  const sidebarProjectsQ = useQuery({ queryKey: ['tasks-projects', tasksWsForSidebar?.id], enabled: !!tasksWsForSidebar && activeRoute === 'tasks', queryFn: () => listProjects(tasksWsForSidebar!.id) });
-  const sidebarTasks = sidebarTasksQ.data?.tasks ?? [];
-  const sidebarProjects = sidebarProjectsQ.data?.projects ?? [];
-
-  // Workspace-isolated workbench state. Project validation only runs after the
-  // projects query has actually succeeded (loading/error must not clear it).
-  const workbench = useTaskWorkbenchState(
-    meUser.id,
-    tasksWsForSidebar?.id,
-    sidebarProjectsQ.isSuccess ? sidebarProjects : null,
-    sidebarProjectsQ.isSuccess
-  );
-  const { state: workbenchState, update: updateWorkbench } = workbench;
-  const onProjectChange = useCallback((projectId: string | null) => {
-    setSelectedTask(null);
-    updateWorkbench({ projectId });
-  }, [updateWorkbench]);
-
-  const invalidateSidebar = useCallback(() => {
-    const id = tasksWsForSidebar?.id;
-    if (!id) return;
-    qc.invalidateQueries({ queryKey: ['tasks-all', id] });
-    qc.invalidateQueries({ queryKey: ['tasks-projects', id] });
-  }, [qc, tasksWsForSidebar]);
-
-  const sidebarCreateTask = useMutation({ mutationFn: (input: Partial<Task>) => createTask(tasksWsForSidebar!.id, input), onSuccess: invalidateSidebar, onError: (e) => toast.error(`创建失败：${(e as Error).message}`) });
-  const sidebarUpdateTask = useMutation({ mutationFn: ({ id, input }: { id: string; input: Partial<Task> }) => updateTask(tasksWsForSidebar!.id, id, input), onSuccess: invalidateSidebar, onError: (e) => toast.error(`更新失败：${(e as Error).message}`) });
-  const sidebarCreateProject = useMutation({ mutationFn: (input: Partial<Project>) => createProject(tasksWsForSidebar!.id, input), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目创建失败：${(e as Error).message}`) });
-  const sidebarUpdateProject = useMutation({ mutationFn: ({ id, input }: { id: string; input: Partial<Project> }) => updateProject(tasksWsForSidebar!.id, id, input), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目更新失败：${(e as Error).message}`) });
-  const sidebarDeleteProjectMut = useMutation({ mutationFn: (id: string) => deleteProject(tasksWsForSidebar!.id, id), onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', tasksWsForSidebar?.id] }), onError: (e) => toast.error(`项目删除失败：${(e as Error).message}`) });
-
-  const sidebarAddTask = useCallback((title: string) => {
-    // Quick capture always creates an inbox task in the current valid project;
-    // candidate filters never change the new task's status.
-    const candidate = workbenchState.projectId;
-    const projectId = candidate && sidebarProjects.some((p) => p.id === candidate) ? candidate : null;
-    sidebarCreateTask.mutate({ title, status: 'inbox', projectId });
-  }, [sidebarCreateTask, workbenchState.projectId, sidebarProjects]);
-
-  const sidebarToggleStatus = useCallback((task: Task) => {
-    const done = task.status === 'done';
-    sidebarUpdateTask.mutate({ id: task.id, input: done ? { status: 'inbox', progress: 0, completedAt: null } : { status: 'done', progress: 100, completedAt: new Date().toISOString() } });
-  }, [sidebarUpdateTask]);
-
-  const sidebarDeleteProjectHandler = useCallback(async (p: Project) => {
-    const ok = await dialog.confirm({ title: `删除项目「${p.name}」？`, message: '相关任务将变为未分类。', confirmText: '删除', danger: true });
-    if (ok) sidebarDeleteProjectMut.mutate(p.id);
-  }, [dialog, sidebarDeleteProjectMut]);
-
   // Tree for the command palette (instant title search within the current space).
   const { data: treeData } = useQuery<{ tree: TreeNode[] }>({
     queryKey: ['page-tree', space?.id],
@@ -444,18 +395,17 @@ export function ShellLayout({ me }: { me: User }) {
     if (isSettings) return <SettingsView me={meUser} onLogout={onLogout} fullWidth={fullWidth} onToggleFullWidth={toggleFullWidth} />;
     if (archiveMatch) return <ArchiveCenter space={space} workspace={workspace} workspaces={workspaces} onNavigate={onNavigate} />;
     if (tasksMatch) {
-      // /tasks carries no workspaceId in the URL; fall back to the first
-      // available workspace so the workbench can resolve its scope.
-      const tasksWs = workspace ?? workspaces[0] ?? null;
+      // /tasks carries no workspaceId in the URL; useTasksShell falls back to
+      // the first available workspace so the workbench can resolve its scope.
       if (ctx.isResolving) return <EditorSkeleton />;
-      if (!tasksWs) return <AccessDenied onGoHome={() => onNavigate('home')} />;
+      if (!tasksShell.tasksWs) return <AccessDenied onGoHome={() => onNavigate('home')} />;
       return (
         <TasksView
-          workspace={tasksWs}
-          state={workbenchState}
-          onStateChange={updateWorkbench}
-          selectedTask={selectedTask}
-          onSelectTask={onSelectTask}
+          workspace={tasksShell.tasksWs}
+          state={tasksShell.workbenchState}
+          onStateChange={tasksShell.updateWorkbench}
+          selectedTask={tasksShell.selectedTask}
+          onSelectTask={tasksShell.onSelectTask}
         />
       );
     }
@@ -659,21 +609,10 @@ export function ShellLayout({ me }: { me: User }) {
             onToggleCollapsed={toggleSbCollapsed}
           />
         )}
-        {moduleKey === 'tasks' && tasksWsForSidebar && (
-          <TasksSidebar
-            tasks={sidebarTasks}
-            projects={sidebarProjects}
-            state={workbenchState}
-            onProjectChange={onProjectChange}
-            onCandidateBucketChange={(bucket) => updateWorkbench({ candidateBucket: bucket })}
-            onAddTask={sidebarAddTask}
-            onSelectTask={onSelectTask}
-            onToggleStatus={sidebarToggleStatus}
-            onAddProject={(name, color) => sidebarCreateProject.mutate({ name, color })}
-            onUpdateProject={(id, updates) => sidebarUpdateProject.mutate({ id, input: updates })}
-            onDeleteProject={sidebarDeleteProjectHandler}
-            selectedTaskId={selectedTaskId}
-          />
+        {moduleKey === 'tasks' && tasksShell.tasksWs && (
+          <Suspense fallback={null}>
+            <TasksSidebar {...tasksShell.sidebarProps} />
+          </Suspense>
         )}
         {/* Nav module has no shell-level sidebar; its controls live in NavView. */}
 
@@ -702,7 +641,9 @@ export function ShellLayout({ me }: { me: User }) {
                 onToggleRight={openRightPanel}
               />
             )}
-            <div className="center" ref={centerRef}>{renderCenter()}</div>
+            <div className="center" ref={centerRef}>
+              <Suspense fallback={<EditorSkeleton />}>{renderCenter()}</Suspense>
+            </div>
 
             {showRight && (
               <>

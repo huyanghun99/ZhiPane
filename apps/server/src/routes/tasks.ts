@@ -1,13 +1,13 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { zValidator } from '@hono/zod-validator';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
 import {
-  tasks, projects, focusSessions, spaces, spaceMembers
+  tasks, projects, spaces, spaceMembers
 } from '@zhipane/db';
 import { createAiProviderForContext, isAiDisabledError } from '../services/ai.service';
 import {
@@ -223,12 +223,15 @@ const taskInput = taskCreateSchema.omit({ workspaceId: true });
 taskRoutes.get('/', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
+  const rawLimit = c.req.query('limit');
+  const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
   const rows = await listTasks({ userId: user.id, workspaceId }, {
     status: c.req.query('status'),
     projectId: c.req.query('projectId'),
     // Calendar / gantt fetch a window of scheduled work via ?from=&to=.
     from: c.req.query('from'),
-    to: c.req.query('to')
+    to: c.req.query('to'),
+    limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined
   });
   return c.json({ tasks: rows });
 });
@@ -247,21 +250,6 @@ taskRoutes.post('/', zValidator('json', taskInput), async (c) => {
   }
   const row = await createTask({ userId: user.id, workspaceId }, body);
   return c.json({ task: row }, 201);
-});
-
-taskRoutes.get('/focus', async (c) => {
-  const user = c.get('user');
-  const workspaceId = await resolveWorkspace(c, user.id);
-  const taskId = c.req.query('taskId');
-  const conditions = [eq(focusSessions.workspaceId, workspaceId), eq(focusSessions.userId, user.id)];
-  if (taskId) conditions.push(eq(focusSessions.taskId, taskId));
-  const rows = await db
-    .select()
-    .from(focusSessions)
-    .where(and(...conditions))
-    .orderBy(desc(focusSessions.startedAt))
-    .limit(100);
-  return c.json({ sessions: rows });
 });
 
 taskRoutes.get('/:id', async (c) => {
@@ -326,40 +314,6 @@ taskRoutes.post('/:id/duplicate', zValidator('json', taskInput.partial()), async
   }
   const [row] = await db.insert(tasks).values(values as typeof tasks.$inferInsert).returning();
   return c.json({ task: row }, 201);
-});
-
-// --------------------------------------------------------- focus sessions
-const focusInput = z.object({
-  taskId: z.string().uuid().optional().nullable(),
-  kind: z.enum(['focus', 'short_break', 'long_break']).default('focus'),
-  // When ending a session, pass the elapsed seconds to persist duration.
-  durationSeconds: z.number().int().nonnegative().optional(),
-  startedAt: z.string().datetime().optional()
-});
-
-taskRoutes.post('/focus', zValidator('json', focusInput), async (c) => {
-  const user = c.get('user');
-  const workspaceId = await resolveWorkspace(c, user.id);
-  const body = c.req.valid('json');
-  const [row] = await db
-    .insert(focusSessions)
-    .values({
-      workspaceId,
-      taskId: body.taskId ?? null,
-      userId: user.id,
-      kind: body.kind,
-      startedAt: body.startedAt ? new Date(body.startedAt) : new Date(),
-      endedAt: new Date(),
-      durationSeconds: body.durationSeconds ?? 0
-    })
-    .returning();
-  // Only actual focus time counts; breaks must not inflate task focus_seconds.
-  if (body.kind === 'focus' && body.taskId && body.durationSeconds) {
-    await db.execute(
-      sql`UPDATE tasks SET focus_seconds = focus_seconds + ${body.durationSeconds} WHERE id = ${body.taskId}`
-    );
-  }
-  return c.json({ session: row }, 201);
 });
 
 // --------------------------------------------------------------------- AI

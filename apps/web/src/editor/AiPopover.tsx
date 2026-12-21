@@ -1,24 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, CornerDownLeft, Loader2, RotateCw, Sparkles, X } from 'lucide-react';
-import { streamRag } from '../api';
+import type { AiTransformErrorCode, AiTransformSource, AiTransformEvent, AiTransformStats } from '@zhipane/shared';
+import { createAiSnapshot, streamAiTransform } from '../api';
 import { AI_ACTIONS, type AiActionKind } from './ai-actions';
+import type { PMNode } from './prosemirror';
 
 export interface AiRequest {
   kind: AiActionKind;
-  sourceText: string;
+  source: AiTransformSource;
   /** Screen-space anchor (selection / block) the popover points at. */
   anchor: { top: number; left: number };
   onReplace?: (text: string) => void;
   onInsert: (text: string) => void;
+  /** Only set for full-page operations on an unsaved draft. */
+  snapshotPayload?: { title: string; contentJson: PMNode; textContent: string };
+  /** Editor/page identity guard checked before applying a result. */
+  canApply?: () => boolean;
 }
 
-/**
- * Streaming AI result popover (Phase 3).
- *
- * Runs a single AI action via the RAG stream, shows the answer as it arrives,
- * and lets the user replace the selection, insert below, copy, retry or
- * discard. Fully keyboard-dismissable (Esc).
- */
+const ERROR_MESSAGES: Partial<Record<AiTransformErrorCode, string>> = {
+  EMPTY_INPUT: '没有可处理的内容。',
+  INPUT_TOO_LARGE: '内容超出处理上限，请选择章节或缩小选区。',
+  FORBIDDEN: '当前空间没有 AI 操作权限。',
+  RATE_LIMITED: '请求过于频繁，请稍后再试。',
+  VERSION_CONFLICT: '正文已更新，请重新载入页面后再试。',
+  SNAPSHOT_EXPIRED: '临时内容已过期，正在重新上传…',
+  AI_DISABLED: '当前空间已禁用 AI。',
+  PROVIDER_UNAVAILABLE: '模型不可用，请检查 AI 配置。',
+  TRUNCATED_OUTPUT: '模型输出被截断，未采用结果；请缩小范围重试。',
+  CANCELLED: '请求已取消。',
+  UPSTREAM_ERROR: '模型请求失败，请重试。',
+  INTERNAL: '处理失败，请重试。'
+};
+
+/** Streaming AI result popover for the independent text-transform pipeline. */
 export function AiPopover({
   request,
   workspaceId,
@@ -36,50 +51,114 @@ export function AiPopover({
   const [text, setText] = useState('');
   const [status, setStatus] = useState<'loading' | 'done' | 'error'>('loading');
   const [error, setError] = useState('');
+  const [progress, setProgress] = useState<{ message: string; current: number; total: number } | null>(null);
+  const [mock, setMock] = useState(false);
+  const [stats, setStats] = useState<AiTransformStats | null>(null);
   const [copied, setCopied] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
+  const finalTextRef = useRef('');
+  const draftIdRef = useRef(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
 
-  const run = () => {
+  const run = async (options: { regenerate?: boolean; snapshotRetried?: boolean; forceSnapshot?: boolean } = {}) => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     const runId = ++runIdRef.current;
+    finalTextRef.current = '';
     setText('');
     setError('');
+    setProgress(null);
+    setStats(null);
     setStatus('loading');
-    let acc = '';
-    void streamRag(
-      {
+
+    const alive = () => runId === runIdRef.current;
+    const fail = (code: AiTransformErrorCode, message?: string) => {
+      if (!alive()) return;
+      ended = true;
+      setError(message ?? ERROR_MESSAGES[code] ?? 'AI 请求失败');
+      setStatus('error');
+    };
+
+    let ended = false;
+    let source = request.source;
+    if (source.type === 'snapshot' && (options.forceSnapshot || !source.snapshotId)) {
+      if (!request.snapshotPayload) {
+        fail('SNAPSHOT_EXPIRED', '无法准备当前正文快照，请保存笔记后重试。');
+        return;
+      }
+      try {
+        const snapshot = await createAiSnapshot({
+          workspaceId,
+          spaceId,
+          pageId,
+          draftId: pageId ? undefined : draftIdRef.current,
+          title: request.snapshotPayload.title,
+          contentJson: request.snapshotPayload.contentJson
+        });
+        source = { type: 'snapshot', snapshotId: snapshot.snapshotId };
+      } catch (err) {
+        fail('UPSTREAM_ERROR', (err as Error)?.message ?? '快照上传失败');
+        return;
+      }
+    }
+    if (!alive()) return;
+
+    const onEvent = (ev: AiTransformEvent) => {
+      if (!alive()) return;
+      switch (ev.type) {
+        case 'meta':
+          setMock(ev.mock);
+          if (ev.segments > 1) setProgress({ message: `共 ${ev.segments} 段`, current: 0, total: ev.segments });
+          break;
+        case 'progress':
+          setProgress({ message: ev.message ?? ev.stage, current: ev.current, total: ev.total });
+          break;
+        case 'token':
+          setText((prev) => prev + ev.text);
+          break;
+        case 'done':
+          ended = true;
+          finalTextRef.current = ev.text;
+          setText(ev.text);
+          setStats(ev.stats);
+          setProgress(null);
+          setStatus('done');
+          break;
+        case 'error':
+          if (ev.code === 'SNAPSHOT_EXPIRED' && !options.snapshotRetried && request.snapshotPayload) {
+            void run({ ...options, snapshotRetried: true, forceSnapshot: true });
+            return;
+          }
+          fail(ev.code, ev.message);
+          break;
+      }
+    };
+
+    try {
+      await streamAiTransform({
         workspaceId,
         spaceId,
         pageId,
-        query: def.buildPrompt(request.sourceText),
-        limit: 4
-      },
-      (ev) => {
-        if (runId !== runIdRef.current) return;
-        if (ev.type === 'token') {
-          acc += ev.text;
-          setText(acc);
-        } else if (ev.type === 'done') {
-          if (ev.answer) setText(ev.answer);
-          setStatus('done');
-        } else if (ev.type === 'error') {
-          setError(ev.message || 'AI 请求失败');
-          setStatus('error');
-        }
-      },
-      ctrl.signal
-    ).catch((e) => {
-      if (runId !== runIdRef.current) return;
-      setError((e as Error)?.message ?? 'AI 请求失败');
+        draftId: pageId ? undefined : draftIdRef.current,
+        action: request.kind,
+        source,
+        options: options.regenerate ? { regenerate: true } : undefined,
+        requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      }, onEvent, ctrl.signal);
+      if (alive() && !ended) {
+        setError('生成未正常结束，请重试。');
+        setStatus('error');
+      }
+    } catch (err) {
+      if (!alive() || (err instanceof Error && err.name === 'AbortError')) return;
+      setError((err as Error)?.message ?? 'AI 请求失败');
       setStatus('error');
-    });
+    }
   };
 
   useEffect(() => {
-    run();
+    void run();
     return () => abortRef.current?.abort();
   }, [request]);
 
@@ -89,12 +168,25 @@ export function AiPopover({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const result = text.trim();
-  const ready = status !== 'loading' && !!result;
+  const result = status === 'done' ? (finalTextRef.current || text).trim() : '';
+  const identityValid = request.canApply?.() ?? true;
+  const stale = status === 'done' && !identityValid;
+  const ready = status === 'done' && !!result && identityValid;
 
-  const doReplace = () => { if (result && request.onReplace) { request.onReplace(result); onClose(); } };
-  const doInsert = () => { if (result) { request.onInsert(result); onClose(); } };
+  const doReplace = () => {
+    if (!ready || !request.onReplace) return;
+    if (!request.canApply?.()) return;
+    request.onReplace(result);
+    onClose();
+  };
+  const doInsert = () => {
+    if (!ready) return;
+    if (!request.canApply?.()) return;
+    request.onInsert(result);
+    onClose();
+  };
   const doCopy = async () => {
+    if (!ready) return;
     try { await navigator.clipboard.writeText(result); setCopied(true); setTimeout(() => setCopied(false), 1200); } catch { /* ignore */ }
   };
 
@@ -113,25 +205,43 @@ export function AiPopover({
           <div className="ai-pop-error">{error}</div>
         ) : (
           <div className="ai-pop-text">
-            {result || <span className="ai-pop-hint"><Loader2 className="spin" size={13} /> 正在生成…</span>}
+            {result || (
+              <span className="ai-pop-hint">
+                <Loader2 className="spin" size={13} />
+                {progress?.message ?? '正在生成…'}
+              </span>
+            )}
             {status === 'loading' && result && <span className="ai-caret" />}
+          </div>
+        )}
+        {mock && <div className="ai-pop-hint ai-pop-mock">模拟模式：结果为本地占位内容，不代表真实模型输出。</div>}
+        {progress && progress.total > 1 && status !== 'error' && (
+          <div className="ai-pop-progress">正在处理第 {Math.min(progress.current, progress.total)}/{progress.total} 项</div>
+        )}
+        {stale && <div className="ai-pop-hint ai-pop-stale">正文已变化，旧位置不可应用，请重新生成。</div>}
+        {stats && status === 'done' && (
+          <div className="ai-pop-stats">
+            {stats.cacheHits > 0 ? `命中缓存 ${stats.cacheHits} 次 · ` : ''}
+            模型调用 {stats.modelCalls} 次 · {stats.durationMs}ms（token 为估算）
           </div>
         )}
       </div>
 
       <div className="ai-pop-actions">
         {status === 'error' ? (
-          <button className="ai-pop-btn" onClick={run}><RotateCw size={13} /> 重试</button>
+          <button className="ai-pop-btn" onClick={() => void run()}><RotateCw size={13} /> 重试</button>
         ) : (
           <>
             {def.canReplace && request.onReplace && (
               <button className="ai-pop-btn primary" disabled={!ready} onClick={doReplace}><Check size={13} /> 替换</button>
             )}
             <button className="ai-pop-btn" disabled={!ready} onClick={doInsert}><CornerDownLeft size={13} /> 插入下方</button>
-            <button className="ai-pop-btn" disabled={!ready} onClick={doCopy}>
+            <button className="ai-pop-btn" disabled={!ready} onClick={() => void doCopy()}>
               {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? '已复制' : '复制'}
             </button>
-            <button className="ai-pop-btn" disabled={status === 'loading'} onClick={run}><RotateCw size={13} /> 重试</button>
+            <button className="ai-pop-btn" disabled={status === 'loading'} onClick={() => void run({ regenerate: true })}>
+              <RotateCw size={13} /> 重新生成
+            </button>
           </>
         )}
       </div>

@@ -7,8 +7,10 @@
     "start": "tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node scripts/prepare-test-db.mjs && vitest run",
-    "lint": "eslint src",
+    "test": "pnpm test:unit && pnpm test:integration",
+    "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:integration": "node scripts/prepare-test-db.mjs && vitest run --config vitest.integration.config.ts",
+    "lint": "eslint src --cache --cache-location node_modules/.cache/eslint",
     "db:migrate": "tsx src/db/migrate.ts"
   },
   "dependencies": {

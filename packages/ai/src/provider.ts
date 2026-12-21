@@ -8,9 +8,19 @@ export interface AiUsage {
   completionTokens: number;
 }
 
+/** Upstream completion reason. `length` means the answer was cut off. */
+export type AiFinishReason = 'stop' | 'length' | 'content_filter' | 'error' | 'unknown';
+
+export interface AiCallOptions {
+  /** Active cancellation. Implementations must not retry an aborted call. */
+  signal?: AbortSignal;
+  /** Per-call completion reason; avoids races on shared provider state. */
+  onFinish?: (reason: AiFinishReason) => void;
+}
+
 export interface AiProvider {
-  generateText(messages: AiMessage[]): Promise<string>;
-  streamText(messages: AiMessage[]): AsyncGenerator<string>;
+  generateText(messages: AiMessage[], options?: AiCallOptions): Promise<string>;
+  streamText(messages: AiMessage[], options?: AiCallOptions): AsyncGenerator<string>;
   embed(text: string): Promise<number[]>;
   /** Batch embedding. Default implementation falls back to per-item `embed`. */
   embedBatch(texts: string[]): Promise<number[][]>;
@@ -27,6 +37,8 @@ export interface AiProvider {
    * omitted the field).
    */
   getLastUsage?(): AiUsage | null;
+  /** Completion reason of the last call. Absent = provider cannot tell. */
+  getLastFinishReason?(): AiFinishReason | null;
 }
 
 export const DEFAULT_EMBEDDING_DIMENSION = 1536;
@@ -90,10 +102,13 @@ export function mockKeyPointTitle(claimText: string, evidenceText: string): stri
  */
 export class MockAiProvider implements AiProvider {
   readonly embeddingModel: string = 'mock-embedding';
+  private finishReason: AiFinishReason = 'stop';
 
   constructor(private readonly dimension: number = DEFAULT_EMBEDDING_DIMENSION) {}
 
-  async generateText(messages: AiMessage[]): Promise<string> {
+  getLastFinishReason(): AiFinishReason { return this.finishReason; }
+
+  async generateText(messages: AiMessage[], _options?: AiCallOptions): Promise<string> {
     const system = messages.find((message) => message.role === 'system')?.content ?? '';
     const last = messages[messages.length - 1]?.content ?? '';
 
@@ -261,14 +276,31 @@ export class MockAiProvider implements AiProvider {
         subtopics: [], conflicts: [], decisions: [], openQuestions: [], relatedTopicIds: [], generatedFromContentVersions: []
       });
     }
-    return `Mock answer based on local context. Query: ${last.slice(0, 240)}`;
+    // Text transforms must be visibly simulated, never mistaken for a real
+    // model answer (tests inject their own spy provider when they need control).
+    if (messages.some((m) => m.role === 'system' && m.content.includes('ai-transform-v1'))) {
+      const body = /"""\n([\s\S]*?)\n"""/.exec(last)?.[1] ?? last;
+      _options?.onFinish?.('stop');
+      return `[模拟] ${body.slice(0, 160)}`;
+    }
+    const answer = `Mock answer based on local context. Query: ${last.slice(0, 240)}`;
+    _options?.onFinish?.(this.finishReason);
+    return answer;
   }
 
-  async *streamText(messages: AiMessage[]): AsyncGenerator<string> {
+  async *streamText(messages: AiMessage[], options?: AiCallOptions): AsyncGenerator<string> {
     const text = await this.generateText(messages);
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      options?.onFinish?.('stop');
+    };
     for (const part of text.match(/.{1,32}/g) ?? []) {
+      if (options?.signal?.aborted) { finish(); return; }
       yield part;
     }
+    finish();
   }
 
   async embed(text: string): Promise<number[]> {
@@ -307,27 +339,46 @@ export interface OpenAICompatibleOptions {
  *
  * 4xx is NEVER retried — auth / bad-request failures will not succeed on retry.
  */
+/** Combine caller cancellation with a hard timeout without leaking listeners. */
+function combineSignal(external: AbortSignal | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      clearTimeout(timer);
+      external?.removeEventListener('abort', onAbort);
+    }
+  };
+}
+
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
-  options: { timeoutMs: number; retries?: number }
+  options: { timeoutMs: number; retries?: number; signal?: AbortSignal }
 ): Promise<Response> {
   const retries = options.retries ?? 1;
   for (let attempt = 0; ; attempt++) {
-    // AbortSignal.timeout is available on Node 18+ / modern browsers and
-    // aborts the fetch (incl. the streaming body) once the deadline passes.
-    const signal = AbortSignal.timeout(options.timeoutMs);
+    const combined = combineSignal(options.signal, options.timeoutMs);
     try {
-      const res = await fetch(url, { ...init, signal });
-      // Retry only transient failures: 5xx (server) and 429 (rate limit).
-      if ((res.status >= 500 || res.status === 429) && attempt < retries) {
-        await sleep(500 * 2 ** attempt); // 500ms, then 1s
+      const res = await fetch(url, { ...init, signal: combined.signal });
+      if (options.signal?.aborted) throw new Error('AI call cancelled');
+      // Retry only transient failures. An active cancellation is never retried.
+      if ((res.status >= 500 || res.status === 429) && attempt < retries && !options.signal?.aborted) {
+        combined.dispose();
+        await sleep(500 * 2 ** attempt);
         continue;
       }
       return res;
     } catch (err) {
-      // Network error or timeout abort -> retry once before surfacing.
-      if (attempt < retries) {
+      if (options.signal?.aborted || (err instanceof Error && err.message === 'AI call cancelled')) throw err;
+      if (attempt < retries && !options.signal?.aborted) {
+        combined.dispose();
         await sleep(500 * 2 ** attempt);
         continue;
       }
@@ -335,6 +386,7 @@ async function fetchWithRetry(
     }
   }
 }
+
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -356,6 +408,7 @@ export function embeddingEndpoint(baseUrl: string): string {
 
 export class OpenAICompatibleProvider implements AiProvider {
   private lastUsage: AiUsage | null = null;
+  private finishReason: AiFinishReason | null = null;
   readonly embeddingModel: string;
 
   constructor(private readonly opts: OpenAICompatibleOptions) {
@@ -366,15 +419,24 @@ export class OpenAICompatibleProvider implements AiProvider {
     return this.lastUsage;
   }
 
+  getLastFinishReason(): AiFinishReason | null {
+    return this.finishReason;
+  }
+
+  private static readFinishReason(value: unknown): AiFinishReason | null {
+    if (value === 'length' || value === 'content_filter' || value === 'stop' || value === 'error') return value;
+    return null;
+  }
+
   private headers(apiKey: string): Record<string, string> {
     return { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` };
   }
 
-  async generateText(messages: AiMessage[]): Promise<string> {
+  async generateText(messages: AiMessage[], options?: AiCallOptions): Promise<string> {
     const res = await fetchWithRetry(
       `${this.opts.baseUrl.replace(/\/$/, '')}/chat/completions`,
       { method: 'POST', headers: this.headers(this.opts.apiKey), body: JSON.stringify({ model: this.opts.completionModel, messages, temperature: 0.3 }) },
-      { timeoutMs: 30_000 }
+      { timeoutMs: 30_000, signal: options?.signal }
     );
     if (!res.ok) {
       throw new Error(`LLM 请求失败 (${res.status}): ${await res.text().catch(() => res.statusText)}`);
@@ -392,15 +454,18 @@ export class OpenAICompatibleProvider implements AiProvider {
     // Reasoning models (e.g. GLM flash) may put the whole reply in
     // `reasoning_content` while leaving `content` empty. Never return a blank
     // answer when the upstream actually responded.
-    const message = data?.choices?.[0]?.message ?? {};
+    const choice = data?.choices?.[0] ?? {};
+    const message = choice.message ?? {};
+    this.finishReason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason) ?? 'unknown';
+    options?.onFinish?.(this.finishReason);
     return message.content || message.reasoning_content || '';
   }
 
-  async *streamText(messages: AiMessage[]): AsyncGenerator<string> {
+  async *streamText(messages: AiMessage[], options?: AiCallOptions): AsyncGenerator<string> {
     const res = await fetchWithRetry(
       `${this.opts.baseUrl.replace(/\/$/, '')}/chat/completions`,
       { method: 'POST', headers: this.headers(this.opts.apiKey), body: JSON.stringify({ model: this.opts.completionModel, messages, temperature: 0.3, stream: true }) },
-      { timeoutMs: 30_000 }
+      { timeoutMs: 30_000, signal: options?.signal }
     );
     if (!res.ok) {
       throw new Error(`LLM 流式请求失败 (${res.status}): ${await res.text().catch(() => res.statusText)}`);
@@ -410,6 +475,14 @@ export class OpenAICompatibleProvider implements AiProvider {
     let buffer = '';
     let reasoning = '';
     let emittedContent = false;
+    this.finishReason = null;
+    let finished = false;
+    const finish = (reason: AiFinishReason) => {
+      if (finished) return;
+      finished = true;
+      this.finishReason = reason;
+      options?.onFinish?.(reason);
+    };
     const flush = function* (): Generator<string> {
       // Only surface reasoning when the model never produced a normal answer;
       // otherwise we would leak its chain-of-thought into the user's answer.
@@ -425,12 +498,16 @@ export class OpenAICompatibleProvider implements AiProvider {
         const trimmed = line.trim();
         if (!trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') { yield* flush(); return; }
+        if (payload === '[DONE]') { yield* flush(); finish(this.finishReason ?? 'unknown'); return; }
         try {
           const json = JSON.parse(payload);
-          const delta = json?.choices?.[0]?.delta;
+          const choice = json?.choices?.[0] ?? {};
+          const reason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason);
+          if (reason) this.finishReason = reason;
+          const delta = choice.delta;
           if (typeof delta?.content === 'string' && delta.content) {
             emittedContent = true;
+            if (options?.signal?.aborted) { finish('stop'); return; }
             yield delta.content;
           } else if (typeof delta?.reasoning_content === 'string') {
             reasoning += delta.reasoning_content;
@@ -441,6 +518,7 @@ export class OpenAICompatibleProvider implements AiProvider {
       }
     }
     yield* flush();
+    finish(this.finishReason ?? 'unknown');
   }
 
   async embed(text: string): Promise<number[]> {

@@ -59,30 +59,37 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
   let embeddingApiKey = instanceEmbedding.apiKey;
   let embeddingModel = instanceEmbedding.model;
 
+  // Fail closed: if any context lookup fails, AI/Embedding/RAG must not run.
+  // Silently falling back to cloud_allowed would send private content to a
+  // remote provider when we could not verify the space's privacy policy.
+  const failClosed = (): ResolvedAiRuntime => ({
+    policy: 'disabled',
+    embeddingDimension, driver, baseUrl, apiKey, completionModel,
+    embeddingBaseUrl, embeddingApiKey, embeddingModel
+  });
+
   // Workspace default: pull embedding dimension/model if configured.
-  // Lookups are defensive: an unresolvable / invalid id simply falls
-  // through to the instance defaults rather than throwing.
+  // An unresolvable / invalid id disables AI rather than opening a cloud path.
   if (ctx.workspaceId) {
     try {
       const [ws] = await db.select().from(workspaces).where(and(
         eq(workspaces.id, ctx.workspaceId),
         isNull(workspaces.deletedAt)
       )).limit(1);
-      if (ws) {
-        // Workspace rows were seeded from env defaults at creation time
-        // (e.g. 'mock-embedding'/1536). Those placeholders must NOT shadow an
-        // explicit 全局设置 embedding override, otherwise changing the global
-        // model has no effect on any existing knowledge base. Only a genuinely
-        // customised workspace value wins.
-        if (ws.embeddingModel && ws.embeddingModel !== env.AI_EMBEDDING_MODEL) {
-          embeddingModel = ws.embeddingModel;
-        }
-        if (ws.embeddingDimension && ws.embeddingDimension !== env.EMBEDDING_DIMENSION) {
-          embeddingDimension = ws.embeddingDimension;
-        }
+      if (!ws) return failClosed();
+      // Workspace rows were seeded from env defaults at creation time
+      // (e.g. 'mock-embedding'/1536). Those placeholders must NOT shadow an
+      // explicit 全局设置 embedding override, otherwise changing the global
+      // model has no effect on any existing knowledge base. Only a genuinely
+      // customised workspace value wins.
+      if (ws.embeddingModel && ws.embeddingModel !== env.AI_EMBEDDING_MODEL) {
+        embeddingModel = ws.embeddingModel;
+      }
+      if (ws.embeddingDimension && ws.embeddingDimension !== env.EMBEDDING_DIMENSION) {
+        embeddingDimension = ws.embeddingDimension;
       }
     } catch {
-      /* invalid / unresolvable id -> keep defaults */
+      return failClosed();
     }
   }
 
@@ -93,11 +100,12 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
         eq(spaces.id, ctx.spaceId),
         isNull(spaces.deletedAt)
       )).limit(1);
-      if (sp && sp.aiPrivacyPolicy && sp.aiPrivacyPolicy !== 'inherit_workspace') {
+      if (!sp) return failClosed();
+      if (sp.aiPrivacyPolicy && sp.aiPrivacyPolicy !== 'inherit_workspace') {
         policy = sp.aiPrivacyPolicy as AiPrivacyPolicy;
       }
     } catch {
-      /* invalid / unresolvable id -> keep defaults */
+      return failClosed();
     }
   }
 
@@ -132,7 +140,7 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
         if (cfg.embeddingDimension) embeddingDimension = cfg.embeddingDimension;
       }
     } catch {
-      /* invalid / unresolvable id -> keep defaults */
+      return failClosed();
     }
   }
 
@@ -151,14 +159,18 @@ export async function resolveWorkspaceRuntimeConfig(ctx: AiContext): Promise<Res
 
 /** Returns the effective AI policy for a space (resolves `inherit_workspace`). */
 export async function getSpacePolicy(spaceId: string): Promise<AiPrivacyPolicy> {
-  const [sp] = await db.select().from(spaces).where(and(
-    eq(spaces.id, spaceId),
-    isNull(spaces.deletedAt)
-  )).limit(1);
-  if (!sp || !sp.aiPrivacyPolicy || sp.aiPrivacyPolicy === 'inherit_workspace') {
-    return 'cloud_allowed';
+  try {
+    const [sp] = await db.select().from(spaces).where(and(
+      eq(spaces.id, spaceId),
+      isNull(spaces.deletedAt)
+    )).limit(1);
+    // A space we cannot resolve must never be treated as cloud-allowed.
+    if (!sp) return 'disabled';
+    if (!sp.aiPrivacyPolicy || sp.aiPrivacyPolicy === 'inherit_workspace') return 'cloud_allowed';
+    return sp.aiPrivacyPolicy as AiPrivacyPolicy;
+  } catch {
+    return 'disabled';
   }
-  return sp.aiPrivacyPolicy as AiPrivacyPolicy;
 }
 
 const DISABLED_ERROR = 'AI_DISABLED: space AI is disabled';
@@ -181,11 +193,12 @@ class HybridAiProvider implements AiProvider {
   constructor(private readonly chat: AiProvider, private readonly embeddings: AiProvider) {
     this.embeddingModel = embeddings.embeddingModel ?? 'mock-embedding';
   }
-  generateText(messages: AiMessage[]) { return this.chat.generateText(messages); }
-  streamText(messages: AiMessage[]) { return this.chat.streamText(messages); }
+  generateText(messages: AiMessage[], options?: Parameters<AiProvider['generateText']>[1]) { return this.chat.generateText(messages, options); }
+  streamText(messages: AiMessage[], options?: Parameters<AiProvider['streamText']>[1]) { return this.chat.streamText(messages, options); }
   embed(text: string) { return this.embeddings.embed(text); }
   embedBatch(texts: string[]) { return this.embeddings.embedBatch(texts); }
   getLastUsage() { return this.chat.getLastUsage?.() ?? null; }
+  getLastFinishReason() { return this.chat.getLastFinishReason?.() ?? null; }
 }
 
 export type AiProviderMode = 'remote' | 'chat-only' | 'embedding-only' | 'local';

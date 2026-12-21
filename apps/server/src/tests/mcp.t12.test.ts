@@ -138,22 +138,29 @@ describe('hasComplexBlocks', () => {
 });
 
 describe('MCP T12 tool registration and schemas', () => {
-  it('registers all five new task/project tools additively', () => {
+  it('registers the consolidated task tools', () => {
     const names = toolDescriptors().map((t) => t.name);
     for (const name of [
-      'tasks_get_context', 'tasks_link_page', 'tasks_unlink_page',
-      'tasks_submit_output', 'projects_get_context'
+      'tasks_list', 'tasks_get', 'projects_get', 'calendar_get_feed_url',
+      'tasks_create', 'tasks_update', 'tasks_manage', 'tasks_submit_output'
     ]) {
       expect(names).toContain(name);
     }
+    expect(names).not.toContain('tasks_get_context');
   });
 
   it('parses new arguments including markdown force-overwrite safeguards', () => {
-    expect(schemas.tasks_get_context.parse({ taskId: UUID }).taskId).toBe(UUID);
-    expect(schemas.tasks_link_page.parse({
-      taskId: UUID, pageId: UUID, relationType: 'output'
+    expect(schemas.tasks_get.parse({ taskId: UUID }).includeContext).toBe(false);
+    expect(schemas.projects_get.parse({ projectId: UUID }).projectId).toBe(UUID);
+    expect(schemas.tasks_manage.parse({
+      action: 'link_page', taskId: UUID, pageId: UUID, relationType: 'output'
     }).relationType).toBe('output');
-    expect(schemas.projects_get_context.parse({ projectId: UUID }).projectId).toBe(UUID);
+    expect(schemas.tasks_manage.parse({
+      action: 'unlink_page', taskId: UUID, pageId: UUID, relationType: 'output'
+    }).action).toBe('unlink_page');
+    expect(() => schemas.tasks_manage.parse({
+      action: 'link_page', taskId: UUID, relationType: 'output'
+    })).toThrow();
 
     const output = schemas.tasks_submit_output.parse({
       taskId: UUID, title: '产出', markdown: '# 结论', markDone: true

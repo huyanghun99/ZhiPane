@@ -24,6 +24,21 @@ export function ShareView({ token }: { token: string }) {
     return () => { alive = false; };
   }, [token]);
 
+  const html = share ? docToHtml(share.contentJson as Parameters<typeof docToHtml>[0]) : '';
+
+  useEffect(() => {
+    const root = contentRef.current;
+    if (!root) return;
+    const onClick = (e: MouseEvent) => {
+      const btn = (e.target as HTMLElement | null)?.closest?.('[data-html-block-fullscreen]');
+      if (!btn) return;
+      const box = btn.closest('.html-block-share') as HTMLElement | null;
+      if (box?.requestFullscreen) void box.requestFullscreen();
+    };
+    root.addEventListener('click', onClick);
+    return () => root.removeEventListener('click', onClick);
+  }, [html]);
+
   if (loading) {
     return (
       <div className="share-page">
@@ -43,21 +58,6 @@ export function ShareView({ token }: { token: string }) {
       </div>
     );
   }
-
-  const html = docToHtml(share.contentJson as Parameters<typeof docToHtml>[0]);
-
-  useEffect(() => {
-    const root = contentRef.current;
-    if (!root) return;
-    const onClick = (e: MouseEvent) => {
-      const btn = (e.target as HTMLElement | null)?.closest?.('[data-html-block-fullscreen]');
-      if (!btn) return;
-      const box = btn.closest('.html-block-share') as HTMLElement | null;
-      if (box?.requestFullscreen) void box.requestFullscreen();
-    };
-    root.addEventListener('click', onClick);
-    return () => root.removeEventListener('click', onClick);
-  }, [html]);
 
   return (
     <div className="share-page">

@@ -1,10 +1,11 @@
 import { createMiddleware } from 'hono/factory';
 import { getCookie, setCookie } from 'hono/cookie';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { users, sessions } from '@zhipane/db';
 import { env } from '../env';
+import { sha256 } from '../utils/crypto';
 
 const SESSION_TTL_DAYS = 14;
 
@@ -28,10 +29,6 @@ export type AppEnv = {
   };
 };
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
 export function generateSessionToken(): string {
   return randomBytes(32).toString('hex');
 }
@@ -47,7 +44,7 @@ export async function createSession(
   ipAddress?: string | null
 ): Promise<string> {
   const token = generateSessionToken();
-  const tokenHash = sha256Hex(token);
+  const tokenHash = sha256(token);
   const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86_400_000);
   await db.insert(sessions).values({
     userId,
@@ -63,7 +60,7 @@ export async function getSessionUserByToken(
   token: string | undefined
 ): Promise<{ user: SessionUser; sessionId: string } | null> {
   if (!token) return null;
-  const tokenHash = sha256Hex(token);
+  const tokenHash = sha256(token);
   const [sess] = await db
     .select()
     .from(sessions)
@@ -148,9 +145,26 @@ export const authMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   }
   // Fall back to a scoped, revocable Agent token (MCP / CalDAV / external AI).
   // Imported lazily to avoid a module cycle with agent-auth.ts.
-  const { resolveAgentToken } = await import('./agent-auth');
+  const { resolveAgentToken, isAgentRouteAllowed, workspaceMatchesBinding } = await import('./agent-auth');
   const agent = token ? await resolveAgentToken(token) : null;
   if (!agent) return c.json({ error: 'Unauthorized' }, 401);
+  // An Agent Token must never silently inherit the full browser-session REST
+  // surface. Only agent-facing routes or routes that declare a scope are legal.
+  if (!isAgentRouteAllowed(c.req.method, c.req.path)) {
+    return c.json({ error: 'Forbidden: Agent Token cannot access this REST route' }, 403);
+  }
+  // Enforce the token's workspace binding for every request that names a target.
+  if (!workspaceMatchesBinding(agent.workspaceId, c.req.query('workspaceId'))) {
+    return c.json({ error: 'Forbidden: token is bound to another workspace' }, 403);
+  }
+  if (agent.workspaceId && ['POST', 'PUT', 'PATCH'].includes(c.req.method)) {
+    // Hono caches the parsed JSON body, so downstream validators still work.
+    const body = await c.req.json().catch(() => null) as { workspaceId?: unknown } | null;
+    if (typeof body?.workspaceId === 'string' &&
+        !workspaceMatchesBinding(agent.workspaceId, body.workspaceId)) {
+      return c.json({ error: 'Forbidden: token is bound to another workspace' }, 403);
+    }
+  }
   c.set('user', agent.user);
   c.set('agentTokenId', agent.tokenId);
   c.set('agentScopes', agent.scopes);

@@ -1,0 +1,298 @@
+import type { AiMessage, AiProvider } from '@zhipane/ai';
+import type { AiTransformAction, AiTransformErrorCode, AiTransformOptions } from '@zhipane/shared';
+import { AI_TRANSFORM_PROMPT_VERSION } from '@zhipane/shared';
+import { transformSystemMessages, directPrompt, segmentPrompt, mergePrompt } from './prompts';
+import type { TransformPlan } from './planner';
+import { ConsumerCancelledError, cacheKey, type ResultCache, type SingleFlight } from './cache';
+import { CallBudget, transformLimiter } from './limiter';
+import { estimateTokens } from '../../utils/ai-token';
+
+export class ExecutorError extends Error {
+  constructor(public readonly code: AiTransformErrorCode, message: string, public readonly stage: string) {
+    super(message);
+    this.name = 'ExecutorError';
+  }
+}
+
+export interface ExecutorDeps {
+  provider: AiProvider;
+  userId: string;
+  action: AiTransformAction;
+  options?: AiTransformOptions;
+  plan: TransformPlan;
+  signal: AbortSignal;
+  cache: ResultCache;
+  singleFlight: SingleFlight;
+  callBudget: CallBudget;
+  configFingerprint: string;
+  scope: string;
+  regenerate: boolean;
+  redoSegments: boolean;
+  onProgress: (stage: string, current: number, total: number, message?: string) => void;
+  onToken: (text: string) => void;
+  stats: { cacheHits: number; modelCalls: number };
+}
+
+function textChunks(text: string, size = 48): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i += size) out.push(text.slice(i, i + size));
+  return out;
+}
+
+function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal {
+  const controller = new AbortController();
+  for (const signal of signals) {
+    if (!signal) continue;
+    if (signal.aborted) { controller.abort(); break; }
+    signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
+export async function executeTransform(deps: ExecutorDeps): Promise<string> {
+  switch (deps.plan.strategy) {
+    case 'direct': return executeDirect(deps);
+    case 'chunked-transform': return executeChunked(deps);
+    case 'hierarchical-summary': return executeHierarchical(deps);
+  }
+}
+
+/** Cached, single-flight, budgeted and cancellable model call. */
+async function callModel(
+  deps: ExecutorDeps,
+  messages: AiMessage[],
+  keySalt: string,
+  estimatedInputTokens: number,
+  stage: string,
+  emitTokens: boolean,
+  skipCacheRead = false
+): Promise<string> {
+  deps.callBudget.assertCanCall(estimatedInputTokens);
+  const key = cacheKey([
+    'transform-result', deps.scope, deps.configFingerprint, AI_TRANSFORM_PROMPT_VERSION,
+    keySalt, deps.action, deps.options ?? {}, messages
+  ]);
+  if (!deps.redoSegments && !skipCacheRead) {
+    const cached = deps.cache.get<string>(key);
+    if (cached !== undefined) {
+      deps.stats.cacheHits++;
+      if (emitTokens) for (const part of textChunks(cached)) deps.onToken(part);
+      return cached;
+    }
+  }
+
+  const result = await deps.singleFlight.run(key, deps.signal, async (upstreamSignal) => {
+    const release = await transformLimiter.acquire(deps.userId, upstreamSignal);
+    let finishReason = 'unknown';
+    let acc = '';
+    try {
+      for await (const part of deps.provider.streamText(messages, {
+        signal: upstreamSignal,
+        onFinish: (reason) => { finishReason = reason; }
+      })) {
+        acc += part;
+        if (emitTokens) deps.onToken(part);
+      }
+    } finally {
+      release();
+    }
+    if (upstreamSignal.aborted) throw new Error('CANCELLED');
+    if (finishReason === 'length' || finishReason === 'content_filter') {
+      throw new ExecutorError('TRUNCATED_OUTPUT', '模型输出达到上限，结果不完整，请缩小范围后重试。', stage);
+    }
+    if (!acc.trim()) throw new ExecutorError('UPSTREAM_ERROR', '模型返回了空结果。', stage);
+    return acc;
+  });
+
+  if (!deps.redoSegments) deps.cache.set(key, result);
+  deps.stats.modelCalls++;
+  deps.callBudget.record(estimatedInputTokens);
+  return result;
+}
+
+function executeDirect(deps: ExecutorDeps): Promise<string> {
+  const messages = [
+    ...transformSystemMessages(deps.action),
+    {
+      role: 'user' as const,
+      content: directPrompt(
+        deps.action, deps.plan.primaryText, deps.options,
+        deps.plan.headingPath, deps.plan.contextBefore, deps.plan.contextAfter
+      )
+    }
+  ];
+  return callModel(
+    deps, messages, cacheKey(['direct', deps.plan.sourceFingerprint]),
+    deps.plan.estimatedInputTokens, 'direct', true, deps.regenerate
+  );
+}
+
+async function executeChunked(deps: ExecutorDeps): Promise<string> {
+  const pieces = deps.plan.pieces;
+  const controller = new AbortController();
+  const signal = combineSignals(deps.signal, controller.signal);
+  const scoped: ExecutorDeps = { ...deps, signal };
+
+  const results = await mapWithConcurrency(pieces, deps.plan.budget.concurrency, async (piece) => {
+    const messages = [
+      ...transformSystemMessages(deps.action),
+      { role: 'user' as const, content: segmentPrompt(deps.action as 'polish' | 'translate', piece.text, piece.headingPath, deps.options) }
+    ];
+    const result = await callModel(
+      scoped, messages,
+      cacheKey(['segment', piece.key, deps.options ?? {}]),
+      piece.estimatedTokens, 'chunked-transform', false
+    );
+    return { index: piece.index, text: result };
+  }, () => controller.abort());
+
+  const assembled = results
+    .sort((a, b) => a.index - b.index)
+    .map((r) => r.text.trim())
+    .join('\n\n');
+  if (!assembled.trim()) throw new ExecutorError('UPSTREAM_ERROR', '分段结果为空。', 'done');
+  for (const part of textChunks(assembled)) deps.onToken(part);
+  return assembled;
+}
+
+interface SummaryItem {
+  key: string;
+  text: string;
+  estimatedTokens: number;
+}
+
+async function executeHierarchical(deps: ExecutorDeps): Promise<string> {
+  const pieces = deps.plan.pieces;
+  deps.onProgress('segment-summary', 0, pieces.length, '正在分段总结');
+  const summaries: SummaryItem[] = await mapWithConcurrency(pieces, deps.plan.budget.concurrency, async (piece) => {
+    const messages = [
+      ...transformSystemMessages('summarize'),
+      { role: 'user' as const, content: segmentPrompt('summarize', piece.text, piece.headingPath, deps.options) }
+    ];
+    const text = await callModel(
+      deps, messages,
+      cacheKey(['segment-summary', piece.key, deps.options ?? {}]),
+      piece.estimatedTokens, 'segment-summary', false
+    );
+    return { key: piece.key, text, estimatedTokens: estimateTokens(text) };
+  });
+
+  let current = summaries;
+  let level = 1;
+  while (current.length > 1 || current[0].estimatedTokens > deps.plan.mergeTargetTokens) {
+    if (level > 6) throw new ExecutorError('INPUT_TOO_LARGE', '分层归并仍超出预算，请缩小范围后再试。', 'merge');
+    const groups = groupWithinBudget(current, deps.plan.mergeTargetTokens);
+    if (groups.length === 1 && groups[0].length === 1) {
+      const only = groups[0][0];
+      const input = headForMerge(only.text, deps.plan.mergeTargetTokens);
+      const messages = [
+        ...transformSystemMessages('summarize'),
+        { role: 'user' as const, content: mergePrompt([input], 'summarize', { ...deps.options, detail: 'brief' }) }
+      ];
+      const text = await callModel(
+        deps, messages, cacheKey(['compress', level, only.key]),
+        estimateTokens(input), 'merge', false, deps.regenerate
+      );
+      current = [{ key: cacheKey(['compressed', level, only.key]), text, estimatedTokens: estimateTokens(text) }];
+    } else {
+      current = await mapWithConcurrency(groups, deps.plan.budget.concurrency, async (group, index) => {
+        const joined = group.map((item) => item.text).join('\n\n');
+        const key = cacheKey(['group', level, group.map((item) => item.key)]);
+        const messages = [
+          ...transformSystemMessages('summarize'),
+          { role: 'user' as const, content: mergePrompt(joined.split('\n\n'), 'summarize', deps.options) }
+        ];
+        const text = await callModel(
+          deps, messages, cacheKey(['merge', level, key]),
+          estimateTokens(joined), 'merge', false, deps.regenerate
+        );
+        deps.onProgress('merge', index + 1, groups.length, `正在合并第 ${index + 1}/${groups.length} 组`);
+        return { key, text, estimatedTokens: estimateTokens(text) };
+      });
+    }
+    level++;
+  }
+
+  const finalText = current[0]?.text ?? '';
+  if (!finalText.trim()) throw new ExecutorError('UPSTREAM_ERROR', '总结结果为空。', 'done');
+  const finalKey = cacheKey([
+    'final-summary', deps.scope, deps.configFingerprint, AI_TRANSFORM_PROMPT_VERSION,
+    deps.options ?? {}, current.map((item) => item.key)
+  ]);
+  if (!deps.regenerate) {
+    const cached = deps.cache.get<string>(finalKey);
+    if (cached !== undefined) {
+      deps.stats.cacheHits++;
+      for (const part of textChunks(cached)) deps.onToken(part);
+      return cached;
+    }
+  }
+  deps.onProgress('final', 1, 1, '正在生成最终总结');
+  if (!deps.redoSegments) deps.cache.set(finalKey, finalText);
+  for (const part of textChunks(finalText)) deps.onToken(part);
+  return finalText;
+}
+
+function headForMerge(text: string, tokenLimit: number): string {
+  const out: string[] = [];
+  let used = 0;
+  for (const chunk of text.split('\n\n')) {
+    const cost = estimateTokens(chunk);
+    if (used + cost > tokenLimit) break;
+    out.push(chunk);
+    used += cost;
+  }
+  return out.join('\n\n') || text.slice(0, tokenLimit * 2);
+}
+
+function groupWithinBudget(items: SummaryItem[], tokenLimit: number): SummaryItem[][] {
+  const groups: SummaryItem[][] = [];
+  let group: SummaryItem[] = [];
+  let used = 0;
+  for (const item of items) {
+    const cost = item.estimatedTokens;
+    if (group.length && used + cost > tokenLimit) {
+      groups.push(group);
+      group = [];
+      used = 0;
+    }
+    group.push(item);
+    used += cost;
+  }
+  if (group.length) groups.push(group);
+  return groups;
+}
+
+/** Bounded concurrency, original order, fail the whole operation on any error. */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+  onFailure?: (error: unknown) => void
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  const controller = new AbortController();
+  let next = 0;
+  let failure: unknown = null;
+  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
+    for (;;) {
+      if (failure || controller.signal.aborted) return;
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index], index);
+      } catch (err) {
+        if (err instanceof ConsumerCancelledError) return;
+        if (!failure) {
+          failure = err;
+          controller.abort();
+          onFailure?.(err);
+        }
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failure) throw failure;
+  return results;
+}

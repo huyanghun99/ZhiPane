@@ -3,30 +3,69 @@ import { db, pool } from '../db/client';
 import { users, workspaces, workspaceMembers, spaces, spaceMembers } from '@zhipane/db';
 import { createSession } from '../middleware/auth';
 import { hashPassword } from '../utils/password';
-import { runMigrations } from '../db/migrate';
 import { sql } from 'drizzle-orm';
 
-let migrated = false;
+const TEST_SCHEMA = 'public';
+
+let dbChecked = false;
+
+/**
+ * Verify that the isolated test database was prepared by the integration
+ * entry point. Migrations are applied once by scripts/prepare-test-db.mjs;
+ * scanning the migration directory from every test process is deliberately
+ * avoided. A missing ledger is a hard error, never a silent skip.
+ */
 export async function ensureDb(): Promise<void> {
-  if (!migrated) {
-    await runMigrations();
-    migrated = true;
+  if (dbChecked) return;
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('ensureDb/cleanDb may only run with NODE_ENV=test');
   }
+  let ready = false;
+  try {
+    const { rows } = await pool.query<{ name: string | null }>(
+      'SELECT to_regclass($1)::text AS name',
+      [`${TEST_SCHEMA}.schema_migrations`]
+    );
+    if (rows[0]?.name) {
+      const ledger = await pool.query(`SELECT 1 FROM "${TEST_SCHEMA}"."schema_migrations" LIMIT 1`);
+      ready = (ledger.rowCount ?? 0) > 0;
+    }
+  } catch {
+    ready = false;
+  }
+  if (!ready) {
+    throw new Error(
+      'Test database is not prepared. Run `pnpm --filter @zhipane/server test:integration` ' +
+      '(or `node scripts/prepare-test-db.mjs`) before integration tests.'
+    );
+  }
+  dbChecked = true;
 }
 
-/** Truncate every table (except the migration ledger) for test isolation. */
+/**
+ * Truncate every table (except the migration ledger) in one statement.
+ * Table names come from database metadata and are escaped as identifiers, so
+ * only objects in the isolated test database's target schema are touched.
+ */
 export async function cleanDb(): Promise<void> {
   await ensureDb();
-  await pool.query(`
-    DO $$
-    DECLARE r RECORD;
-    BEGIN
-      FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename <> 'schema_migrations')
-      LOOP
-        EXECUTE 'TRUNCATE TABLE ' || quote_ident(r.tablename) || ' RESTART IDENTITY CASCADE';
-      END LOOP;
-    END $$;
-  `);
+  const { rows } = await pool.query<{ tablename: string }>(
+    `SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename <> 'schema_migrations' ORDER BY tablename`,
+    [TEST_SCHEMA]
+  );
+  if (rows.length === 0) return;
+  const targets = rows
+    .map(({ tablename }) => `"${TEST_SCHEMA}"."${tablename.replace(/"/g, '""')}"`)
+    .join(', ');
+  await pool.query(`TRUNCATE TABLE ${targets} RESTART IDENTITY CASCADE`);
+}
+
+// Argon2 hashing stays real (production algorithm unchanged); the pure test
+// fixture hash is computed once per process instead of once per user.
+let testPasswordHash: Promise<string> | undefined;
+function getTestPasswordHash(): Promise<string> {
+  if (!testPasswordHash) testPasswordHash = hashPassword('password123');
+  return testPasswordHash;
 }
 
 export function makeApp() {
@@ -34,7 +73,7 @@ export function makeApp() {
 }
 
 export async function makeUser(email = `u_${Math.random().toString(36).slice(2)}@example.com`, name = 'tester') {
-  const passwordHash = await hashPassword('password123');
+  const passwordHash = await getTestPasswordHash();
   const [u] = await db.insert(users).values({ email, name, passwordHash }).returning();
   return u;
 }

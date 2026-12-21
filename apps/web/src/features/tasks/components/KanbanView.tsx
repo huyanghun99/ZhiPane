@@ -80,12 +80,14 @@ export function KanbanView({
                   <button className="icon-btn" title="展开列" onClick={() => toggleCollapse(col.id)}>
                     <ChevronRight size={16} />
                   </button>
+                  {/* Fixed-height controls first so counts line up across
+                      collapsed columns; variable-length labels follow. */}
                   <span className="kanban-count is-accent">{columnTasks.length}</span>
+                  <div className="kanban-col-vtitle">{col.label}</div>
                 </div>
                 <div className="kanban-load">
                   <div className="kanban-load-fill" style={{ height: `${load}%` }} />
                 </div>
-                <div className="kanban-col-vtitle">{col.label}</div>
               </div>
             );
           }

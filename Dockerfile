@@ -7,7 +7,6 @@ COPY package.json pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/shared/package.json packages/shared/package.json
-COPY packages/editor/package.json packages/editor/package.json
 COPY packages/db/package.json packages/db/package.json
 COPY packages/ai/package.json packages/ai/package.json
 RUN pnpm install --frozen-lockfile=false
@@ -26,8 +25,6 @@ COPY --from=build /app/apps/server/src apps/server/src
 COPY --from=build /app/apps/web/dist apps/web/dist
 COPY --from=build /app/packages/shared/src packages/shared/src
 COPY --from=build /app/packages/shared/package.json packages/shared/package.json
-COPY --from=build /app/packages/editor/src packages/editor/src
-COPY --from=build /app/packages/editor/package.json packages/editor/package.json
 COPY --from=build /app/packages/db/src packages/db/src
 COPY --from=build /app/packages/db/package.json packages/db/package.json
 COPY --from=build /app/packages/ai/src packages/ai/src

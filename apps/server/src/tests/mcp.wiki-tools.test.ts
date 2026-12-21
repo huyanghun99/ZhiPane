@@ -2,13 +2,41 @@ import { describe, expect, it } from 'vitest';
 import { schemas, toolDescriptors } from '../mcp/tools';
 
 describe('MCP wiki progressive tools', () => {
-  it('registers the five wiki capabilities', () => {
+  it('registers the consolidated wiki capabilities', () => {
     const names = toolDescriptors().map((t) => t.name);
     for (const name of [
-      'wiki_search_topics', 'wiki_read_topic', 'wiki_get_evidence',
-      'wiki_ingest', 'wiki_get_job'
+      'wiki_search_topics', 'wiki_read', 'wiki_status', 'wiki_ingest', 'wiki_writeback'
     ]) {
       expect(names).toContain(name);
+    }
+    expect(names).not.toContain('wiki_read_topic');
+  });
+
+  it('exposes 27 canonical tools with scope isolation and full legacy aliases', async () => {
+    const { LEGACY_ALIASES, TOOLS } = await import('../mcp/tools');
+    const tools = TOOLS;
+    expect(tools).toHaveLength(27);
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    // read/write are never fused in one tool.
+    for (const [name, tool] of byName) {
+      if (name.startsWith('ai_')) {
+        expect(['ai:claim', 'ai:submit']).toContain(tool.scope);
+      }
+      if (name.startsWith('wiki_')) {
+        expect(['kb:read', 'kb:write', 'ai:submit']).toContain(tool.scope);
+      }
+    }
+    expect(byName.get('calendar_get_feed_url')?.scope).toBe('calendar:read');
+    expect(byName.get('ai_submit_job')?.scope).toBe('ai:submit');
+    expect(byName.get('wiki_writeback')?.scope).toBe('ai:submit');
+    // All 52 original names have a transparent destination.
+    for (const name of [
+      'kb_search_hybrid', 'kb_search_pages', 'kb_list_revisions', 'kb_move_page',
+      'tasks_move', 'tasks_get_context', 'projects_get_context', 'tasks_link_page',
+      'ai_get_mode', 'ai_submit_result', 'wiki_read_topic', 'wiki_get_evidence', 'wiki_lint'
+    ]) {
+      expect(LEGACY_ALIASES[name]).toBeDefined();
+      expect(byName.has(LEGACY_ALIASES[name].tool)).toBe(true);
     }
   });
 
