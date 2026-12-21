@@ -2,14 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { AiTransformEvent, AiTransformErrorCode, TransformRequest } from '@zhipane/shared';
 import { createAiProviderForContext, isAiDisabledError, resolveWorkspaceRuntimeConfig, selectProviderMode } from './ai.service';
 import { canEditSpace, canViewSpace } from './permission.service';
-import { getPageById } from '../repositories/page.repository';
+import { getPageById, getSpaceById } from '../repositories/page.repository';
 import { aiSnapshotRepository, type SnapshotScope } from '../repositories/ai-snapshot.repository';
 import { buildBudget, estimateTokens } from '../utils/ai-token';
 import { sha256 } from '../utils/crypto';
 import { planTransform, PlanError, type TransformPlan } from './ai-transform/planner';
 import { executeTransform, ExecutorError } from './ai-transform/executor';
 import { CallBudget } from './ai-transform/limiter';
-import { transformCache, transformSingleFlight } from './ai-transform/cache';
+import { transformCache } from './ai-transform/cache';
+import { logger } from './logger';
 
 export class TransformServiceError extends Error {
   constructor(public readonly code: AiTransformErrorCode, message: string) {
@@ -40,10 +41,18 @@ function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal
 }
 
 /** Read-only actions need view access; actions that may change the note need edit. */
-async function assertSpaceAccess(userId: string, spaceId: string, action: string): Promise<void> {
+export async function assertSpaceAccess(userId: string, spaceId: string, action: string): Promise<void> {
   const mayEdit = action === 'polish' || action === 'translate' || action === 'continue';
   if (!(mayEdit ? await canEditSpace(userId, spaceId) : await canViewSpace(userId, spaceId))) {
     throw new TransformServiceError('FORBIDDEN', '没有该空间的访问权限。');
+  }
+}
+
+/** Reject cross-workspace space ids before any provider/policy lookup. */
+export async function assertSpaceInWorkspace(spaceId: string, workspaceId: string): Promise<void> {
+  const space = await getSpaceById(spaceId);
+  if (!space || space.workspaceId !== workspaceId) {
+    throw new TransformServiceError('FORBIDDEN', '空间与工作区归属不一致。');
   }
 }
 
@@ -65,6 +74,7 @@ async function resolveSource(ctx: TransformContext): Promise<ResolvedSource> {
     draftId: request.draftId
   };
   await assertSpaceAccess(userId, request.spaceId, request.action);
+  await assertSpaceInWorkspace(request.spaceId, request.workspaceId);
 
   if (request.source.type === 'page') {
     const pageId = request.source.pageId;
@@ -103,8 +113,11 @@ export async function createSnapshotForContext(input: {
   title: string;
   contentJson: unknown;
   textContent: string;
+  /** Snapshots are also used for read-only full-page summaries. */
+  action?: string;
 }) {
-  await assertSpaceAccess(input.userId, input.spaceId, 'polish');
+  await assertSpaceAccess(input.userId, input.spaceId, input.action ?? 'summarize');
+  await assertSpaceInWorkspace(input.spaceId, input.workspaceId);
   await assertPageScope(input.pageId, input.workspaceId, input.spaceId);
   const record = aiSnapshotRepository.create({
     scope: {
@@ -123,7 +136,7 @@ export async function createSnapshotForContext(input: {
 
 function mapError(err: unknown): { code: AiTransformErrorCode; message: string; retryable: boolean } {
   if (err instanceof TransformServiceError) return { code: err.code, message: err.message, retryable: err.code === 'SNAPSHOT_EXPIRED' };
-  if (err instanceof ExecutorError) return { code: err.code, message: err.message, retryable: err.code === 'UPSTREAM_ERROR' };
+  if (err instanceof ExecutorError) return { code: err.code, message: err.message, retryable: err.retryable || err.code === 'UPSTREAM_ERROR' };
   if (err instanceof PlanError) return { code: err.code, message: err.message, retryable: false };
   if (err instanceof Error && (err.name === 'AbortError' || err.message === 'CANCELLED' || err.message === '消费者已取消')) {
     return { code: 'CANCELLED', message: '请求已取消。', retryable: true };
@@ -175,6 +188,10 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
   const started = Date.now();
   const stats = { cacheHits: 0, modelCalls: 0 };
   let stage = 'source';
+  let observationPlan: TransformPlan | undefined;
+  let outcome: 'ok' | 'error' | 'cancelled' = 'ok';
+  let errorCode: string | undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const resolved = await resolveSource(ctx);
     stage = 'provider';
@@ -196,6 +213,7 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
       model: runtime.completionModel,
       content: resolved.content
     });
+    observationPlan = plan;
     const configFingerprint = sha256(JSON.stringify({
       driver: runtime.driver,
       baseUrl: runtime.baseUrl,
@@ -203,7 +221,12 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
       policy: runtime.policy,
       budget: [budget.contextWindowTokens, budget.segmentTargetTokens]
     }));
-    const mock = process.env.NODE_ENV === 'test' || selectProviderMode(runtime) === 'local';
+    const providerMode = selectProviderMode(runtime);
+    // local_only and embedding-only both resolve to MockAiProvider for chat.
+    const mock = process.env.NODE_ENV === 'test'
+      || runtime.policy === 'local_only'
+      || providerMode === 'local'
+      || providerMode === 'embedding-only';
 
     yield {
       type: 'meta', requestId, action: ctx.request.action,
@@ -213,7 +236,9 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
 
     stage = 'execute';
     const queue = new EventQueue<AiTransformEvent>();
-    const combined = combineSignals(ctx.signal, AbortSignal.timeout(budget.totalTimeoutMs));
+    const timeoutController = new AbortController();
+    timeoutTimer = setTimeout(() => timeoutController.abort(), budget.totalTimeoutMs);
+    const combined = combineSignals(ctx.signal, timeoutController.signal);
     const execution = executeTransform({
       provider,
       userId: ctx.userId,
@@ -222,7 +247,6 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
       plan,
       signal: combined,
       cache: transformCache,
-      singleFlight: transformSingleFlight,
       callBudget: new CallBudget(budget, started),
       configFingerprint,
       scope: cacheKeyScope(resolved.scope),
@@ -256,9 +280,34 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
     };
   } catch (err) {
     if (isAiDisabledError(err)) {
+      outcome = 'error';
+      errorCode = 'AI_DISABLED';
       yield { type: 'error', code: 'AI_DISABLED', message: '当前空间已禁用 AI。', retryable: false, stage };
       return;
     }
-    yield { type: 'error', ...mapError(err), stage };
+    const mapped = mapError(err);
+    outcome = mapped.code === 'CANCELLED' ? 'cancelled' : 'error';
+    errorCode = mapped.code;
+    yield { type: 'error', ...mapped, stage };
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    // Structured observation only: never log source text, prompts or API keys.
+    const fields = {
+      requestId,
+      action: ctx.request.action,
+      scope: ctx.request.source.type,
+      strategy: observationPlan?.strategy ?? null,
+      segments: observationPlan?.pieces.length ?? 0,
+      modelCalls: stats.modelCalls,
+      cacheHits: stats.cacheHits,
+      durationMs: Date.now() - started,
+      failedStage: outcome === 'ok' ? null : stage,
+      cancelled: outcome === 'cancelled' || ctx.signal?.aborted === true,
+      outcome,
+      ...(errorCode ? { errorCode } : {})
+    };
+    if (outcome === 'ok') logger.info('ai transform completed', fields);
+    else if (outcome === 'cancelled') logger.info('ai transform cancelled', fields);
+    else logger.warn('ai transform failed', fields);
   }
 }

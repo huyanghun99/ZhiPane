@@ -1,5 +1,5 @@
 import type {
-  StreamRagEvent, AiProfile, AiTransformEvent,
+  StreamRagEvent, AiProfile, AiTransformEvent, AiTransformErrorCode,
   AiTransformOptions, SnapshotResponse, TransformRequest
 } from '@zhipane/shared';
 import type { WikiSuggestion, PageDetail, TopicCandidate, ArchivedPage } from './types';
@@ -15,6 +15,61 @@ export class ApiError extends Error {
   }
 }
 
+/** Never let a server object (e.g. a ZodError) reach React as a child. */
+function bodyText(value: unknown, depth = 0): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value && typeof value === 'object' && depth < 2) {
+    const obj = value as Record<string, unknown>;
+    const issues = obj.issues;
+    if (Array.isArray(issues)) {
+      const parts = issues.slice(0, 3).map((issue: unknown) => {
+        if (!issue || typeof issue !== 'object') return '';
+        const i = issue as Record<string, unknown>;
+        const path = Array.isArray(i.path) ? i.path.map(String).join('.') : '';
+        return [path, typeof i.message === 'string' ? i.message : ''].filter(Boolean).join(': ');
+      }).filter(Boolean);
+      if (parts.length) return `参数校验失败：${parts.join('；')}`;
+    }
+    for (const key of ['error', 'message']) {
+      const text = obj[key];
+      if (typeof text === 'string' && text) return text;
+    }
+    if (obj.error && typeof obj.error === 'object') {
+      const nested = bodyText(obj.error, depth + 1);
+      if (nested) return nested;
+    }
+    try { return JSON.stringify(obj); } catch { /* circular */ }
+  }
+  return '';
+}
+
+const AI_ERROR_TEXT: Partial<Record<AiTransformErrorCode, string>> = {
+  EMPTY_INPUT: '没有可处理的内容。',
+  INPUT_TOO_LARGE: '内容超出处理上限，请选择章节或缩小选区。',
+  RATE_LIMITED: '请求过于频繁，请稍后再试。',
+  FORBIDDEN: '当前空间没有 AI 操作权限。',
+  AI_DISABLED: '当前空间已禁用 AI。',
+  TIMEOUT: '处理超时，请缩小范围后重试。',
+  UPSTREAM_ERROR: '模型请求失败，请重试。'
+};
+
+export function aiErrorCodeFrom(status: number, payload: unknown): AiTransformErrorCode {
+  const text = bodyText(payload).toLowerCase();
+  if (status === 429) return 'RATE_LIMITED';
+  if (status === 413) return 'INPUT_TOO_LARGE';
+  if (status === 403) return text.includes('disabled') || text.includes('禁用') ? 'AI_DISABLED' : 'FORBIDDEN';
+  if (status === 400) {
+    return /empty|required|没有|不能为空|必填/.test(text) ? 'EMPTY_INPUT' : 'UPSTREAM_ERROR';
+  }
+  return 'UPSTREAM_ERROR';
+}
+
+function aiErrorMessage(code: AiTransformErrorCode, payload: unknown, fallback = ''): string {
+  const raw = bodyText(payload);
+  return AI_ERROR_TEXT[code] ?? (raw || fallback || 'AI 请求失败');
+}
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
     credentials: 'include',
@@ -22,17 +77,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     ...options
   });
   if (!res.ok) {
-    let message = res.statusText;
     let data: unknown = null;
-    try {
-      data = await res.json();
-      message = (data as { error?: string; message?: string })?.error
-        ?? (data as { error?: string; message?: string })?.message
-        ?? message;
-    } catch {
-      // non-JSON error body
-    }
-    throw new ApiError(message, res.status, data);
+    try { data = await res.json(); } catch { /* non-JSON error body */ }
+    throw new ApiError(bodyText(data) || res.statusText, res.status, data);
   }
   return res.json() as Promise<T>;
 }
@@ -66,8 +113,53 @@ export function createAiSnapshot(body: {
   draftId?: string;
   title?: string;
   contentJson: unknown;
-}): Promise<SnapshotResponse> {
-  return post('/api/ai/snapshots', body);
+}, signal?: AbortSignal): Promise<SnapshotResponse> {
+  return api<SnapshotResponse>('/api/ai/snapshots', {
+    method: 'POST', body: JSON.stringify(body), signal
+  });
+}
+
+/** Consume an SSE body, accepting both LF and CRLF frames and flushing at EOF. */
+async function consumeSse(
+  res: Response,
+  onFrame: (payload: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const emit = (part: string) => {
+    const trimmed = part.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const payload = trimmed.slice(5).trim();
+    if (payload) onFrame(payload);
+  };
+  const drain = (final: boolean) => {
+    const parts = buffer.replace(/\r\n/g, '\n').split('\n\n');
+    buffer = parts.pop() ?? '';
+    for (const part of parts) emit(part);
+    if (final && buffer.trim()) { emit(buffer); buffer = ''; }
+  };
+  const onAbort = () => { void reader.cancel().catch(() => { /* already closed */ }); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      drain(false);
+    }
+    buffer += decoder.decode();
+    drain(true);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try { reader.releaseLock(); } catch { /* a pending read owns the lock */ }
+  }
+}
+
+function retryableAiError(code: AiTransformErrorCode): boolean {
+  return code === 'UPSTREAM_ERROR' || code === 'RATE_LIMITED' || code === 'INTERNAL';
 }
 
 /**
@@ -87,33 +179,19 @@ export async function streamAiTransform(
     signal
   });
   if (!res.ok || !res.body) {
-    let message = res.statusText;
-    try {
-      const data = (await res.json()) as { error?: string };
-      message = data.error ?? message;
-    } catch { /* non-JSON error body */ }
-    onEvent({ type: 'error', code: res.status === 403 ? 'FORBIDDEN' : 'UPSTREAM_ERROR', message, retryable: res.status !== 403 });
+    let data: unknown = null;
+    if (!res.ok) { try { data = await res.json(); } catch { /* non-JSON error body */ } }
+    const code = aiErrorCodeFrom(res.status, data);
+    onEvent({
+      type: 'error', code,
+      message: aiErrorMessage(code, data, res.statusText),
+      retryable: retryableAiError(code)
+    });
     return;
   }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split('\n\n');
-    buffer = parts.pop() ?? '';
-    for (const part of parts) {
-      const trimmed = part.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const payload = trimmed.slice(5).trim();
-      if (!payload) continue;
-      try {
-        onEvent(JSON.parse(payload) as AiTransformEvent);
-      } catch { /* ignore keep-alive / malformed frames */ }
-    }
-  }
+  await consumeSse(res, (payload) => {
+    try { onEvent(JSON.parse(payload) as AiTransformEvent); } catch { /* keep-alive / malformed frame */ }
+  }, signal);
 }
 
 /* ----------------------------------------------- streaming RAG (SSE) ----- */
@@ -145,41 +223,20 @@ export async function streamRag(
     signal
   });
   if (!res.ok || !res.body) {
-    let message = res.statusText;
-    try {
-      const d = (await res.json()) as { error?: string };
-      message = d.error ?? message;
-    } catch {
-      /* non-JSON error body */
-    }
-    onEvent({ type: 'error', message });
+    let data: unknown = null;
+    if (!res.ok) { try { data = await res.json(); } catch { /* non-JSON error body */ } }
+    onEvent({ type: 'error', message: bodyText(data) || res.statusText });
     return {};
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
   let sessionId: string | undefined;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split('\n\n');
-    buffer = parts.pop() ?? '';
-    for (const part of parts) {
-      const trimmed = part.trim();
-      if (!trimmed.startsWith('data:')) continue;
-      const payload = trimmed.slice(5).trim();
-      if (!payload) continue;
-      try {
-        const ev = JSON.parse(payload) as StreamRagEvent;
-        if (ev.type === 'done') sessionId = ev.sessionId;
-        onEvent(ev);
-      } catch {
-        /* ignore malformed keep-alive chunks */
-      }
-    }
-  }
+  await consumeSse(res, (payload) => {
+    try {
+      const ev = JSON.parse(payload) as StreamRagEvent;
+      if (ev.type === 'done') sessionId = ev.sessionId;
+      onEvent(ev);
+    } catch { /* ignore malformed keep-alive chunks */ }
+  }, signal);
   return { sessionId };
 }
 

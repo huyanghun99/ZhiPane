@@ -78,4 +78,17 @@ describe('nextRecurrenceInput (server-side recurrence derivation)', () => {
     expect(next!.startDate).toBe('2026-02-28T09:00:00.000Z');
     expect(next!.endDate).toBe('2026-02-28T09:30:00.000Z');
   });
+
+  it('clamps a leap-day yearly recurrence to Feb 28 in a common year', () => {
+    const next = nextRecurrenceInput(makeRow({
+      recurrenceUnit: 'year',
+      recurrenceInterval: 1,
+      startDate: new Date('2024-02-29T09:00:00.000Z'),
+      endDate: new Date('2024-02-29T09:30:00.000Z'),
+      dueDate: null
+    }));
+    expect(next).not.toBeNull();
+    expect(next!.startDate).toBe('2025-02-28T09:00:00.000Z');
+    expect(next!.endDate).toBe('2025-02-28T09:30:00.000Z');
+  });
 });

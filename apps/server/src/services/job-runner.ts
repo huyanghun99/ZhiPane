@@ -218,10 +218,27 @@ async function processPageLlm(job: any) {
       embeddingDimension: embeddingDim
     };
   });
+  let published = false;
   await db.transaction(async (tx) => {
+    // Re-check under a row lock: the page may have been edited while the
+    // embeddings were in flight. Never replace a newer body's index.
+    const current = await tx.execute<{ content_version: number }>(sql`
+      SELECT content_version FROM pages WHERE id = ${page.id}::uuid FOR UPDATE
+    `);
+    const currentVersion = Number(current.rows[0]?.content_version ?? 0);
+    if (sourceVersion != null && currentVersion !== sourceVersion) {
+      await tx.execute(sql`
+        UPDATE jobs SET status='cancelled', error_message='stale version', updated_at=now()
+        WHERE id=${job.id}
+      `);
+      metrics.recordSkipped(`page ${page.id} stale at publish (job ${sourceVersion}, page ${currentVersion})`);
+      return;
+    }
     await tx.delete(documentChunks).where(eq(documentChunks.pageId, page.id));
     if (values.length > 0) await tx.insert(documentChunks).values(values);
+    published = true;
   });
+  if (!published) return;
 
   await generatePageKnowledgeArtifacts(page.id);
 

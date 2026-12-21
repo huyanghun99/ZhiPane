@@ -26,46 +26,38 @@ export interface ToolsSelfTest {
 
 const U = '00000000-0000-0000-0000-000000000000';
 
-/** Minimal legal payload per write tool — never executed, only schema-parsed. */
+/**
+ * Minimal legal payloads for the canonical (advertised) write tools — never
+ * executed, only schema-parsed. Keys MUST match `TOOLS[].name`: pre-consolidation
+ * aliases are not advertised and would silently skip the layer-1 check.
+ */
 export const SELFTEST_ARGS: Record<string, Record<string, unknown>> = {
   kb_create_page: { spaceId: U, title: '__selftest__' },
   kb_update_page: { pageId: U, contentVersion: 1 },
-  kb_delete_page: { pageId: U },
-  kb_archive_page: { pageId: U },
-  kb_restore_revision: { pageId: U, revisionId: U },
-  kb_unarchive_page: { pageId: U },
-  kb_move_page: { pageId: U },
-  kb_create_space: { workspaceId: U, name: '__selftest__' },
-  kb_rename_space: { spaceId: U, name: '__selftest__' },
-  kb_archive_space: { spaceId: U },
-  kb_upload_asset: { pageId: U, fileName: 'x.png', mimeType: 'image/png', base64: 'AAAA' },
   kb_insert_blocks: { pageId: U, blocks: [{ type: 'paragraph', text: '__selftest__' }] },
+  kb_upload_asset: { pageId: U, fileName: 'x.png', mimeType: 'image/png', base64: 'AAAA' },
+  kb_manage_page: { action: 'archive', pageId: U },
+  kb_manage_space: { action: 'create', workspaceId: U, name: '__selftest__' },
   tasks_create: { title: '__selftest__' },
   tasks_update: { id: U },
-  tasks_move: { id: U },
-  tasks_delete: { id: U },
-  tasks_complete: { id: U },
-  ai_claim_job: {},
-  ai_submit_result: { jobId: U, result: { topics: [{ title: '__selftest__' }] } },
-  ai_fail_job: { jobId: U },
-  ai_reindex: {},
+  tasks_manage: { action: 'complete', taskId: U },
+  tasks_submit_output: { taskId: U, title: '__selftest__' },
+  wiki_ingest: { pageId: U },
   wiki_writeback: { workspaceId: U, spaceId: U, title: '__selftest__', content: '__selftest__' },
-  wiki_lint: { spaceId: U },
-  wiki_ingest: { pageId: U }
+  ai_submit_job: { jobId: U, outcome: 'succeeded', result: { topics: [{ title: '__selftest__' }] } },
+  ai_reindex: {}
 };
 
 let lastResult: ToolsSelfTest = { pass: 0, fail: 0, lastRun: '', failures: [], skipped: [] };
 
 export function getToolsSelfTest(): ToolsSelfTest { return lastResult; }
 
-export async function runToolsSelfTest(): Promise<ToolsSelfTest> {
+/** Layer 1: descriptor + Zod schema integrity for every write-capable tool. */
+export function checkToolSchemas(): { pass: number; failures: ToolsSelfTest['failures'] } {
   const failures: ToolsSelfTest['failures'] = [];
-  const skipped: string[] = [];
   let pass = 0;
-
   const writeTools = TOOLS.filter((t) => t.scope.endsWith(':write') || t.name in SELFTEST_ARGS);
 
-  // --- layer 1: descriptor + schema integrity -----------------------------
   for (const tool of writeTools) {
     const label = `schema:${tool.name}`;
     try {
@@ -83,6 +75,13 @@ export async function runToolsSelfTest(): Promise<ToolsSelfTest> {
       failures.push({ tool: label, error: err instanceof Error ? err.message : String(err) });
     }
   }
+  return { pass, failures };
+}
+
+export async function runToolsSelfTest(): Promise<ToolsSelfTest> {
+  const { pass: schemaPass, failures } = checkToolSchemas();
+  const skipped: string[] = [];
+  let pass = schemaPass;
 
   // --- layer 2: real production SQL, executed then rolled back -----------
   let client: PoolClient | null = null;

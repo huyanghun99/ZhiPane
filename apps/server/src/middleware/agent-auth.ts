@@ -120,7 +120,14 @@ export function agentWorkspaceId(c: Context<AppEnv>): string | null {
  * call `requireScope` in their handler). Every ordinary front-end REST route
  * is closed to them by default — fail closed, not fail open.
  */
-const AGENT_SURFACES = ['/mcp', '/api/agent', '/caldav'] as const;
+/**
+ * Only agent-facing surfaces accept a scoped Agent Token. Token management,
+ * instance preferences and the config snippet are browser-session-only:
+ * letting a token reach them would allow a low-scope, workspace-bound token
+ * to mint an unrestricted token or rewrite instance-wide AI credentials.
+ */
+const AGENT_SURFACES = ['/mcp', '/caldav'] as const;
+const AGENT_REST_SURFACES = ['/api/agent/jobs', '/api/agent/reindex', '/api/agent/mode'] as const;
 const agentScopedRoutes = new Set<string>();
 
 /** Opt a REST route into Agent Token access. Pair with a `requireScope` check. */
@@ -129,7 +136,9 @@ export function declareAgentScopedRoute(method: string, path: string): void {
 }
 
 export function isAgentRouteAllowed(method: string, path: string): boolean {
-  if (AGENT_SURFACES.some((p) => path === p || path.startsWith(`${p}/`))) return true;
+  if ([...AGENT_SURFACES, ...AGENT_REST_SURFACES].some(
+    (p) => path === p || path.startsWith(`${p}/`)
+  )) return true;
   return agentScopedRoutes.has(`${method.toUpperCase()} ${path}`);
 }
 

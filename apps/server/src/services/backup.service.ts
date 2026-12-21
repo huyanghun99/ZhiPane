@@ -45,6 +45,14 @@ export interface BackupPayload {
 
 const BACKUP_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/i;
 
+/** Business error: wrong workspace is a bad request, never a server fault. */
+export class BackupWorkspaceMismatchError extends Error {
+  constructor(message = 'Backup workspace does not match the target workspace') {
+    super(message);
+    this.name = 'BackupWorkspaceMismatchError';
+  }
+}
+
 /** Only a plain filename is ever persisted / accepted as a storage key. */
 export function backupFileName(backupId: string): string {
   const name = `${backupId}.json`;
@@ -112,14 +120,14 @@ export async function restoreBackup(
   if (expectedWorkspaceId) {
     const workspaceRows = payload.tables.workspaces ?? [];
     if (workspaceRows.length !== 1 || workspaceRows[0].id !== expectedWorkspaceId) {
-      throw new Error('Backup workspace does not match the target workspace');
+      throw new BackupWorkspaceMismatchError();
     }
     for (const [name, rows] of Object.entries(payload.tables)) {
       if (name === 'workspaces') continue;
       for (const row of rows) {
         const rowWorkspaceId = row.workspace_id;
         if (rowWorkspaceId != null && rowWorkspaceId !== expectedWorkspaceId) {
-          throw new Error(`Backup table ${name} contains a foreign workspace row`);
+          throw new BackupWorkspaceMismatchError(`Backup table ${name} contains a foreign workspace row`);
         }
       }
     }

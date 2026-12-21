@@ -157,7 +157,7 @@
 
 `tasks_create` / `tasks_update` 支持全部字段并返回 **camelCase 完整实体**（含 `workspaceId` / `projectId`），与 `POST|PATCH /api/tasks` 行为一致；`tasks_move` 已并入 `tasks_update`。
 
-- `status` 枚举：`inbox`（默认）、`today`、`next`、`waiting`、`someday`、`done`、`scheduled`
+- `status` 枚举：`inbox`（默认）、`today`、`next`、`waiting`、`someday`、`done`、`scheduled`、`cancelled`（已取消，不计入完成率）
 - `priority` 枚举：`none`（默认）、`low`、`medium`、`high`
 - `recurrenceUnit` 枚举：`day` / `week` / `month` / `year`
 - 时间统一 ISO 8601 UTC，例如 `2026-11-06T09:00:00.000Z`

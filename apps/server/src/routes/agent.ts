@@ -18,6 +18,22 @@ import {
 export const agentRoutes = new Hono<AppEnv>();
 agentRoutes.use('*', authMiddleware);
 
+/**
+ * Credential management and instance-wide configuration are browser-session
+ * operations. A scoped Agent Token must never reach them, even if a future
+ * refactor accidentally widens the path allow-list again.
+ */
+async function browserSessionOnly(c: Context<AppEnv>, next: () => Promise<void>) {
+  if (c.get('agentTokenId')) {
+    return c.json({ error: 'Forbidden: browser session required' }, 403);
+  }
+  await next();
+}
+agentRoutes.use('/tokens', browserSessionOnly);
+agentRoutes.use('/tokens/*', browserSessionOnly);
+agentRoutes.use('/preferences', browserSessionOnly);
+agentRoutes.use('/config', browserSessionOnly);
+
 async function rows<T = Record<string, unknown>>(q: ReturnType<typeof sql>): Promise<T[]> {
   const r = await db.execute(q) as unknown as { rows: T[] };
   return r.rows ?? [];
@@ -91,6 +107,11 @@ agentRoutes.get('/config', (c) => {
 agentRoutes.get('/preferences', async (c) => c.json(await getAppPreferences()));
 
 agentRoutes.put('/preferences', async (c) => {
+  // Instance-wide AI endpoints / credentials are owner-only, not just
+  // browser-session-only.
+  if (!c.get('user').isInstanceOwner) {
+    return c.json({ error: 'Forbidden: instance owner required' }, 403);
+  }
   const schema = z.object({
     aiExecutionMode: z.enum(['internal', 'external']).optional(),
     mcpEnabled: z.boolean().optional(),
@@ -176,7 +197,7 @@ agentRoutes.post('/jobs/:id/fail', async (c) => {
 });
 
 agentRoutes.get('/jobs/:id/result', async (c) => {
-  try { return c.json({ result: await getExternalJobResult(c.req.param('id')) }); }
+  try { return c.json({ result: await getExternalJobResult(actorOf(c), c.req.param('id')) }); }
   catch (err) { return externalError(c, err); }
 });
 

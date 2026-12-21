@@ -5,7 +5,7 @@ import { patchEdgeSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
 import { pages, wikiTopics } from '@zhipane/db';
-import { canViewSpace } from '../services/permission.service';
+import { canEditSpace, canViewSpace } from '../services/permission.service';
 import { getGraphAroundEntity, getSpaceGraph, getEvidenceCard, acceptEdge, rejectEdge, patchEdge, rebuildTopicGraphEdges } from '../services/graph.service';
 
 export const graphRoutes = new Hono<AppEnv>();
@@ -61,7 +61,7 @@ graphRoutes.post('/rebuild', async (c) => {
   const user = c.get('user');
   const body = await c.req.json().catch(() => ({})) as { spaceId?: string };
   if (!body.spaceId) return c.json({ error: 'spaceId is required' }, 400);
-  if (!(await canViewSpace(user.id, body.spaceId))) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await canEditSpace(user.id, body.spaceId))) return c.json({ error: 'Forbidden' }, 403);
   return c.json(await rebuildTopicGraphEdges(body.spaceId));
 });
 
@@ -77,7 +77,7 @@ graphRoutes.post('/edges/:edgeId/accept', async (c) => {
   const user = c.get('user');
   const edge = await getEvidenceCard(c.req.param('edgeId'));
   if (!edge) return c.json({ error: 'Not found' }, 404);
-  if (!(await canViewSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await canEditSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ edge: await acceptEdge(c.req.param('edgeId'), user.id) });
 });
 
@@ -85,7 +85,7 @@ graphRoutes.post('/edges/:edgeId/reject', async (c) => {
   const user = c.get('user');
   const edge = await getEvidenceCard(c.req.param('edgeId'));
   if (!edge) return c.json({ error: 'Not found' }, 404);
-  if (!(await canViewSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await canEditSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ edge: await rejectEdge(c.req.param('edgeId')) });
 });
 
@@ -94,6 +94,6 @@ graphRoutes.patch('/edges/:edgeId', zValidator('json', patchEdgeSchema), async (
   const input = c.req.valid('json');
   const edge = await getEvidenceCard(c.req.param('edgeId'));
   if (!edge) return c.json({ error: 'Not found' }, 404);
-  if (!(await canViewSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await canEditSpace(user.id, edge.space_id))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ edge: await patchEdge(c.req.param('edgeId'), input) });
 });

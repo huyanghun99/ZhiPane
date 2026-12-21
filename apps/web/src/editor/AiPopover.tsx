@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, CornerDownLeft, Loader2, RotateCw, Sparkles, X } from 'lucide-react';
 import type { AiTransformErrorCode, AiTransformSource, AiTransformEvent, AiTransformStats } from '@zhipane/shared';
-import { createAiSnapshot, streamAiTransform } from '../api';
+import { ApiError, aiErrorCodeFrom, createAiSnapshot, streamAiTransform } from '../api';
 import { AI_ACTIONS, type AiActionKind } from './ai-actions';
 import type { PMNode } from './prosemirror';
 
@@ -28,6 +28,7 @@ const ERROR_MESSAGES: Partial<Record<AiTransformErrorCode, string>> = {
   AI_DISABLED: '当前空间已禁用 AI。',
   PROVIDER_UNAVAILABLE: '模型不可用，请检查 AI 配置。',
   TRUNCATED_OUTPUT: '模型输出被截断，未采用结果；请缩小范围重试。',
+  TIMEOUT: '处理超时，请缩小范围后重试。',
   CANCELLED: '请求已取消。',
   UPSTREAM_ERROR: '模型请求失败，请重试。',
   INTERNAL: '处理失败，请重试。'
@@ -59,6 +60,9 @@ export function AiPopover({
   const runIdRef = useRef(0);
   const finalTextRef = useRef('');
   const draftIdRef = useRef(`draft-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  // Reused across regenerate/retry; only reset for a new request or when the
+  // server explicitly reports SNAPSHOT_EXPIRED.
+  const snapshotIdRef = useRef<string | null>(null);
 
   const run = async (options: { regenerate?: boolean; snapshotRetried?: boolean; forceSnapshot?: boolean } = {}) => {
     abortRef.current?.abort();
@@ -82,24 +86,33 @@ export function AiPopover({
 
     let ended = false;
     let source = request.source;
-    if (source.type === 'snapshot' && (options.forceSnapshot || !source.snapshotId)) {
-      if (!request.snapshotPayload) {
-        fail('SNAPSHOT_EXPIRED', '无法准备当前正文快照，请保存笔记后重试。');
-        return;
-      }
-      try {
-        const snapshot = await createAiSnapshot({
-          workspaceId,
-          spaceId,
-          pageId,
-          draftId: pageId ? undefined : draftIdRef.current,
-          title: request.snapshotPayload.title,
-          contentJson: request.snapshotPayload.contentJson
-        });
-        source = { type: 'snapshot', snapshotId: snapshot.snapshotId };
-      } catch (err) {
-        fail('UPSTREAM_ERROR', (err as Error)?.message ?? '快照上传失败');
-        return;
+    if (source.type === 'snapshot') {
+      const reusableId = options.forceSnapshot ? null : (source.snapshotId || snapshotIdRef.current);
+      if (reusableId) {
+        source = { type: 'snapshot', snapshotId: reusableId };
+      } else {
+        if (!request.snapshotPayload) {
+          fail('SNAPSHOT_EXPIRED', '无法准备当前正文快照，请保存笔记后重试。');
+          return;
+        }
+        try {
+          const snapshot = await createAiSnapshot({
+            workspaceId,
+            spaceId,
+            pageId,
+            draftId: pageId ? undefined : draftIdRef.current,
+            title: request.snapshotPayload.title,
+            contentJson: request.snapshotPayload.contentJson
+          }, ctrl.signal);
+          if (!alive()) return;
+          snapshotIdRef.current = snapshot.snapshotId;
+          source = { type: 'snapshot', snapshotId: snapshot.snapshotId };
+        } catch (err) {
+          if (!alive() || (err instanceof Error && err.name === 'AbortError')) return;
+          const message = typeof (err as Error)?.message === 'string' ? (err as Error).message : '';
+          fail('UPSTREAM_ERROR', message || '快照上传失败');
+          return;
+        }
       }
     }
     if (!alive()) return;
@@ -127,6 +140,7 @@ export function AiPopover({
           break;
         case 'error':
           if (ev.code === 'SNAPSHOT_EXPIRED' && !options.snapshotRetried && request.snapshotPayload) {
+            snapshotIdRef.current = null;
             void run({ ...options, snapshotRetried: true, forceSnapshot: true });
             return;
           }
@@ -152,12 +166,18 @@ export function AiPopover({
       }
     } catch (err) {
       if (!alive() || (err instanceof Error && err.name === 'AbortError')) return;
-      setError((err as Error)?.message ?? 'AI 请求失败');
-      setStatus('error');
+      if (err instanceof ApiError) {
+        const code = aiErrorCodeFrom(err.status, err.data);
+        fail(code, ERROR_MESSAGES[code] ?? err.message);
+        return;
+      }
+      const message = typeof (err as Error)?.message === 'string' ? (err as Error).message : '';
+      fail('UPSTREAM_ERROR', message || undefined);
     }
   };
 
   useEffect(() => {
+    snapshotIdRef.current = null;
     void run();
     return () => abortRef.current?.abort();
   }, [request]);
@@ -168,26 +188,31 @@ export function AiPopover({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const result = status === 'done' ? (finalTextRef.current || text).trim() : '';
-  const identityValid = request.canApply?.() ?? true;
+  const finalText = (finalTextRef.current || text).trim();
+  // Streamed tokens must be visible while loading; only a completed result
+  // may be replaced / inserted / copied.
+  const previewText = status === 'done' ? finalText : text;
+  const finalResult = status === 'done' ? finalText : '';
+  const canApplyNow = () => (request.canApply ? request.canApply() : true);
+  const identityValid = canApplyNow();
   const stale = status === 'done' && !identityValid;
-  const ready = status === 'done' && !!result && identityValid;
+  const ready = status === 'done' && !!finalResult && identityValid;
 
   const doReplace = () => {
     if (!ready || !request.onReplace) return;
-    if (!request.canApply?.()) return;
-    request.onReplace(result);
+    if (!canApplyNow()) return;
+    request.onReplace(finalResult);
     onClose();
   };
   const doInsert = () => {
     if (!ready) return;
-    if (!request.canApply?.()) return;
-    request.onInsert(result);
+    if (!canApplyNow()) return;
+    request.onInsert(finalResult);
     onClose();
   };
   const doCopy = async () => {
     if (!ready) return;
-    try { await navigator.clipboard.writeText(result); setCopied(true); setTimeout(() => setCopied(false), 1200); } catch { /* ignore */ }
+    try { await navigator.clipboard.writeText(finalResult); setCopied(true); setTimeout(() => setCopied(false), 1200); } catch { /* ignore */ }
   };
 
   const top = Math.min(request.anchor.top + 8, window.innerHeight - 60);
@@ -205,13 +230,13 @@ export function AiPopover({
           <div className="ai-pop-error">{error}</div>
         ) : (
           <div className="ai-pop-text">
-            {result || (
+            {previewText || (
               <span className="ai-pop-hint">
                 <Loader2 className="spin" size={13} />
                 {progress?.message ?? '正在生成…'}
               </span>
             )}
-            {status === 'loading' && result && <span className="ai-caret" />}
+            {status === 'loading' && previewText && <span className="ai-caret" />}
           </div>
         )}
         {mock && <div className="ai-pop-hint ai-pop-mock">模拟模式：结果为本地占位内容，不代表真实模型输出。</div>}

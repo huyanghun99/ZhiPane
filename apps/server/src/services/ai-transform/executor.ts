@@ -1,17 +1,19 @@
 import type { AiMessage, AiProvider } from '@zhipane/ai';
-import type { AiTransformAction, AiTransformErrorCode, AiTransformOptions } from '@zhipane/shared';
+import type { AiTransformAction, AiTransformOptions } from '@zhipane/shared';
 import { AI_TRANSFORM_PROMPT_VERSION } from '@zhipane/shared';
 import { transformSystemMessages, directPrompt, segmentPrompt, mergePrompt } from './prompts';
 import type { TransformPlan } from './planner';
-import { ConsumerCancelledError, cacheKey, type ResultCache, type SingleFlight } from './cache';
-import { CallBudget, transformLimiter } from './limiter';
+import { cacheKey, type ResultCache } from './cache';
+import { CallBudget, ExecutorError, transformLimiter } from './limiter';
 import { estimateTokens } from '../../utils/ai-token';
 
-export class ExecutorError extends Error {
-  constructor(public readonly code: AiTransformErrorCode, message: string, public readonly stage: string) {
-    super(message);
-    this.name = 'ExecutorError';
-  }
+export { ExecutorError } from './limiter';
+
+/** Control flags must never pollute cache keys for reusable content. */
+function contentOptions(options?: AiTransformOptions): AiTransformOptions | undefined {
+  if (!options) return undefined;
+  const { regenerate: _regenerate, redoSegments: _redoSegments, ...rest } = options;
+  return Object.keys(rest).length ? rest : undefined;
 }
 
 export interface ExecutorDeps {
@@ -22,7 +24,6 @@ export interface ExecutorDeps {
   plan: TransformPlan;
   signal: AbortSignal;
   cache: ResultCache;
-  singleFlight: SingleFlight;
   callBudget: CallBudget;
   configFingerprint: string;
   scope: string;
@@ -65,29 +66,37 @@ async function callModel(
   estimatedInputTokens: number,
   stage: string,
   emitTokens: boolean,
-  skipCacheRead = false
+  skipCacheRead = false,
+  keyOverride?: string
 ): Promise<string> {
-  deps.callBudget.assertCanCall(estimatedInputTokens);
-  const key = cacheKey([
+  deps.callBudget.reserve(estimatedInputTokens);
+  const key = keyOverride ?? cacheKey([
     'transform-result', deps.scope, deps.configFingerprint, AI_TRANSFORM_PROMPT_VERSION,
-    keySalt, deps.action, deps.options ?? {}, messages
+    keySalt, deps.action, contentOptions(deps.options), messages
   ]);
   if (!deps.redoSegments && !skipCacheRead) {
     const cached = deps.cache.get<string>(key);
     if (cached !== undefined) {
+      deps.callBudget.refund(estimatedInputTokens);
       deps.stats.cacheHits++;
       if (emitTokens) for (const part of textChunks(cached)) deps.onToken(part);
       return cached;
     }
   }
 
-  const result = await deps.singleFlight.run(key, deps.signal, async (upstreamSignal) => {
-    const release = await transformLimiter.acquire(deps.userId, upstreamSignal);
+  let result: string;
+  try {
+    // One request owns exactly one limiter slot and one upstream stream. A
+    // cross-request shared flight cannot broadcast tokens to late subscribers
+    // and would double-count model calls; check an already-aborted signal
+    // before acquiring so cancellation never starts an upstream request.
+    if (deps.signal.aborted) throw new Error('CANCELLED');
+    const release = await transformLimiter.acquire(deps.userId, deps.signal);
     let finishReason = 'unknown';
     let acc = '';
     try {
       for await (const part of deps.provider.streamText(messages, {
-        signal: upstreamSignal,
+        signal: deps.signal,
         onFinish: (reason) => { finishReason = reason; }
       })) {
         acc += part;
@@ -96,17 +105,19 @@ async function callModel(
     } finally {
       release();
     }
-    if (upstreamSignal.aborted) throw new Error('CANCELLED');
+    if (deps.signal.aborted) throw new Error('CANCELLED');
     if (finishReason === 'length' || finishReason === 'content_filter') {
       throw new ExecutorError('TRUNCATED_OUTPUT', '模型输出达到上限，结果不完整，请缩小范围后重试。', stage);
     }
     if (!acc.trim()) throw new ExecutorError('UPSTREAM_ERROR', '模型返回了空结果。', stage);
-    return acc;
-  });
+    result = acc;
+  } catch (err) {
+    deps.callBudget.refund(estimatedInputTokens);
+    throw err;
+  }
 
   if (!deps.redoSegments) deps.cache.set(key, result);
   deps.stats.modelCalls++;
-  deps.callBudget.record(estimatedInputTokens);
   return result;
 }
 
@@ -133,6 +144,7 @@ async function executeChunked(deps: ExecutorDeps): Promise<string> {
   const signal = combineSignals(deps.signal, controller.signal);
   const scoped: ExecutorDeps = { ...deps, signal };
 
+  let completed = 0;
   const results = await mapWithConcurrency(pieces, deps.plan.budget.concurrency, async (piece) => {
     const messages = [
       ...transformSystemMessages(deps.action),
@@ -140,9 +152,10 @@ async function executeChunked(deps: ExecutorDeps): Promise<string> {
     ];
     const result = await callModel(
       scoped, messages,
-      cacheKey(['segment', piece.key, deps.options ?? {}]),
+      cacheKey(['segment', piece.key, contentOptions(deps.options)]),
       piece.estimatedTokens, 'chunked-transform', false
     );
+    deps.onProgress('chunked-transform', ++completed, pieces.length, `正在处理第 ${completed}/${pieces.length} 段`);
     return { index: piece.index, text: result };
   }, () => controller.abort());
 
@@ -163,6 +176,29 @@ interface SummaryItem {
 
 async function executeHierarchical(deps: ExecutorDeps): Promise<string> {
   const pieces = deps.plan.pieces;
+  const opts = contentOptions(deps.options);
+  // The final result is a pure function of the source segments, so its key can
+  // be derived up front — check it BEFORE any segment work is dispatched.
+  const finalKey = cacheKey([
+    'final-summary', deps.scope, deps.configFingerprint, AI_TRANSFORM_PROMPT_VERSION,
+    opts, pieces.map((piece) => piece.key)
+  ]);
+  if (!deps.regenerate) {
+    const cached = deps.cache.get<string>(finalKey);
+    if (cached !== undefined) {
+      deps.stats.cacheHits++;
+      for (const part of textChunks(cached)) deps.onToken(part);
+      return cached;
+    }
+  }
+
+  const controller = new AbortController();
+  const signal = combineSignals(deps.signal, controller.signal);
+  const scoped: ExecutorDeps = { ...deps, signal };
+  let completed = 0;
+  const report = (stage: string, total: number, message: string) => {
+    deps.onProgress(stage, ++completed, total, message);
+  };
   deps.onProgress('segment-summary', 0, pieces.length, '正在分段总结');
   const summaries: SummaryItem[] = await mapWithConcurrency(pieces, deps.plan.budget.concurrency, async (piece) => {
     const messages = [
@@ -170,12 +206,13 @@ async function executeHierarchical(deps: ExecutorDeps): Promise<string> {
       { role: 'user' as const, content: segmentPrompt('summarize', piece.text, piece.headingPath, deps.options) }
     ];
     const text = await callModel(
-      deps, messages,
-      cacheKey(['segment-summary', piece.key, deps.options ?? {}]),
+      scoped, messages,
+      cacheKey(['segment-summary', piece.key, opts]),
       piece.estimatedTokens, 'segment-summary', false
     );
+    report('segment-summary', pieces.length, `正在总结第 ${completed}/${pieces.length} 段`);
     return { key: piece.key, text, estimatedTokens: estimateTokens(text) };
-  });
+  }, () => controller.abort());
 
   let current = summaries;
   let level = 1;
@@ -189,13 +226,15 @@ async function executeHierarchical(deps: ExecutorDeps): Promise<string> {
         ...transformSystemMessages('summarize'),
         { role: 'user' as const, content: mergePrompt([input], 'summarize', { ...deps.options, detail: 'brief' }) }
       ];
+      // regenerate skips only the final cache: segment/merge work stays reusable.
       const text = await callModel(
-        deps, messages, cacheKey(['compress', level, only.key]),
-        estimateTokens(input), 'merge', false, deps.regenerate
+        scoped, messages, cacheKey(['compress', level, only.key, opts]),
+        estimateTokens(input), 'merge', false
       );
+      report('merge', groups.length, `正在压缩第 ${completed}/${pieces.length + 1} 步`);
       current = [{ key: cacheKey(['compressed', level, only.key]), text, estimatedTokens: estimateTokens(text) }];
     } else {
-      current = await mapWithConcurrency(groups, deps.plan.budget.concurrency, async (group, index) => {
+      current = await mapWithConcurrency(groups, deps.plan.budget.concurrency, async (group) => {
         const joined = group.map((item) => item.text).join('\n\n');
         const key = cacheKey(['group', level, group.map((item) => item.key)]);
         const messages = [
@@ -203,32 +242,29 @@ async function executeHierarchical(deps: ExecutorDeps): Promise<string> {
           { role: 'user' as const, content: mergePrompt(joined.split('\n\n'), 'summarize', deps.options) }
         ];
         const text = await callModel(
-          deps, messages, cacheKey(['merge', level, key]),
-          estimateTokens(joined), 'merge', false, deps.regenerate
+          scoped, messages, cacheKey(['merge', level, key, opts]),
+          estimateTokens(joined), 'merge', false
         );
-        deps.onProgress('merge', index + 1, groups.length, `正在合并第 ${index + 1}/${groups.length} 组`);
+        report('merge', pieces.length + groups.length, `正在合并第 ${completed - pieces.length}/${groups.length} 组`);
         return { key, text, estimatedTokens: estimateTokens(text) };
-      });
+      }, () => controller.abort());
     }
     level++;
   }
 
-  const finalText = current[0]?.text ?? '';
-  if (!finalText.trim()) throw new ExecutorError('UPSTREAM_ERROR', '总结结果为空。', 'done');
-  const finalKey = cacheKey([
-    'final-summary', deps.scope, deps.configFingerprint, AI_TRANSFORM_PROMPT_VERSION,
-    deps.options ?? {}, current.map((item) => item.key)
-  ]);
-  if (!deps.regenerate) {
-    const cached = deps.cache.get<string>(finalKey);
-    if (cached !== undefined) {
-      deps.stats.cacheHits++;
-      for (const part of textChunks(cached)) deps.onToken(part);
-      return cached;
-    }
-  }
-  deps.onProgress('final', 1, 1, '正在生成最终总结');
-  if (!deps.redoSegments) deps.cache.set(finalKey, finalText);
+  const merged = current[0]?.text ?? '';
+  if (!merged.trim()) throw new ExecutorError('UPSTREAM_ERROR', '总结结果为空。', 'done');
+  const input = headForMerge(merged, deps.plan.mergeTargetTokens);
+  const messages = [
+    ...transformSystemMessages('summarize'),
+    { role: 'user' as const, content: mergePrompt([input], 'summarize', { ...deps.options, detail: 'brief' }) }
+  ];
+  deps.onProgress('final', completed + 1, completed + 1, '正在生成最终总结');
+  // A dedicated final call: regenerate skips exactly this one cache entry while
+  // every segment/merge result is still reused.
+  const finalText = await callModel(
+    scoped, messages, 'final-summary', estimateTokens(input), 'final', true, deps.regenerate, finalKey
+  );
   for (const part of textChunks(finalText)) deps.onToken(part);
   return finalText;
 }
@@ -282,7 +318,10 @@ async function mapWithConcurrency<T, R>(
       try {
         results[index] = await fn(items[index], index);
       } catch (err) {
-        if (err instanceof ConsumerCancelledError) return;
+        // Cancellation is a failure, not a reason to leave a hole in `results`:
+        // sparse arrays get silently joined into a "complete" done payload (or
+        // crash groupWithinBudget on undefined). Abort peers and fail the whole
+        // operation so the caller maps it to CANCELLED.
         if (!failure) {
           failure = err;
           controller.abort();

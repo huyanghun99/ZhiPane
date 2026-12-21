@@ -56,6 +56,7 @@ export type AiTransformErrorCode =
   | 'PROVIDER_UNAVAILABLE'
   | 'UPSTREAM_ERROR'
   | 'TRUNCATED_OUTPUT'
+  | 'TIMEOUT'
   | 'CANCELLED'
   | 'INTERNAL';
 

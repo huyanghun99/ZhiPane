@@ -10,7 +10,7 @@ import {
   createBackupDump,
   storeBackupPayload,
   readBackupPayload,
-  restoreBackup
+  restoreBackup, BackupWorkspaceMismatchError
 } from '../services/backup.service';
 
 export const backupRoutes = new Hono<AppEnv>();
@@ -103,6 +103,9 @@ backupRoutes.post('/restore', zValidator('json', restoreBackupSchema), async (c)
     const { restored } = await restoreBackup(backup.storageKey, workspaceId);
     return c.json({ ok: true, backupId: backup.id, restored });
   } catch (err) {
+    if (err instanceof BackupWorkspaceMismatchError) {
+      return c.json({ error: err.message }, 400);
+    }
     return c.json({ error: 'Restore failed', message: err instanceof Error ? err.message : String(err) }, 500);
   }
 });

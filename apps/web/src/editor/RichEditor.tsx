@@ -25,7 +25,10 @@ import { EditorKeymap } from './editor-keymap';
 import { AiPopover, type AiRequest } from './AiPopover';
 import { AI_ACTIONS, type AiActionKind } from './ai-actions';
 import type { AiTransformSource } from '@zhipane/shared';
-import { cursorSource, minimalSnapshotDoc, selectionSource, snapshotText } from './ai-source';
+import {
+  cursorSource, minimalSnapshotDoc, plainTextContent, selectionSource,
+  snapshotText, textToParagraphs
+} from './ai-source';
 import { Mermaid } from './Mermaid';
 import { HtmlBlock } from './HtmlBlock';
 import { Video, Audio, Pdf, FileCard } from './Media';
@@ -65,16 +68,14 @@ type RichEditorProps = {
   title?: string;
 };
 
-/** Split plain AI output into paragraph nodes for insertion. */
-function textToParagraphs(text: string) {
-  return text
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean)
-    .map((block) => ({
-      type: 'paragraph',
-      content: block ? [{ type: 'text', text: block }] : []
-    }));
+function insertPlainText(ed: Editor, at: number, text: string) {
+  const nodes = textToParagraphs(text);
+  if (nodes.length) ed.chain().focus().insertContentAt(Math.min(at, ed.state.doc.content.size), nodes).run();
+}
+
+function replaceWithPlainText(ed: Editor, from: number, to: number, text: string) {
+  const nodes = plainTextContent(text);
+  if (nodes.length) ed.chain().focus().insertContentAt({ from, to }, nodes).run();
 }
 
 export function RichEditor({ content, editable = true, workspaceId, spaceId, pageId, onChange, onSave, onEnsureSaved, contentVersion, dirty, title }: RichEditorProps) {
@@ -90,6 +91,12 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
   // the sync effect never clobbers in-progress typing (replaces the old
   // full-document JSON.stringify comparison).
   const lastJsonRef = useRef<string>('');
+  // O(1) apply guard: bumped only when the document actually changes, instead
+  // of serialising the whole document on every render / streamed token.
+  const docRevRef = useRef(0);
+  // Last document received from the server (the saved baseline used to decide
+  // whether /总结 can use the page source instead of an unsaved snapshot).
+  const savedJsonRef = useRef<string>('');
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
   const onEnsureSavedRef = useRef(onEnsureSaved);
@@ -105,12 +112,12 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
     const ed = editorRef.current;
     if (!ed) return;
     const insertAt = range ? range.to : ed.state.selection.to;
-    const docSignature = JSON.stringify(ed.getJSON());
+    const docRev = docRevRef.current;
     const capturedPageId = taskContextRef.current.pageId;
     const canApply = () => {
       const current = editorRef.current;
       return !!current
-        && JSON.stringify(current.getJSON()) === docSignature
+        && docRevRef.current === docRev
         && taskContextRef.current.pageId === capturedPageId;
     };
     setAiReq({
@@ -119,23 +126,18 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       anchor,
       canApply,
       onReplace: range && AI_ACTIONS[kind].canReplace
-        ? (t) => ed.chain().focus().insertContentAt({ from: range.from, to: range.to }, t).run()
+        ? (t) => replaceWithPlainText(ed, range.from, range.to, t)
         : undefined,
-      onInsert: (t) => {
-        const nodes = textToParagraphs(t);
-        ed.chain().focus().insertContentAt(insertAt, nodes.length ? nodes : t).run();
-      }
+      onInsert: (t) => insertPlainText(ed, insertAt, t)
     });
   }, []);
 
   const makeApplyGuard = useCallback((pageIdAtRequest?: string | null) => {
-    const ed = editorRef.current;
-    if (!ed) return () => false;
-    const signature = JSON.stringify(ed.getJSON());
+    const docRev = docRevRef.current;
     return () => {
       const current = editorRef.current;
       return !!current
-        && JSON.stringify(current.getJSON()) === signature
+        && docRevRef.current === docRev
         && taskContextRef.current.pageId === pageIdAtRequest;
     };
   }, []);
@@ -268,10 +270,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
               source,
               anchor: rect,
               canApply: guard,
-              onInsert: (t) => {
-                const nodes = textToParagraphs(t);
-                ed.chain().focus().insertContentAt(insertAt, nodes.length ? nodes : t).run();
-              }
+              onInsert: (t) => insertPlainText(ed, insertAt, t)
             });
             return;
           }
@@ -282,7 +281,11 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
           const guard = makeApplyGuard(taskContextRef.current.pageId);
           const doc = minimalSnapshotDoc(ed.getJSON() as PMNode);
           const state = pageStateRef.current;
-          const source: AiTransformSource = (!state.dirty && pageId && state.contentVersion)
+          // Typing the slash command itself marks the page dirty upstream. The
+          // command text has now been removed, so compare against the last
+          // server baseline instead of trusting that transient dirty flag.
+          const hasUnsavedChanges = JSON.stringify(ed.getJSON()) !== savedJsonRef.current;
+          const source: AiTransformSource = (!hasUnsavedChanges && pageId && state.contentVersion)
             ? { type: 'page', pageId, contentVersion: state.contentVersion }
             : { type: 'snapshot', snapshotId: '' };
           setAiReq({
@@ -291,11 +294,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
             anchor: rect,
             canApply: guard,
             snapshotPayload: { title: state.title ?? '', contentJson: doc, textContent: snapshotText(doc) },
-            onInsert: (t) => {
-              const insertAt = Math.min(ed.state.selection.to, ed.state.doc.content.size);
-              const nodes = textToParagraphs(t);
-              ed.chain().focus().insertContentAt(insertAt, nodes.length ? nodes : t).run();
-            }
+            onInsert: (t) => insertPlainText(ed, ed.state.selection.to, t)
           });
         }
       }),
@@ -334,6 +333,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
       lastJsonRef.current = JSON.stringify(ed.getJSON());
     },
     onUpdate: ({ editor: ed }) => {
+      docRevRef.current += 1;
       const json = ed.getJSON() as PMNode;
       lastJsonRef.current = JSON.stringify(json);
       onChange?.({ contentJson: json });
@@ -374,6 +374,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
     if (!editor) return;
     const target = sanitizeProseMirrorDoc((content ?? emptyDoc) as PMNode);
     const targetStr = JSON.stringify(target);
+    savedJsonRef.current = targetStr;
     if (targetStr === lastJsonRef.current) return;
     const { from, to } = editor.state.selection;
     try {
@@ -381,6 +382,7 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
     } catch (err) {
       console.error('[RichEditor] failed to load page content', err);
     }
+    docRevRef.current += 1;
     lastJsonRef.current = targetStr;
     const size = editor.state.doc.content.size;
     try {

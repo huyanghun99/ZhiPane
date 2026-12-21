@@ -21,14 +21,14 @@
 
 ## 完整流程（推荐：全部走 MCP）
 
-Token 需要 `ai:claim` 与 `ai:submit` 两个 scope。
+Token 需要 `ai:claim` 与 `ai:submit` 两个 scope。以下 4 个工具是 `tools/list` 中的规范工具；旧名（`ai_get_mode`、`ai_list_jobs`、`ai_get_job_payload`、`ai_submit_result`、`ai_fail_job`、`ai_get_job_result`）仍可调用但不再展示。
 
-1. `ai_get_mode` — 确认是 `external`；`internal` 时不会产生作业。
-2. `ai_list_jobs` — 查看 `external.*` 的 pending/running 作业（camelCase 字段）。
+1. `ai_jobs_inspect({view:'mode'})` — 确认是 `external`；`internal` 时不会产生作业。
+2. `ai_jobs_inspect({view:'list'})` — 查看 `external.*` 的 pending/running 作业（camelCase 字段）。
 3. `ai_claim_job` — 领取一个（服务端 `FOR UPDATE SKIP LOCKED`，租约 10 分钟）；返回 `job: null` 表示暂无作业。
-4. `ai_get_job_payload({jobId})` — 返回 `prompt.system` / `prompt.user`（笔记标题+正文）、`outputSchema`、`promptVersion`、`sourceVersion`。页面版本变化时返回 `EXTERNAL_JOB_ERROR`（409 语义），放弃该作业。
+4. `ai_jobs_inspect({view:'payload', jobId})` — 返回 `prompt.system` / `prompt.user`（笔记标题+正文）、`outputSchema`、`promptVersion`、`sourceVersion`。页面版本变化时返回 `EXTERNAL_JOB_ERROR`（409 语义），放弃该作业。
 5. 用**你自己的模型**按 prompt 生成结构化结果。
-6. `ai_submit_result({jobId, result})` — `result` 形如：
+6. `ai_submit_job({jobId, outcome:'succeeded', result})` — `result` 形如：
 
 ```json
 {
@@ -41,8 +41,8 @@ Token 需要 `ai:claim` 与 `ai:submit` 两个 scope。
 
 限制：`topics` ≤ 50（必填，每项 `title` 必填）、`claims` ≤ 100、`tags` ≤ 30。服务端用 Zod 严格校验，失败返回 `VALIDATION_ERROR`，作业状态不变，可修正后重提。
 
-7. 失败时 `ai_fail_job({jobId, reason})` 把作业放回 pending。
-8. `ai_get_job_result({jobId})` 可查最近一次提交；`ai_reindex({workspaceId?, limit?})` 为尚无成功结果的笔记补排队。
+7. 失败时 `ai_submit_job({jobId, outcome:'failed', reason})` 把作业放回 pending。
+8. `ai_jobs_inspect({view:'result', jobId})` 可查最近一次提交；`ai_reindex({workspaceId?, limit?})` 为尚无成功结果的笔记补排队。
 
 每个 `(jobId, sourceVersion)` 只保留最后一次结果；作业成功后不可重复提交（409）。
 

@@ -9,12 +9,13 @@ import { db } from '../db/client';
 import {
   tasks, projects, spaces, spaceMembers
 } from '@zhipane/db';
-import { createAiProviderForContext, isAiDisabledError } from '../services/ai.service';
+import { createAiProviderForContext, isAiDisabledError, resolveWorkspaceRuntimeConfig } from '../services/ai.service';
 import {
   taskCreateSchema, taskPatchSchema, createTask, patchTask, deleteTask, listTasks,
-  TASK_SCALARS, TASK_DATES
+  countTasks, normalizeTaskPage, TASK_SCALARS, TASK_DATES
 } from '../services/task-write.service';
-import { canManageWorkspace, canViewWorkspace } from '../services/permission.service';
+import { canManageWorkspace, canViewSpace, canViewWorkspace } from '../services/permission.service';
+import { getSpaceById } from '../repositories/page.repository';
 import { getProjectContext } from '../services/project-context.service';
 import {
   listLinksByTask, linkTaskPage, unlinkTaskPage, syncTaskPageIdLink, TaskLinkError
@@ -163,7 +164,7 @@ taskRoutes.post('/projects/:id/bind-space', zValidator('json', z.object({
 taskRoutes.get('/projects/:id/context', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
-  const context = await getProjectContext(workspaceId, c.req.param('id'));
+  const context = await getProjectContext(user.id, workspaceId, c.req.param('id'));
   if (!context) return c.json({ error: 'project not found' }, 404);
   return c.json(context);
 });
@@ -172,11 +173,21 @@ taskRoutes.delete('/projects/:id', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
-  const [row] = await db.update(projects)
-    .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
-    .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)))
-    .returning({ id: projects.id });
-  if (!row) return c.json({ error: 'project not found' }, 404);
+  const deleted = await db.transaction(async (tx) => {
+    const rows = await tx.update(projects)
+      .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
+      .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)))
+      .returning({ id: projects.id });
+    if (rows[0]) {
+      // Match the UI wording: related tasks become uncategorised instead of
+      // pointing at a soft-deleted project.
+      await tx.update(tasks)
+        .set({ projectId: null, updatedAt: sql`now()` })
+        .where(and(eq(tasks.projectId, id), eq(tasks.workspaceId, workspaceId)));
+    }
+    return rows;
+  });
+  if (!deleted[0]) return c.json({ error: 'project not found' }, 404);
   return c.json({ ok: true });
 });
 
@@ -223,17 +234,27 @@ const taskInput = taskCreateSchema.omit({ workspaceId: true });
 taskRoutes.get('/', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
-  const rawLimit = c.req.query('limit');
-  const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
-  const rows = await listTasks({ userId: user.id, workspaceId }, {
+  const num = (key: string) => {
+    const raw = c.req.query(key);
+    if (raw === undefined) return undefined;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  const filter = {
     status: c.req.query('status'),
     projectId: c.req.query('projectId'),
     // Calendar / gantt fetch a window of scheduled work via ?from=&to=.
     from: c.req.query('from'),
     to: c.req.query('to'),
-    limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined
-  });
-  return c.json({ tasks: rows });
+    limit: num('limit'),
+    offset: num('offset')
+  };
+  const { limit, offset } = normalizeTaskPage(filter);
+  const [rows, total] = await Promise.all([
+    listTasks({ userId: user.id, workspaceId }, filter),
+    countTasks({ userId: user.id, workspaceId }, filter)
+  ]);
+  return c.json({ tasks: rows, total, hasMore: offset + rows.length < total, offset, limit });
 });
 
 taskRoutes.post('/', zValidator('json', taskInput), async (c) => {
@@ -336,18 +357,52 @@ function parseJsonReply<T>(raw: string): T | null {
   }
 }
 
+/** Resolve the real source Space of a task-AI request before provider creation. */
+async function resolveTaskAiSpace(
+  userId: string, workspaceId: string, taskId?: string, spaceId?: string
+): Promise<{ spaceId?: string; denied: boolean }> {
+  let resolved = spaceId;
+  if (taskId) {
+    const [task] = await db.select({ spaceId: tasks.spaceId }).from(tasks).where(and(
+      eq(tasks.id, taskId), eq(tasks.workspaceId, workspaceId), isNull(tasks.deletedAt)
+    )).limit(1);
+    if (!task) return { denied: true };
+    resolved = task.spaceId ?? resolved;
+  }
+  if (resolved) {
+    const space = await getSpaceById(resolved);
+    if (!space || space.workspaceId !== workspaceId || !(await canViewSpace(userId, resolved))) {
+      return { denied: true };
+    }
+  }
+  return { spaceId: resolved ?? undefined, denied: false };
+}
+
+async function spaceAiPolicy(workspaceId: string, spaceId: string | undefined, userId: string) {
+  if (!spaceId) return 'cloud_allowed' as const;
+  const config = await resolveWorkspaceRuntimeConfig({ workspaceId, spaceId, userId });
+  return config.policy;
+}
+
 /** Break a goal into concrete, actionable subtasks. */
 taskRoutes.post('/ai/breakdown', zValidator('json', z.object({
   title: z.string().min(1).max(500),
   notes: z.string().max(5000).optional(),
-  count: z.number().int().min(2).max(10).default(5)
+  count: z.number().int().min(2).max(10).default(5),
+  taskId: z.string().uuid().optional(),
+  spaceId: z.string().uuid().optional()
 })), async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
-  const { title, notes, count } = c.req.valid('json');
+  const { title, notes, count, taskId, spaceId } = c.req.valid('json');
+  const source = await resolveTaskAiSpace(user.id, workspaceId, taskId, spaceId);
+  if (source.denied) return c.json({ error: 'Forbidden' }, 403);
+  if (await spaceAiPolicy(workspaceId, source.spaceId, user.id) === 'disabled') {
+    return c.json({ error: '当前空间已禁用 AI' }, 403);
+  }
 
   try {
-    const ai = await createAiProviderForContext({ workspaceId, userId: user.id });
+    const ai = await createAiProviderForContext({ workspaceId, spaceId: source.spaceId, userId: user.id });
     const reply = await ai.generateText([
       {
         role: 'system',
@@ -397,7 +452,8 @@ taskRoutes.post('/ai/prioritize', zValidator('json', z.object({
       status: tasks.status,
       priority: tasks.priority,
       dueDate: tasks.dueDate,
-      estimatedDuration: tasks.estimatedDuration
+      estimatedDuration: tasks.estimatedDuration,
+      spaceId: tasks.spaceId
     })
     .from(tasks)
     .where(and(...conditions))
@@ -405,8 +461,19 @@ taskRoutes.post('/ai/prioritize', zValidator('json', z.object({
 
   if (rows.length === 0) return c.json({ ranking: [] });
 
+  // Never send tasks from a disabled Space to any model. If a source Space is
+  // local_only, use that strict context for the whole batch so no cloud call
+  // can see other tasks' content.
+  const policies = new Map<string | null, string>();
+  for (const spaceId of new Set(rows.map((r) => r.spaceId))) {
+    policies.set(spaceId, await spaceAiPolicy(workspaceId, spaceId ?? undefined, user.id));
+  }
+  const allowed = rows.filter((r) => policies.get(r.spaceId) !== 'disabled');
+  if (allowed.length === 0) return c.json({ ranking: [] });
+  const strictSpace = allowed.find((r) => policies.get(r.spaceId) === 'local_only')?.spaceId ?? undefined;
+
   try {
-    const ai = await createAiProviderForContext({ workspaceId, userId: user.id });
+    const ai = await createAiProviderForContext({ workspaceId, spaceId: strictSpace, userId: user.id });
     const reply = await ai.generateText([
       {
         role: 'system',
@@ -416,7 +483,7 @@ taskRoutes.post('/ai/prioritize', zValidator('json', z.object({
       },
       {
         role: 'user',
-        content: `今天是 ${new Date().toISOString().slice(0, 10)}。请对以下任务排序：\n${JSON.stringify(rows)}`
+        content: `今天是 ${new Date().toISOString().slice(0, 10)}。请对以下任务排序：\n${JSON.stringify(allowed)}`
       }
     ]);
 
@@ -425,7 +492,7 @@ taskRoutes.post('/ai/prioritize', zValidator('json', z.object({
       return c.json({ error: 'AI 返回格式无法解析', raw: reply.slice(0, 500) }, 502);
     }
     // Only echo back ids that actually belong to this workspace.
-    const known = new Set(rows.map((r) => r.id));
+    const known = new Set(allowed.map((r) => r.id));
     const ranking = parsed
       .filter((r) => r && known.has(r.id))
       .map((r) => ({ id: r.id, reason: typeof r.reason === 'string' ? r.reason : '' }));

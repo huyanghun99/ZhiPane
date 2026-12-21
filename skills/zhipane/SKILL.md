@@ -16,7 +16,7 @@ author: ZhiPane
 知识库 workspace → 任务 task / 项目 project → 日程 CalDAV
 ```
 
-先 `kb_list_workspaces` / `kb_list_spaces` 确认范围，再操作具体对象。
+先 `kb_browse(target:'workspaces')` / `kb_browse(target:'spaces')` 确认范围，再操作具体对象。
 
 ## 执行流程
 
@@ -26,25 +26,26 @@ author: ZhiPane
 4. **破坏性操作**：删除、批量移动、归档空间前，先列出将被影响的对象并让用户确认。
 5. **写操作带 `idempotencyKey`**：网络重试时用同一个 key，避免重复创建。
 
-## 可用工具（摘要，详见 references/tools.md）
+## 可用工具（`tools/list` 暴露的 27 个规范工具，详见 references/tools.md）
 
-### 知识库（kb:read / kb:write）
-- 读：`kb_list_workspaces`、`kb_list_spaces`、`kb_get_tree`、`kb_get_page`、`kb_search_pages`（子串匹配）、`kb_search_fulltext`（全文）、`kb_search_semantic`（语义）、`kb_search_hybrid`（混合）、`kb_rag_ask`（带引用问答）
-- 写：`kb_create_page`、`kb_update_page`、`kb_delete_page`、`kb_archive_page`、`kb_unarchive_page`、`kb_move_page`、`kb_create_space`、`kb_rename_space`、`kb_archive_space`、`kb_restore_revision`（版本回滚）。导入 Markdown 时用 `markdown` 参数，表格用 `table` 块，不要手写 ProseMirror 表格 JSON。
-- 历史：`kb_list_revisions`；批量写入前可用任意工具加 `dryRun:true` 只校验不落库
-- 富媒体：`kb_upload_asset`（上传图片/PDF/音视频）、`kb_insert_blocks`（插入图片、Excalidraw 白板、draw.io 流程图、Mermaid、网页嵌入、公式、媒体块）；`kb_create_page` 也支持 `blocks`。详见 `references/tools.md`「富媒体块」。
+### 知识库 · 10 个（kb:read / kb:write）
+- 读：`kb_browse`（`target='workspaces'|'spaces'|'tree'`）、`kb_get_page`（`view='detail'|'revisions'`）、`kb_search`（`mode='hybrid'|'fulltext'|'semantic'|'substring'`）、`kb_rag_ask`（带引用问答）
+- 写：`kb_create_page`、`kb_update_page`、`kb_insert_blocks`、`kb_upload_asset`、`kb_manage_page`（`action='move'|'archive'|'unarchive'|'delete'|'restore_revision'`）、`kb_manage_space`（`action='create'|'rename'|'archive'`）。导入 Markdown 用 `markdown` 参数，表格用 `table` 块，不要手写 ProseMirror 表格 JSON。
+- 批量写入前可用任意工具加 `dryRun:true` 只校验不落库；历史版本通过 `kb_get_page(view:'revisions')` 读取。
+- 富媒体：`kb_upload_asset`（图片/PDF/音视频）、`kb_insert_blocks`（Excalidraw、draw.io、Mermaid、网页嵌入、公式、媒体块）；`kb_create_page` 也支持 `blocks`。详见 `references/tools.md`「富媒体块」。
 
-### 任务（tasks:read / tasks:write）
-- 读：`tasks_list`、`tasks_get`、`tasks_list_projects`、`tasks_calendar`
-- 写：`tasks_create`、`tasks_update`、`tasks_move`、`tasks_delete`、`tasks_complete`（与 REST 共用 service，支持 priority / isAllDay / recurrence* / tags / dependencies 等全字段，返回 camelCase 完整实体；状态枚举与默认值见 `references/tools.md`）
+### 任务 · 8 个（tasks:read / tasks:write）
+- 读：`tasks_list`（`view='list'|'calendar'`）、`tasks_get`（`includeContext=true` 可读关联笔记）、`projects_get`、`calendar_get_feed_url`
+- 写：`tasks_create`、`tasks_update`（移动/改期也用它）、`tasks_manage`（`action='complete'|'delete'|'link_page'|'unlink_page'`）、`tasks_submit_output`（与 REST 共用 service，支持 priority / isAllDay / recurrence* / tags / dependencies；状态枚举见 `references/tools.md`）
 
-### 日历（calendar:read / calendar:write）
-- `calendar_get_feed_url` 返回 CalDAV 与 `.ics` 订阅地址。
-- 详见 `references/calendar.md`。
-
-### 外部 AI 作业（ai:claim / ai:submit）
+### 外部 AI 作业 · 4 个（ai:claim / ai:submit）
 - 仅当全局设置把「AI 整理执行方式」设为 **WorkBuddy / 桌面智能体** 时才会产生作业。
-- 全部走 MCP 工具：`ai_get_mode` → `ai_list_jobs` → `ai_claim_job` → `ai_get_job_payload` → `ai_submit_result`（失败用 `ai_fail_job`，补排队用 `ai_reindex`）。REST 有等价端点，两者共用同一 service。详见 `references/ai-pipeline.md`。
+- `ai_jobs_inspect`（`view='mode'|'list'|'payload'|'result'`）→ `ai_claim_job` → `ai_submit_job`（`outcome='succeeded'|'failed'`）→ `ai_reindex`。REST 有等价端点，两者共用同一 service。详见 `references/ai-pipeline.md`。
+
+### Wiki 外脑 · 5 个（kb:read / kb:write / ai:submit）
+- `wiki_search_topics`、`wiki_read`（`target='topic'|'evidence'`）、`wiki_status`（`view='job'|'lint'`）、`wiki_ingest`、`wiki_writeback`。
+
+旧工具名（如 `kb_list_spaces`、`tasks_move`、`ai_submit_result`）由服务端透明翻译到上述规范工具，不出现在 `tools/list` 中。
 - 你只负责**文本推理与结构化 JSON 输出**（笔记摘要 + LLM Wiki 主题候选），不要生成 embedding 向量。服务端会把摘要写入 `page_ai_profiles`、把主题写成 `topic_candidates` + 待审建议；`external` 模式不会用 mock/启发式结果覆盖你的输出。详见 `references/ai-pipeline.md`。
 
 ## 输出格式

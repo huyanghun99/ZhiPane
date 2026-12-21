@@ -4,10 +4,10 @@ import { db } from '../../db/client';
 import { writeBackAnswer, lintWiki } from '../../services/wiki-curation.service';
 import { enqueueJob } from '../../services/job-runner';
 import { pageProcessDedupeKey } from '../../services/wiki-idempotency';
-import { canViewSpace, canEditSpace, canEditPage } from '../../services/permission.service';
+import { canViewSpace, canEditSpace, canEditPage, getReadableSpaceIds } from '../../services/permission.service';
 import {
   obj, str, num, idem, S, type ToolDef, rows, user,
-  assertWorkspace, scopeOf, searchWorkspace,
+  assertWorkspace, workspaceOfSpace, scopeOf, searchWorkspace,
   delegate,
 } from './_shared';
 
@@ -54,6 +54,8 @@ export const wikiTools: ToolDef[] = [
     run: async (c, a) => {
       scopeOf(c, 'ai:submit');
       const v = schemas.wiki_writeback.parse(a);
+      const spaceWorkspace = await workspaceOfSpace(c, v.spaceId);
+      if (spaceWorkspace !== v.workspaceId) throw new Error('Forbidden');
       if (!(await canEditSpace(user(c).id, v.spaceId))) throw new Error('Forbidden');
       const r = await writeBackAnswer({
         workspaceId: v.workspaceId, spaceId: v.spaceId, title: v.title, content: v.content,
@@ -69,6 +71,7 @@ export const wikiTools: ToolDef[] = [
     run: async (c, a) => {
       scopeOf(c, 'kb:read');
       const v = schemas.wiki_lint.parse(a);
+      await workspaceOfSpace(c, v.spaceId);
       if (!(await canViewSpace(user(c).id, v.spaceId))) throw new Error('Forbidden');
       return await lintWiki(v.spaceId);
     }
@@ -92,6 +95,12 @@ export const wikiTools: ToolDef[] = [
       const limit = v.limit ?? 5;
       const offset = Math.max(0, Number(v.cursor ?? '0') || 0);
       const q = `%${v.query}%`;
+      const readable = v.spaceId ? [] : await getReadableSpaceIds(user(c).id, workspaceId);
+      const spaceFilter = v.spaceId
+        ? sql`AND wt.space_id = ${v.spaceId}::uuid`
+        : readable.length
+          ? sql`AND wt.space_id = ANY(ARRAY[${sql.join(readable.map((id) => sql`${id}::uuid`), sql`, `)}])`
+          : sql`AND 1 = 0`;
       const found = await rows<any>(sql`
         SELECT wt.id, wt.title, wt.ai_summary, wt.aliases, wt.synthesis_version, wt.updated_at,
           EXISTS (SELECT 1 FROM llm_suggestions ls
@@ -99,7 +108,7 @@ export const wikiTools: ToolDef[] = [
                     AND ls.type LIKE '%conflict%') AS has_unresolved_conflict
         FROM wiki_topics wt
         WHERE wt.workspace_id = ${workspaceId}::uuid
-          ${v.spaceId ? sql`AND wt.space_id = ${v.spaceId}::uuid` : sql``}
+          ${spaceFilter}
           AND wt.lifecycle_status = 'active' AND wt.deleted_at IS NULL
           AND (wt.title ILIKE ${q} OR wt.ai_summary ILIKE ${q}
                OR wt.text_content ILIKE ${q}

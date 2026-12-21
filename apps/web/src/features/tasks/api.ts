@@ -124,15 +124,32 @@ export interface TaskQuery {
   /** ISO datetime; returns tasks overlapping [from, to] for calendar/gantt. */
   from?: string;
   to?: string;
+  /** Offset pagination; the server also returns total / hasMore. */
+  offset?: number;
+  limit?: number;
 }
 
-export function listTasks(workspaceId: string, q: TaskQuery = {}): Promise<{ tasks: Task[] }> {
+export interface TaskListResponse {
+  tasks: Task[];
+  total: number;
+  hasMore: boolean;
+  offset: number;
+  limit: number;
+}
+
+export function listTasks(workspaceId: string, q: TaskQuery = {}): Promise<TaskListResponse> {
   const p = wsParams(workspaceId);
   if (q.status) p.set('status', q.status);
   if (q.projectId) p.set('projectId', q.projectId);
   if (q.from) p.set('from', q.from);
   if (q.to) p.set('to', q.to);
+  if (q.offset !== undefined) p.set('offset', String(q.offset));
+  if (q.limit !== undefined) p.set('limit', String(q.limit));
   return api(`/api/tasks?${p}`);
+}
+/** Direct deep-link lookup: a task may exist but fall outside the loaded page. */
+export function getTask(workspaceId: string, id: string): Promise<{ task: Task }> {
+  return api(`/api/tasks/${id}?${wsParams(workspaceId)}`);
 }
 export function createTask(workspaceId: string, input: Partial<Task>): Promise<{ task: Task }> {
   return post('/api/tasks', wsBody(workspaceId, input));

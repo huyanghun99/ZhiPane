@@ -108,6 +108,7 @@ export const kbTools: ToolDef[] = [
       scopeOf(c, 'kb:read');
       const { pageId, includeMarkdown } = schemas.kb_get_page.parse(a);
       await workspaceOfPage(c, pageId);
+      if (!(await canViewPage(user(c).id, pageId))) throw new Error('Forbidden');
       const page = await getPageDetail(pageId);
       if (!page) throw new Error('Page not found');
       return {

@@ -1,11 +1,22 @@
+import type { AiTransformErrorCode } from '@zhipane/shared';
 import { env } from '../../env';
 import { TransformBudget } from '../../utils/ai-token';
 
-class Semaphore {
+/** Shared by the executor and the budget so both throw the same typed error. */
+export class ExecutorError extends Error {
+  constructor(public readonly code: AiTransformErrorCode, message: string, public readonly stage: string, public readonly retryable = false) {
+    super(message);
+    this.name = 'ExecutorError';
+  }
+}
+
+export class Semaphore {
   private active = 0;
   private readonly waiters: Array<() => void> = [];
 
   constructor(private readonly max: number) {}
+
+  get idle(): boolean { return this.active === 0 && this.waiters.length === 0; }
 
   async acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) throw new Error('CANCELLED');
@@ -19,6 +30,13 @@ class Semaphore {
         };
         const waitNext = () => {
           signal?.removeEventListener('abort', onAbort);
+          if (signal?.aborted) {
+            // Hand the freed slot to the next waiter before propagating the
+            // cancellation, otherwise the queue stalls with a free slot.
+            this.waiters.shift()?.();
+            reject(new Error('CANCELLED'));
+            return;
+          }
           resolve();
         };
         this.waiters.push(waitNext);
@@ -43,19 +61,37 @@ export class TransformLimiter {
   private readonly users = new Map<string, Semaphore>();
 
   async acquire(userId: string, signal?: AbortSignal): Promise<() => void> {
-    const releaseGlobal = await this.global.acquire(signal);
+    // Per-user first: a single busy user must never occupy every global slot
+    // and starve everyone else while waiting for their own turn.
     let user = this.users.get(userId);
     if (!user) {
       user = new Semaphore(env.AI_TRANSFORM_CONCURRENCY_PER_USER);
       this.users.set(userId, user);
     }
+    let releaseUser: (() => void) | undefined;
     try {
-      const releaseUser = await user.acquire(signal);
-      return () => { releaseUser(); releaseGlobal(); };
+      releaseUser = await user.acquire(signal);
     } catch (err) {
-      releaseGlobal();
+      this.cleanup(userId, user);
       throw err;
     }
+    let releaseGlobal: (() => void) | undefined;
+    try {
+      releaseGlobal = await this.global.acquire(signal);
+    } catch (err) {
+      releaseUser();
+      this.cleanup(userId, user);
+      throw err;
+    }
+    return () => {
+      releaseUser();
+      releaseGlobal();
+      this.cleanup(userId, user);
+    };
+  }
+
+  private cleanup(userId: string, semaphore: Semaphore): void {
+    if (this.users.get(userId) === semaphore && semaphore.idle) this.users.delete(userId);
   }
 }
 
@@ -69,17 +105,24 @@ export class CallBudget {
     this.deadline = startedAt + plan.totalTimeoutMs;
   }
 
-  assertCanCall(estimatedInputTokens: number): void {
-    if (Date.now() >= this.deadline) throw new Error('AI 处理超时，请缩小范围后重试。');
-    if (this.calls >= this.plan.maxCalls) throw new Error('本次操作模型调用次数超出上限，请选择章节或缩小范围。');
-    if (this.inputTokens + estimatedInputTokens > this.plan.maxTotalInputTokens) {
-      throw new Error('本次操作输入 token 超出上限，请选择章节或缩小范围。');
+  /** Atomically reserve one call; concurrent workers cannot over-commit. */
+  reserve(estimatedInputTokens: number): void {
+    if (Date.now() >= this.deadline) {
+      throw new ExecutorError('TIMEOUT', 'AI 处理超时，请缩小范围后重试。', 'budget');
     }
-  }
-
-  record(estimatedInputTokens: number): void {
+    if (this.calls >= this.plan.maxCalls) {
+      throw new ExecutorError('INPUT_TOO_LARGE', '本次操作模型调用次数超出上限，请选择章节或缩小范围。', 'budget');
+    }
+    if (this.inputTokens + estimatedInputTokens > this.plan.maxTotalInputTokens) {
+      throw new ExecutorError('INPUT_TOO_LARGE', '本次操作输入 token 超出上限，请选择章节或缩小范围。', 'budget');
+    }
     this.calls++;
     this.inputTokens += estimatedInputTokens;
+  }
+
+  refund(estimatedInputTokens: number): void {
+    this.calls = Math.max(0, this.calls - 1);
+    this.inputTokens = Math.max(0, this.inputTokens - estimatedInputTokens);
   }
 }
 

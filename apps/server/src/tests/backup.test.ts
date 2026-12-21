@@ -118,7 +118,7 @@ describe('T1-4 backup storage key and restore workspace binding', () => {
       headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify({ backupId: backup.id })
     });
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(400);
     const same = await app.request('/api/backups/restore?workspaceId=' + wsA.id, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', cookie },

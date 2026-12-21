@@ -1,10 +1,12 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pages, projects, spaces, taskPageLinks, tasks } from '@zhipane/db';
 import { getPageTree } from './page.service';
+import { canViewSpace, getReadableSpaceIds } from './permission.service';
 
-/** Aggregate a project with its linked knowledge space, tasks and outputs. */
-export async function getProjectContext(workspaceId: string, projectId: string) {
+/** Aggregate a project with only the spaces and outputs the caller can read. */
+export async function getProjectContext(userId: string, workspaceId: string, projectId: string) {
+  const readableSpaceIds = await getReadableSpaceIds(userId, workspaceId);
   const [project] = await db.select().from(projects).where(and(
     eq(projects.id, projectId),
     eq(projects.workspaceId, workspaceId),
@@ -21,7 +23,7 @@ export async function getProjectContext(workspaceId: string, projectId: string) 
       isNull(spaces.deletedAt)
     )).limit(1);
     space = row ?? null;
-    if (space) pageTree = await getPageTree(space.id);
+    if (space && await canViewSpace(userId, space.id)) pageTree = await getPageTree(space.id);
   }
 
   const projectTasks = await db.select().from(tasks).where(and(
@@ -48,7 +50,10 @@ export async function getProjectContext(workspaceId: string, projectId: string) 
       eq(tasks.projectId, projectId),
       isNull(tasks.deletedAt),
       isNull(pages.deletedAt),
-      sql`${pages.status} <> 'deleted'`
+      sql`${pages.status} <> 'deleted'`,
+      readableSpaceIds.length
+        ? inArray(pages.spaceId, readableSpaceIds)
+        : sql`false`
     ))
     .orderBy(sql`${pages.updatedAt} DESC`);
 

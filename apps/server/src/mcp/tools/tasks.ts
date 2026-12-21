@@ -28,7 +28,6 @@ export const taskSchemas = {
   tasks_calendar: z.object({ from: z.string(), to: z.string(), workspaceId: S.id.optional() }),
   tasks_create: taskCreateSchema.extend({ idempotencyKey: S.idempotency }),
   tasks_update: taskPatchSchema.omit({ workspaceId: true }).extend({ id: S.id, idempotencyKey: S.idempotency }),
-  tasks_move: taskPatchSchema.omit({ workspaceId: true }).extend({ id: S.id, idempotencyKey: S.idempotency }),
   tasks_delete: z.object({ id: S.id, idempotencyKey: S.idempotency }),
   tasks_complete: z.object({ id: S.id, idempotencyKey: S.idempotency }),
   tasks_get_context: z.object({ taskId: S.id }),
@@ -153,30 +152,7 @@ export const taskTools: ToolDef[] = [
       scopeOf(c, 'tasks:write');
       const v = schemas.tasks_update.parse(a);
       const ws = await taskGuard(c, v.id);
-      // Fix: tasks_move validated projectId but tasks_update did not; after
-      // merging them into one update tool, validate uniformly here.
-      if (v.projectId) {
-        const p = await rows(sql`SELECT id FROM projects WHERE id=${v.projectId}::uuid AND workspace_id=${ws}::uuid LIMIT 1`);
-        if (!p[0]) throw new Error('projectId does not belong to this workspace');
-      }
-      const task = await patchTask(v.id, { userId: user(c).id, workspaceId: ws }, v);
-      if (!task) throw new Error('Task not found');
-      return { task };
-    }
-  },
-  {
-    name: 'tasks_move', description: '移动任务：改状态/项目/时间/排序（tasks_update 的语义别名）', scope: 'tasks:write',
-    inputSchema: obj({
-      id: str('task uuid'),
-      status: { type: 'string', enum: [...TASK_STATUSES] },
-      projectId: str('项目 uuid 或 null'),
-      startDate: str('ISO 8601'), endDate: str('ISO 8601'),
-      position: num('排序'), ...idem
-    }, ['id']),
-    run: async (c, a) => {
-      scopeOf(c, 'tasks:write');
-      const v = schemas.tasks_move.parse(a);
-      const ws = await taskGuard(c, v.id);
+      // Validate projectId uniformly now that move/update are one tool.
       if (v.projectId) {
         const p = await rows(sql`SELECT id FROM projects WHERE id=${v.projectId}::uuid AND workspace_id=${ws}::uuid LIMIT 1`);
         if (!p[0]) throw new Error('projectId does not belong to this workspace');
@@ -387,7 +363,7 @@ export const taskTools: ToolDef[] = [
       );
       if (!found[0]) throw new Error('Project not found');
       await assertWorkspace(c, found[0].workspace_id);
-      const context = await getProjectContext(found[0].workspace_id, projectId);
+      const context = await getProjectContext(user(c).id, found[0].workspace_id, projectId);
       return { context };
     }
   },

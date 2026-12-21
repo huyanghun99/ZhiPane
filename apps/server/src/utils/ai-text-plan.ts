@@ -76,13 +76,15 @@ function plainHtmlText(html: string): string {
     .trim();
 }
 
+const MAX_DOCUMENT_DEPTH = 64;
+
 /** Convert ProseMirror JSON to flat blocks without duplicating container text. */
 function documentBlocks(contentJson: unknown): RawBlock[] {
   const blocks: RawBlock[] = [];
   let path: string[] = [];
 
-  function walk(nodes: unknown): void {
-    if (!Array.isArray(nodes)) return;
+  function walk(nodes: unknown, depth: number): void {
+    if (!Array.isArray(nodes) || depth > MAX_DOCUMENT_DEPTH) return;
     for (const node of nodes as any[]) {
       if (!node || typeof node !== 'object') continue;
       if (node.type === 'heading') {
@@ -94,36 +96,37 @@ function documentBlocks(contentJson: unknown): RawBlock[] {
       }
       const text = blockOwnText(node);
       if (text) blocks.push({ type: node.type || 'paragraph', text, headingPath: [...path] });
-      if (Array.isArray(node.content) && !LEAF_BLOCKS.has(node.type)) walk(node.content);
+      if (Array.isArray(node.content) && !LEAF_BLOCKS.has(node.type)) walk(node.content, depth + 1);
     }
   }
 
   const root = contentJson as any;
-  if (root?.type === 'doc' && Array.isArray(root.content)) walk(root.content);
-  else walk(contentJson);
+  if (root?.type === 'doc' && Array.isArray(root.content)) walk(root.content, 0);
+  else walk(contentJson, 0);
   return blocks;
 }
 
+/** Preserve `\n\n` paragraph structure for large plain-text selections. */
 function plainBlocks(text: string): RawBlock[] {
   const blocks: RawBlock[] = [];
   const path: string[] = [];
-  for (const raw of String(text || '').split(/\n{2,}|\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+  for (const raw of String(text || '').split(/\n{2,}/)) {
+    const lines = raw.split('\n').map((line) => line.trim()).filter(Boolean);
+    if (!lines.length) continue;
+    const heading = lines.length === 1 ? /^(#{1,6})\s+(.+)$/.exec(lines[0]) : null;
     if (heading) {
       const level = heading[1].length;
       path.splice(level - 1, path.length - level + 1, heading[2].trim());
       blocks.push({ type: 'heading', text: heading[2].trim(), headingPath: [...path] });
     } else {
-      blocks.push({ type: 'paragraph', text: line, headingPath: [...path] });
+      blocks.push({ type: 'paragraph', text: lines.join('\n'), headingPath: [...path] });
     }
   }
   return blocks;
 }
 
-/** Global sentence boundaries: CJK + ASCII punctuation followed by space/end. */
-const SENTENCE_BOUNDARY = /[。！？；!?;](?=\s|$)|[.](?=\s|$)/g;
+/** CJK end-of-sentence punctuation always breaks; ASCII punctuation needs a boundary. */
+const SENTENCE_BOUNDARY = /[。！？；]|[!?;.](?=\s|$)/g;
 
 function splitOversized(text: string, maxTokens: number): string[] {
   if (estimateTokens(text) <= maxTokens) return [text];
@@ -168,10 +171,13 @@ export function buildTextPlan(input: {
   textContent?: string;
   maxPieceTokens: number;
 }): TextPlan {
-  const raw = input.contentJson
-    ? documentBlocks(input.contentJson)
-    : plainBlocks(input.textContent ?? '');
   const title = String(input.title ?? '').trim();
+  // The note title is part of full-text input, not just a hash hint.
+  const raw: RawBlock[] = title
+    ? [{ type: 'title', text: title, headingPath: [title] }, ...(input.contentJson
+      ? documentBlocks(input.contentJson)
+      : plainBlocks(input.textContent ?? ''))]
+    : (input.contentJson ? documentBlocks(input.contentJson) : plainBlocks(input.textContent ?? ''));
   const pieces: TextPiece[] = [];
   let current = '';
   let currentHeading: string[] = [];
@@ -200,8 +206,9 @@ export function buildTextPlan(input: {
     currentType = block.type;
     const parts = splitOversized(text, input.maxPieceTokens);
     for (const part of parts) {
-      if (current && estimateTokens(current) + estimateTokens(part) + 1 > input.maxPieceTokens) flush();
-      current = current ? `${current}\n${part}` : part;
+      if (current && estimateTokens(current) + estimateTokens(part) + 2 > input.maxPieceTokens) flush();
+      // Keep paragraph boundaries distinct from intra-paragraph line breaks.
+      current = current ? `${current}\n\n${part}` : part;
     }
   }
   flush();

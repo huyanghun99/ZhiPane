@@ -46,7 +46,9 @@ export interface PlanInput {
 
 /** Slash commands are UI syntax and must never enter a continuation prompt. */
 function stripTrailingSlashCommand(text: string): string {
-  return text.replace(/(\/\S*)[ \t]*$/u, '').replace(/[ \t]+$/u, '');
+  return text
+    .replace(/\/(?:总结|续写|润色|翻译|解释|summarize|continue|polish|translate|explain)[ \t]*$/u, '')
+    .replace(/[ \t]+$/u, '');
 }
 
 function fingerprint(value: unknown): string {

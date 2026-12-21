@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { schemas, toolDescriptors } from '../mcp/tools';
+import { callTool, schemas, toolDescriptors, type McpContext } from '../mcp/tools';
+
+const U = '00000000-0000-0000-0000-000000000000';
+const fakeCtx = (scopes?: string[]) => ({
+  get: (key: string) => (key === 'agentScopes' ? scopes : undefined)
+}) as unknown as McpContext;
 
 describe('MCP wiki progressive tools', () => {
   it('registers the consolidated wiki capabilities', () => {
@@ -38,6 +43,22 @@ describe('MCP wiki progressive tools', () => {
       expect(LEGACY_ALIASES[name]).toBeDefined();
       expect(byName.has(LEGACY_ALIASES[name].tool)).toBe(true);
     }
+  });
+
+  it('keeps dryRun through legacy aliases and still enforces scope', async () => {
+    const deleted = await callTool(fakeCtx(), 'tasks_delete', { id: U, dryRun: true });
+    expect(deleted).toMatchObject({ dryRun: true, tool: 'tasks_delete' });
+    expect((deleted as { validated: { action: string; taskId: string } }).validated)
+      .toMatchObject({ action: 'delete', taskId: U });
+
+    const submitted = await callTool(fakeCtx(), 'ai_submit_result', {
+      jobId: U, result: { topics: [{ title: 'x' }] }, dryRun: true
+    });
+    expect(submitted).toMatchObject({ dryRun: true, tool: 'ai_submit_result' });
+
+    await expect(
+      callTool(fakeCtx(['kb:read']), 'tasks_delete', { id: U, dryRun: true })
+    ).rejects.toThrow('Token lacks scope tasks:write');
   });
 
   it('caps and pages topic search without returning the whole wiki', () => {

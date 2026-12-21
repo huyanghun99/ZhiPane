@@ -24,9 +24,14 @@ export interface SnapshotRecord extends SnapshotScope {
 
 const MAX_ATTR_CHARS = 4000;
 
+const MAX_DEPTH = 64;
+
 /** Keep text structure only: no attachment binaries, no Base64 image payloads. */
-function sanitizeContent(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sanitizeContent);
+function sanitizeContent(value: unknown, depth = 0): unknown {
+  if (depth > MAX_DEPTH) return null;
+  if (Array.isArray(value)) {
+    return depth >= MAX_DEPTH ? [] : value.map((child) => sanitizeContent(child, depth + 1));
+  }
   if (!value || typeof value !== 'object') return value;
   const node = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
@@ -42,7 +47,9 @@ function sanitizeContent(value: unknown): unknown {
     }
     out.attrs = clean;
   }
-  if (Array.isArray(node.content)) out.content = node.content.map(sanitizeContent);
+  if (Array.isArray(node.content)) {
+    out.content = depth >= MAX_DEPTH ? [] : node.content.map((child) => sanitizeContent(child, depth + 1));
+  }
   return out;
 }
 
@@ -89,14 +96,18 @@ export class AiSnapshotRepository {
     return record;
   }
 
-  /** Returns null for missing/expired snapshots; no scope leak on lookup. */
+  /**
+   * Missing/expired snapshots are discarded; a scope mismatch only denies the
+   * caller — it must never delete another user's still-valid snapshot.
+   */
   get(snapshotId: string, scope: SnapshotScope): SnapshotRecord | null {
     const record = this.store.get(snapshotId);
     if (!record) return null;
-    if (record.expiresAt <= Date.now() || !this.matches(record, scope)) {
+    if (record.expiresAt <= Date.now()) {
       this.delete(snapshotId);
       return null;
     }
+    if (!this.matches(record, scope)) return null;
     // Refresh LRU order.
     this.store.delete(snapshotId);
     this.store.set(snapshotId, record);

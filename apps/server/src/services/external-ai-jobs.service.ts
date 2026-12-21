@@ -137,6 +137,35 @@ function actorId(actor: AgentActor): string {
   return actor.tokenId ?? `user:${actor.userId}`;
 }
 
+/**
+ * An unbound token must never scan the whole jobs table: restrict it to the
+ * workspaces its user actually belongs to.
+ */
+async function actorWorkspaceIds(actor: AgentActor): Promise<string[]> {
+  if (actor.workspaceId) return [actor.workspaceId];
+  const found = await rows<{ workspace_id: string }>(sql`
+    SELECT wm.workspace_id::text FROM workspace_members wm
+    JOIN workspaces w ON w.id = wm.workspace_id
+    WHERE wm.user_id = ${actor.userId}::uuid AND w.deleted_at IS NULL
+  `);
+  return found.map((r) => r.workspace_id);
+}
+
+function inWorkspaces(ids: string[], alias?: string) {
+  if (!ids.length) return sql`AND 1 = 0`;
+  const list = sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `);
+  return alias
+    ? sql`AND ${sql.raw(alias)}.workspace_id = ANY(ARRAY[${list}])`
+    : sql`AND workspace_id = ANY(ARRAY[${list}])`;
+}
+
+async function assertJobWorkspace(actor: AgentActor, job: { workspace_id: string | null }) {
+  const allowed = await actorWorkspaceIds(actor);
+  if (!job.workspace_id || !allowed.includes(job.workspace_id)) {
+    throw new ExternalJobError('Forbidden', 403);
+  }
+}
+
 // ------------------------------------------------------------------ queries
 /**
  * Reap claims whose lease expired. `attempts`/`max_attempts` already exist on
@@ -145,6 +174,7 @@ function actorId(actor: AgentActor): string {
  * same row; a bound token only touches its own workspace.
  */
 async function reclaimExpiredExternalJobs(actor: AgentActor): Promise<void> {
+  const scope = inWorkspaces(await actorWorkspaceIds(actor));
   await db.execute(sql`
     WITH expired AS (
       SELECT id FROM jobs
@@ -152,7 +182,7 @@ async function reclaimExpiredExternalJobs(actor: AgentActor): Promise<void> {
         AND status = 'running'
         AND locked_at IS NOT NULL
         AND COALESCE(lease_expires_at, locked_at + interval '10 minutes') < now()
-        ${actor.workspaceId ? sql`AND workspace_id = ${actor.workspaceId}::uuid` : sql``}
+        ${scope}
       FOR UPDATE SKIP LOCKED
     )
     UPDATE jobs j SET
@@ -168,12 +198,13 @@ async function reclaimExpiredExternalJobs(actor: AgentActor): Promise<void> {
 
 export async function listExternalJobs(actor: AgentActor): Promise<ExternalJobDto[]> {
   await reclaimExpiredExternalJobs(actor);
+  const scope = inWorkspaces(await actorWorkspaceIds(actor));
   const found = await rows<JobRow>(sql`
     SELECT id, type, entity_id, workspace_id, space_id, payload, source_version,
            status, locked_by, locked_at, lease_expires_at, attempts
     FROM jobs
     WHERE type LIKE 'external.%' AND status IN ('pending','running')
-      ${actor.workspaceId ? sql`AND workspace_id = ${actor.workspaceId}::uuid` : sql``}
+      ${scope}
     ORDER BY priority DESC, run_after ASC LIMIT 50
   `);
   return found.map(toExternalJobDto);
@@ -181,6 +212,7 @@ export async function listExternalJobs(actor: AgentActor): Promise<ExternalJobDt
 
 export async function claimExternalJob(actor: AgentActor): Promise<ExternalJobDto | null> {
   await reclaimExpiredExternalJobs(actor);
+  const scope = inWorkspaces(await actorWorkspaceIds(actor));
   const claimed = await rows<JobRow>(sql`
     WITH candidate AS (
       SELECT id FROM jobs
@@ -189,7 +221,7 @@ export async function claimExternalJob(actor: AgentActor): Promise<ExternalJobDt
         AND run_after <= now()
         AND (locked_at IS NULL
              OR COALESCE(lease_expires_at, locked_at + interval '10 minutes') < now())
-        ${actor.workspaceId ? sql`AND workspace_id = ${actor.workspaceId}::uuid` : sql``}
+        ${scope}
       ORDER BY priority DESC, run_after ASC
       LIMIT 1 FOR UPDATE SKIP LOCKED
     )
@@ -215,9 +247,7 @@ export async function heartbeatExternalJob(actor: AgentActor, jobId: string) {
   const job = current[0];
   if (!job) throw new ExternalJobError('Job not found', 404);
   if (!job.type.startsWith('external.')) throw new ExternalJobError('Not an external AI job', 400);
-  if (actor.workspaceId && job.workspace_id !== actor.workspaceId) {
-    throw new ExternalJobError('Forbidden', 403);
-  }
+  await assertJobWorkspace(actor, job);
   if (job.status !== 'running' || !job.locked_by) {
     throw new ExternalJobError('Job is not claimed', 409);
   }
@@ -245,9 +275,7 @@ export async function getExternalJobPayload(actor: AgentActor, jobId: string) {
   `);
   const job = r[0];
   if (!job) throw new ExternalJobError('Job not found', 404);
-  if (actor.workspaceId && job.workspace_id !== actor.workspaceId) {
-    throw new ExternalJobError('Forbidden', 403);
-  }
+  await assertJobWorkspace(actor, job);
   const page = job.entity_id
     ? (await rows<{ title: string; text_content: string; content_version: number }>(sql`
         SELECT title, text_content, content_version FROM pages WHERE id=${job.entity_id}::uuid LIMIT 1
@@ -279,7 +307,12 @@ export async function getExternalJobPayload(actor: AgentActor, jobId: string) {
   };
 }
 
-export async function getExternalJobResult(jobId: string) {
+export async function getExternalJobResult(actor: AgentActor, jobId: string) {
+  const job = (await rows<{ workspace_id: string | null }>(sql`
+    SELECT workspace_id FROM jobs WHERE id=${jobId}::uuid LIMIT 1
+  `))[0];
+  if (!job) throw new ExternalJobError('Job not found', 404);
+  await assertJobWorkspace(actor, job);
   const r = await rows<{ result: unknown }>(sql`
     SELECT result FROM agent_job_results WHERE job_id=${jobId}::uuid ORDER BY created_at DESC LIMIT 1
   `);
@@ -287,7 +320,10 @@ export async function getExternalJobResult(jobId: string) {
 }
 
 export async function reindexExternalJobs(actor: AgentActor, workspaceId: string | undefined, limit: number, force = false) {
+  const allowed = await actorWorkspaceIds(actor);
+  if (workspaceId && !allowed.includes(workspaceId)) throw new ExternalJobError('Forbidden', 403);
   const bound = actor.workspaceId ?? workspaceId ?? null;
+  const scope = inWorkspaces(allowed, 'p');
   // `force` re-queues pages whose only result came from an older prompt
   // version, so a refined extraction spec (e.g. v2 topic granularity) can be
   // applied to an existing corpus. The partial unique index only covers
@@ -302,6 +338,7 @@ export async function reindexExternalJobs(actor: AgentActor, workspaceId: string
            p.content_version, 'external:wiki:' || p.id::text, '{}'::jsonb
     FROM pages p
     WHERE p.status='normal'
+      ${scope}
       ${bound ? sql`AND p.workspace_id = ${bound}::uuid` : sql``}
       AND NOT EXISTS (
         SELECT 1 FROM jobs j WHERE j.dedupe_key = 'external:wiki:' || p.id::text
@@ -507,7 +544,7 @@ export async function submitExternalResult(actor: AgentActor, jobId: string, bod
   if (!job) throw new ExternalJobError('Job not found', 404);
   if (!job.type.startsWith('external.')) throw new ExternalJobError('Not an external AI job', 400);
   if (job.status !== 'running' && job.status !== 'pending') throw new ExternalJobError('Job is not claimable', 409);
-  if (actor.workspaceId && job.workspace_id !== actor.workspaceId) throw new ExternalJobError('Forbidden', 403);
+  await assertJobWorkspace(actor, job);
   if (job.locked_by && job.locked_by !== actorId(actor)) {
     throw new ExternalJobError('Job is locked by another agent', 409);
   }
@@ -534,7 +571,7 @@ export async function failExternalJob(actor: AgentActor, jobId: string, reason: 
     SELECT workspace_id FROM jobs WHERE id=${jobId}::uuid LIMIT 1
   `))[0];
   if (!job) throw new ExternalJobError('Job not found', 404);
-  if (actor.workspaceId && job.workspace_id !== actor.workspaceId) throw new ExternalJobError('Forbidden', 403);
+  await assertJobWorkspace(actor, job);
   await db.execute(sql`
     UPDATE jobs SET status='pending', locked_by=NULL, locked_at=NULL, lease_expires_at=NULL,
       error_message=${reason}, updated_at=now() WHERE id=${jobId}::uuid

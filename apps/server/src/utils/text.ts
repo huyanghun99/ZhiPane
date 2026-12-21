@@ -353,8 +353,8 @@ export function documentBlocksToText(blocks: DocumentBlock[]): string {
   return parts.join('\n').trim();
 }
 
-/** Sentence boundary regex: CJK 。！？； and ASCII .!?; followed by space/end. */
-const SENTENCE_BOUNDARY = /([。！？；.!?;])(?=\s|$|\n)/;
+/** CJK end-of-sentence punctuation always breaks; ASCII punctuation needs a boundary. */
+const SENTENCE_BOUNDARY = /[。！？；]|[!?;.](?=\s|$)/g;
 
 /**
  * Split a too-long paragraph at sentence boundaries. Never cuts mid-sentence
@@ -370,7 +370,7 @@ function splitLongParagraph(text: string, maxSize: number): string[] {
     const window = remaining.slice(0, maxSize);
     const boundaryMatch = [...window.matchAll(SENTENCE_BOUNDARY)].pop();
     if (boundaryMatch && boundaryMatch.index !== undefined) {
-      const cut = boundaryMatch.index + boundaryMatch[1].length;
+      const cut = boundaryMatch.index + boundaryMatch[0].length;
       sentences.push(remaining.slice(0, cut).trim());
       remaining = remaining.slice(cut);
     } else {

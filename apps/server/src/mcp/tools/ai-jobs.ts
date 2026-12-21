@@ -61,7 +61,7 @@ export const aiTools: ToolDef[] = [
     run: async (c, a) => {
       scopeOf(c, 'ai:claim');
       const v = schemas.ai_get_job_result.parse(a);
-      return { result: await getExternalJobResult(v.jobId) };
+      return { result: await getExternalJobResult(aiActor(c), v.jobId) };
     }
   },
   {

@@ -296,7 +296,7 @@ export class MockAiProvider implements AiProvider {
       finished = true;
       options?.onFinish?.('stop');
     };
-    for (const part of text.match(/.{1,32}/g) ?? []) {
+    for (const part of text.match(/[\s\S]{1,32}/g) ?? []) {
       if (options?.signal?.aborted) { finish(); return; }
       yield part;
     }
@@ -367,22 +367,24 @@ async function fetchWithRetry(
     const combined = combineSignal(options.signal, options.timeoutMs);
     try {
       const res = await fetch(url, { ...init, signal: combined.signal });
-      if (options.signal?.aborted) throw new Error('AI call cancelled');
+      if (options.signal?.aborted) throw new Error('CANCELLED');
       // Retry only transient failures. An active cancellation is never retried.
       if ((res.status >= 500 || res.status === 429) && attempt < retries && !options.signal?.aborted) {
-        combined.dispose();
         await sleep(500 * 2 ** attempt);
         continue;
       }
       return res;
     } catch (err) {
-      if (options.signal?.aborted || (err instanceof Error && err.message === 'AI call cancelled')) throw err;
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw new Error('CANCELLED', { cause: err });
+      }
       if (attempt < retries && !options.signal?.aborted) {
-        combined.dispose();
         await sleep(500 * 2 ** attempt);
         continue;
       }
       throw err;
+    } finally {
+      combined.dispose();
     }
   }
 }
@@ -456,8 +458,9 @@ export class OpenAICompatibleProvider implements AiProvider {
     // answer when the upstream actually responded.
     const choice = data?.choices?.[0] ?? {};
     const message = choice.message ?? {};
-    this.finishReason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason) ?? 'unknown';
-    options?.onFinish?.(this.finishReason);
+    const callFinishReason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason) ?? 'unknown';
+    this.finishReason = callFinishReason;
+    options?.onFinish?.(callFinishReason);
     return message.content || message.reasoning_content || '';
   }
 
@@ -475,7 +478,10 @@ export class OpenAICompatibleProvider implements AiProvider {
     let buffer = '';
     let reasoning = '';
     let emittedContent = false;
-    this.finishReason = null;
+    // Per-call state: one provider instance serves concurrent chunk calls.
+    // Clearing this.finishReason here would erase another call's 'length'
+    // truncation flag and let a cut-off answer be cached as complete.
+    let callFinishReason: AiFinishReason | null = null;
     let finished = false;
     const finish = (reason: AiFinishReason) => {
       if (finished) return;
@@ -498,12 +504,12 @@ export class OpenAICompatibleProvider implements AiProvider {
         const trimmed = line.trim();
         if (!trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') { yield* flush(); finish(this.finishReason ?? 'unknown'); return; }
+        if (payload === '[DONE]') { yield* flush(); finish(callFinishReason ?? 'unknown'); return; }
         try {
           const json = JSON.parse(payload);
           const choice = json?.choices?.[0] ?? {};
           const reason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason);
-          if (reason) this.finishReason = reason;
+          if (reason) callFinishReason = reason;
           const delta = choice.delta;
           if (typeof delta?.content === 'string' && delta.content) {
             emittedContent = true;
@@ -518,7 +524,7 @@ export class OpenAICompatibleProvider implements AiProvider {
       }
     }
     yield* flush();
-    finish(this.finishReason ?? 'unknown');
+    finish(callFinishReason ?? 'unknown');
   }
 
   async embed(text: string): Promise<number[]> {

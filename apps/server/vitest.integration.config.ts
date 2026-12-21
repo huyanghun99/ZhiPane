@@ -17,6 +17,7 @@ export default defineConfig({
     include: [
       'src/tests/ai-config.test.ts',
       'src/tests/ai-policy.test.ts',
+      'src/tests/ai-transform.route.test.ts',
       'src/tests/backup.test.ts',
       'src/tests/concurrency.test.ts',
       'src/tests/external-job-lease.test.ts',

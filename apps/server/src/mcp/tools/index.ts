@@ -3,7 +3,7 @@ import { kbSchemas, kbPublicSchemas, kbPublicTools } from './kb';
 import { taskSchemas, taskPublicSchemas, taskPublicTools } from './tasks';
 import { aiSchemas, aiPublicSchemas, aiPublicTools } from './ai-jobs';
 import { wikiSchemas, wikiPublicSchemas, wikiPublicTools } from './wiki';
-import type { McpContext, ToolDef } from './_shared';
+import { scopeOf, type McpContext, type ToolDef } from './_shared';
 
 export type { McpContext } from './_shared';
 
@@ -101,10 +101,16 @@ export async function callTool(c: McpContext, name: string, args: Record<string,
   const canonical = alias?.tool ?? name;
   const tool = TOOLS.find((t) => t.name === canonical);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
-  const payload = alias?.args ? alias.args(args ?? {}) : (args ?? {});
-  if (payload.dryRun === true) {
-    const { dryRun: _dry, ...rest } = payload;
-    const validated = publicSchemas[tool.name].parse(rest);
+  // Check dryRun BEFORE alias.args(): legacy mappers build fresh objects and
+  // would otherwise drop the flag, turning a preview into a real write/delete.
+  const isDryRun = args?.dryRun === true;
+  const { dryRun: _dry, ...cleanArgs } = args ?? {};
+  const payload = alias?.args ? alias.args(cleanArgs) : cleanArgs;
+
+  if (isDryRun) {
+    // A preview still requires the same scope as the real call.
+    scopeOf(c, tool.scope);
+    const validated = publicSchemas[tool.name].parse(payload);
     return {
       dryRun: true, tool: name, validated,
       note: '参数校验通过；未执行写操作，未产生任何实体'

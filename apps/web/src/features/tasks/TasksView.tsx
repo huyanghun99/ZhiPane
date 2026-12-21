@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Calendar as CalendarIcon, BarChart2 as GanttIcon, Columns as KanbanIcon,
   ChevronLeft, ChevronRight, CalendarDays, Plus, X
@@ -9,12 +8,8 @@ import type { Workspace } from '../../types';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import { useSlidingPill } from '../../hooks/useSlidingPill';
-import {
-  listProjects, createProject, updateProject,
-  listTasks, createTask, updateTask, deleteTask, duplicateTask,
-  type Task, type Project,
-  type ViewMode
-} from './api';
+import { getTask, type Task, type Project, type ViewMode } from './api';
+import { useTaskMutations, useTaskProjectsQuery, useTasksInfinite } from '../shell/useTasksShell';
 import { isTodayTask, selectCalendarTasks, selectCandidates, tasksInProject } from './taskSelectors';
 import type { TaskWorkbenchState, CalendarMode } from './taskWorkbenchState';
 import { RightPanel } from './components/RightPanel';
@@ -79,7 +74,6 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
   selectedTask: Task | null;
   onSelectTask: (t: Task | null) => void;
 }) {
-  const qc = useQueryClient();
   const toast = useToast();
   const dialog = useDialog();
   const location = useLocation();
@@ -109,15 +103,16 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
   // T07: deep-link scope conflict explanation. Null means no notice.
   const [scopeNotice, setScopeNotice] = useState<'out-of-scope' | 'not-found' | null>(null);
 
-  const projectsQ = useQuery({ queryKey: ['tasks-projects', workspaceId], queryFn: () => listProjects(workspaceId) });
+  const projectsQ = useTaskProjectsQuery(workspaceId);
   const projects = projectsQ.data?.projects ?? [];
 
-  // All tasks are loaded once; every view derives its own scope from them.
-  const allTasksQ = useQuery({
-    queryKey: ['tasks-all', workspaceId],
-    queryFn: () => listTasks(workspaceId, {})
-  });
-  const allTasks = allTasksQ.data?.tasks ?? [];
+  // Offset-paginated tasks shared with the shell sidebar; every view derives
+  // its own scope from the pages loaded so far.
+  const allTasksQ = useTasksInfinite(workspaceId);
+  const allTasks = useMemo(() => allTasksQ.data?.pages.flatMap((p) => p.tasks) ?? [], [allTasksQ.data]);
+  const lastPage = allTasksQ.data?.pages[allTasksQ.data.pages.length - 1];
+  const total = lastPage?.total ?? allTasks.length;
+  const hasMore = lastPage?.hasMore ?? false;
 
   const projectScoped = useMemo(
     () => tasksInProject(allTasks, state.projectId),
@@ -163,42 +158,8 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
     };
   }, [allTasks, projects]);
 
-  const invalidate = useCallback(() => {
-    // Only ['tasks-all', workspaceId] exists as a query; invalidating a
-    // non-existent ['tasks', workspaceId] key was a no-op.
-    qc.invalidateQueries({ queryKey: ['tasks-all', workspaceId] });
-  }, [qc, workspaceId]);
-
-  const createTaskMut = useMutation({
-    mutationFn: (input: Partial<Task>) => createTask(workspaceId, input),
-    onSuccess: () => { invalidate(); },
-    onError: (e: Error) => toast.error(`创建失败：${e.message}`)
-  });
-  const updateTaskMut = useMutation({
-    mutationFn: ({ id, input }: { id: string; input: Partial<Task> }) => updateTask(workspaceId, id, input),
-    onSuccess: () => invalidate(),
-    onError: (e: Error) => toast.error(`更新失败：${e.message}`)
-  });
-  const deleteTaskMut = useMutation({
-    mutationFn: (id: string) => deleteTask(workspaceId, id),
-    onSuccess: () => { invalidate(); setSelectedTask(null); },
-    onError: (e: Error) => toast.error(`删除失败：${e.message}`)
-  });
-  const duplicateMut = useMutation({
-    mutationFn: ({ id, overrides }: { id: string; overrides: Partial<Task> }) => duplicateTask(workspaceId, id, overrides),
-    onSuccess: () => invalidate(),
-    onError: (e: Error) => toast.error(`复制失败：${e.message}`)
-  });
-  const createProjectMut = useMutation({
-    mutationFn: (input: Partial<Project>) => createProject(workspaceId, input),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', workspaceId] }),
-    onError: (e: Error) => toast.error(`项目创建失败：${e.message}`)
-  });
-  const updateProjectMut = useMutation({
-    mutationFn: ({ id, input }: { id: string; input: Partial<Project> }) => updateProject(workspaceId, id, input),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks-projects', workspaceId] }),
-    onError: (e: Error) => toast.error(`项目更新失败：${e.message}`)
-  });
+  const { createTaskMut, updateTaskMut, deleteTaskMut, duplicateMut, createProjectMut, updateProjectMut } =
+    useTaskMutations(workspaceId);
   // --- task handlers ------------------------------------------------------
 
   // Recurrence is derived server-side on completion; editing the parent must
@@ -252,10 +213,10 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
       danger: true
     });
     if (!ok) return;
-    const childIds = allTasks.filter((t) => t.parentTaskId === id).map((t) => t.id);
-    for (const cid of childIds) deleteTaskMut.mutate(cid);
-    deleteTaskMut.mutate(id);
-  }, [allTasks, deleteTaskMut, dialog]);
+    // One call: the backend soft-deletes the whole subtree in one transaction.
+    // Iterating a possibly incomplete client-side list caused orphaned children.
+    deleteTaskMut.mutate(id, { onSuccess: () => setSelectedTask(null) });
+  }, [deleteTaskMut, dialog, setSelectedTask]);
 
   const duplicateTaskHandler = useCallback((id: string, overrides: Partial<Task> = {}) => {
     duplicateMut.mutate({ id, overrides });
@@ -297,26 +258,47 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
   // explain if the task is outside the currently displayed scope.
   const urlTaskId = new URLSearchParams(location.search).get('taskId');
   useEffect(() => {
-    if (!urlTaskId || allTasksQ.isLoading) return;
+    if (!urlTaskId || allTasksQ.isLoading || allTasksQ.isFetching) return;
     const marker = `${location.key}:${urlTaskId}`;
     if (openedFromUrlRef.current === marker) return;
     openedFromUrlRef.current = marker;
     skipNoticeClearRef.current = true;
-    // Resolve from the complete set, not from visibleTasks/projectScoped.
+    const clearParam = () => {
+      // Remove the param without closing the detail panel.
+      const params = new URLSearchParams(location.search);
+      params.delete('taskId');
+      const search = params.toString();
+      navigate({ pathname: location.pathname, search: search ? `?${search}` : '' }, { replace: true });
+    };
     const hit = allTasks.find((t) => t.id === urlTaskId);
     if (hit) {
       setSelectedTask(hit);
       setScopeNotice(taskInScope(hit, state, focusNow) ? null : 'out-of-scope');
-    } else {
-      setSelectedTask(null);
-      setScopeNotice('not-found');
+      clearParam();
+      return;
     }
-    // Remove the param without closing the detail panel.
-    const params = new URLSearchParams(location.search);
-    params.delete('taskId');
-    const search = params.toString();
-    navigate({ pathname: location.pathname, search: search ? `?${search}` : '' }, { replace: true });
-  }, [urlTaskId, allTasksQ.isLoading, allTasks, location.key, location.pathname, location.search, navigate, setSelectedTask, state, focusNow]);
+    // A deep link may point at a task outside the loaded page. Query it
+    // directly instead of falsely reporting "不存在或无权访问".
+    let active = true;
+    void getTask(workspaceId, urlTaskId).then(
+      ({ task }) => {
+        if (!active) return;
+        setSelectedTask(task);
+        setScopeNotice('out-of-scope');
+        clearParam();
+      },
+      () => {
+        if (!active) return;
+        setSelectedTask(null);
+        setScopeNotice('not-found');
+        clearParam();
+      }
+    );
+    return () => { active = false; };
+  }, [
+    urlTaskId, allTasksQ.isLoading, allTasksQ.isFetching, allTasks, workspaceId,
+    location.key, location.pathname, location.search, navigate, setSelectedTask, state, focusNow
+  ]);
 
   useEffect(() => {
     if (skipNoticeClearRef.current) { skipNoticeClearRef.current = false; return; }
@@ -435,6 +417,15 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
               </label>
             )}
             <button className={`ghost sm${reviewOpen ? ' is-active' : ''}`} onClick={() => setReviewOpen((v) => !v)}>周回顾</button>
+            {hasMore && (
+              <button
+                className="ghost sm"
+                disabled={!allTasksQ.hasNextPage || allTasksQ.isFetchingNextPage}
+                onClick={() => void allTasksQ.fetchNextPage()}
+              >
+                {allTasksQ.isFetchingNextPage ? '加载中…' : `加载更多（${allTasks.length}/${total}）`}
+              </button>
+            )}
             {view === 'calendar' ? (
               <div className="tasks-calnav">
                 <button className="icon-btn" onClick={() => onStateChange({ calendarDate: format(calendarMode === 'month' ? addMonths(currentDate, -1) : addDays(currentDate, calendarMode === 'week' ? -7 : -1), 'yyyy-MM-dd') })}>

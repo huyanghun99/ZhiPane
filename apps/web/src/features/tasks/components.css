@@ -339,13 +339,6 @@
 .tm-color { width: 30px; height: 30px; border-radius: 8px; border: 2px solid transparent; cursor: pointer; display: grid; place-items: center; color: #fff; }
 .tm-color.is-active { border-color: var(--text); box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--primary); }
 .tm-foot { display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-4); border-top: 1px solid var(--border); }
-.tm-confirm { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-5) var(--space-4) 0; }
-.tm-confirm-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; flex: none; }
-.tm-confirm-icon.is-danger { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
-.tm-confirm-icon.is-warning { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
-.tm-confirm-icon.is-info { background: var(--primary-soft); color: var(--primary); }
-.tm-confirm-text h3 { margin: 0 0 4px; font-size: var(--text-base); }
-.tm-confirm-text p { margin: 0; font-size: var(--text-sm); color: var(--text-2); }
 .tm-foot .btn-primary.is-danger { background: var(--danger); }
 .tm-foot .btn-primary.is-danger:hover { background: color-mix(in srgb, var(--danger) 85%, black); }
 

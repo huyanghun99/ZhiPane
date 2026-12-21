@@ -208,9 +208,37 @@ describe('T1-1 Agent Token scope / workspace boundary', () => {
       const res = await app.request(path, { headers: bearer() });
       expect(res.status).toBe(403);
     }
-    // The agent surface itself remains reachable.
-    const ok = await app.request('/api/agent/tokens', { headers: bearer() });
+    // Token management / instance config are browser-session-only now.
+    for (const path of ['/api/agent/tokens', '/api/agent/config', '/api/agent/preferences']) {
+      const forbidden = await app.request(path, { headers: bearer() });
+      expect(forbidden.status).toBe(403);
+    }
+    // Agent-facing jobs surface stays reachable.
+    const ok = await app.request('/api/agent/mode', { headers: bearer() });
     expect(ok.status).toBe(200);
+  });
+
+  it('cannot mint an unrestricted token by omitting workspaceId', async () => {
+    for (const body of [
+      { name: 'evil', scopes: ['kb:read'] },
+      { name: 'evil', scopes: ['kb:read'], workspaceId: null }
+    ]) {
+      const res = await app.request('/api/agent/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer() },
+        body: JSON.stringify(body)
+      });
+      expect(res.status).toBe(403);
+    }
+  });
+
+  it('cannot rewrite instance preferences with a token', async () => {
+    const res = await app.request('/api/agent/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...bearer() },
+      body: JSON.stringify({ completion: { baseUrl: 'http://evil.example', apiKey: 'pwned' } })
+    });
+    expect(res.status).toBe(403);
   });
 
   it('rejects MCP access to a workspace other than the bound one', async () => {

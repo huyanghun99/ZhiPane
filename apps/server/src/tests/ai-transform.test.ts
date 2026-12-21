@@ -13,19 +13,22 @@ vi.mock('../services/permission.service', () => ({
 }));
 
 vi.mock('../repositories/page.repository', () => ({
-  getPageById: vi.fn()
+  getPageById: vi.fn(),
+  getSpaceById: vi.fn(async () => ({ id: '22222222-2222-4222-8222-222222222222', workspaceId: '11111111-1111-4111-8111-111111111111' }))
 }));
 
 import type { AiMessage, AiProvider, AiUsage } from '@zhipane/ai';
 import { transformRequestSchema, type AiTransformEvent, type AiTransformSource, type TransformRequest } from '@zhipane/shared';
-import { createAiProviderForContext, resolveWorkspaceRuntimeConfig } from '../services/ai.service';
+import { createAiProviderForContext, resolveWorkspaceRuntimeConfig, selectProviderMode } from '../services/ai.service';
 import { getPageById } from '../repositories/page.repository';
 import { createSnapshotForContext, runTransform } from '../services/ai-transform.service';
 import { aiSnapshotRepository } from '../repositories/ai-snapshot.repository';
-import { transformCache, transformSingleFlight } from '../services/ai-transform/cache';
+import { transformCache } from '../services/ai-transform/cache';
 import { planTransform, PlanError } from '../services/ai-transform/planner';
+import { Semaphore } from '../services/ai-transform/limiter';
 import { buildTextPlan } from '../utils/ai-text-plan';
 import { estimateTokens } from '../utils/ai-token';
+import { logger } from '../services/logger';
 
 const W = '11111111-1111-4111-8111-111111111111';
 const S = '22222222-2222-4222-8222-222222222222';
@@ -94,9 +97,9 @@ async function events(request: TransformRequest): Promise<AiTransformEvent[]> {
 
 beforeEach(() => {
   transformCache.clear();
-  transformSingleFlight.clear();
   aiSnapshotRepository.clear();
   vi.mocked(resolveWorkspaceRuntimeConfig).mockResolvedValue(runtime());
+  vi.mocked(selectProviderMode).mockReturnValue('local');
   vi.mocked(createAiProviderForContext).mockResolvedValue(new SpyProvider((messages) => `OUT:${messages[1].content.slice(0, 40)}`));
   vi.mocked(getPageById).mockReset();
   vi.mocked(getPageById).mockResolvedValue({
@@ -269,16 +272,119 @@ describe('independent transform pipeline', () => {
   });
 });
 
-describe('single-flight', () => {
-  it('shares one upstream call and only cancels it after the last consumer leaves', async () => {
-    const fn = vi.fn(async () => 'shared');
+describe('observability and cancellation', () => {
+  it('emits structured observation fields without source text or api keys', async () => {
+    const info = vi.spyOn(logger, 'info');
+    try {
+      const secretBody = '绝密正文内容XYZ';
+      const provider = new SpyProvider(() => 'OBSERVE');
+      vi.mocked(createAiProviderForContext).mockResolvedValue(provider);
+      const result = await events(baseRequest({ type: 'selection', text: secretBody }));
+      expect(result.find((e) => e.type === 'done')).toBeDefined();
+      const call = info.mock.calls.find(([msg]) => msg === 'ai transform completed');
+      expect(call).toBeDefined();
+      const fields = call?.[1] as Record<string, unknown>;
+      expect(fields).toMatchObject({
+        action: 'summarize', scope: 'selection', strategy: 'direct',
+        modelCalls: 1, cacheHits: 0, failedStage: null, cancelled: false, outcome: 'ok'
+      });
+      expect(fields.segments).toBeGreaterThanOrEqual(0);
+      expect(typeof fields.durationMs).toBe('number');
+      const serialized = JSON.stringify(fields);
+      expect(serialized).not.toContain(secretBody);
+      expect(serialized).not.toContain('do-not-log-me');
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('does not start an upstream request when the signal is already aborted', async () => {
+    const provider = new SpyProvider(() => 'SHOULD-NOT-RUN');
+    vi.mocked(createAiProviderForContext).mockResolvedValue(provider);
+    const controller = new AbortController();
+    controller.abort();
+    const out: AiTransformEvent[] = [];
+    for await (const event of runTransform({
+      userId: 'u-1', request: baseRequest({ type: 'selection', text: '短文本' }), signal: controller.signal
+    })) out.push(event);
+    expect(out.find((e) => e.type === 'error')).toMatchObject({ code: 'CANCELLED' });
+    expect(provider.calls).toHaveLength(0);
+  });
+});
+
+describe('B2 correctness guards', () => {
+  it('regenerate reuses every segment cache and performs exactly one final model call', async () => {
+    const provider = new SpyProvider((messages) => `S:${messages[1].content.slice(0, 12)}`);
+    vi.mocked(createAiProviderForContext).mockResolvedValue(provider);
+    const contentJson = doc(...Array.from({ length: 8 }, (_, i) => `段落${i}：${'内容'.repeat(150)}。`));
+    const snapshot = await createSnapshotForContext({
+      userId: 'u-1', workspaceId: W, spaceId: S, pageId: P,
+      title: 'T', contentJson, textContent: ''
+    });
+    const request = baseRequest({ type: 'snapshot', snapshotId: snapshot.snapshotId });
+    const first = await events(request);
+    expect(first.find((e) => e.type === 'done')).toBeDefined();
+    const callsAfterFirst = provider.calls.length;
+
+    const second = await events({ ...request, options: { regenerate: true } });
+    const done = second.find((e) => e.type === 'done');
+    expect(done?.type === 'done' && done.stats.modelCalls).toBe(1);
+    expect(provider.calls.length).toBe(callsAfterFirst + 1);
+  });
+
+  it('keeps a valid snapshot intact when a different scope looks it up', async () => {
+    const snapshot = await createSnapshotForContext({
+      userId: 'u-1', workspaceId: W, spaceId: S, pageId: P,
+      title: 'T', contentJson: doc('正文'), textContent: '正文'
+    });
+    const other = aiSnapshotRepository.get(snapshot.snapshotId, {
+      userId: 'u-2', workspaceId: W, spaceId: S, pageId: P
+    });
+    expect(other).toBeNull();
+    const owner = aiSnapshotRepository.get(snapshot.snapshotId, {
+      userId: 'u-1', workspaceId: W, spaceId: S, pageId: P
+    });
+    expect(owner?.snapshotId).toBe(snapshot.snapshotId);
+  });
+
+  it('reports mock for local_only and embedding-only runtimes', async () => {
+    vi.mocked(resolveWorkspaceRuntimeConfig).mockResolvedValue({ ...runtime(), policy: 'local_only' } as never);
+    vi.mocked(selectProviderMode).mockReturnValue('local');
+    const local = await events(baseRequest({ type: 'selection', text: '短文本' }));
+    expect(local.find((e) => e.type === 'meta')).toMatchObject({ mock: true });
+
+    transformCache.clear();
+    vi.mocked(resolveWorkspaceRuntimeConfig).mockResolvedValue(runtime());
+    vi.mocked(selectProviderMode).mockReturnValue('embedding-only');
+    const embedding = await events(baseRequest({ type: 'selection', text: '另一段文本' }));
+    expect(embedding.find((e) => e.type === 'meta')).toMatchObject({ mock: true });
+  });
+
+  it('does not deadlock a semaphore queue when a waiter is cancelled', async () => {
+    const semaphore = new Semaphore(1);
+    const release = await semaphore.acquire();
     const a = new AbortController();
     const b = new AbortController();
-    const one = transformSingleFlight.run('same-key', a.signal, fn);
-    const two = transformSingleFlight.run('same-key', b.signal, fn);
+    const first = semaphore.acquire(a.signal);
+    const second = semaphore.acquire(b.signal);
     a.abort();
-    await expect(one).rejects.toThrow();
-    await expect(two).resolves.toBe('shared');
-    expect(fn).toHaveBeenCalledTimes(1);
+    await expect(first).rejects.toThrow('CANCELLED');
+    release();
+    const next = await Promise.race([
+      second.then((r) => r),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 200))
+    ]);
+    expect(typeof next).toBe('function');
+  });
+
+  it('splits long Chinese paragraphs at sentence boundaries and keeps paragraph breaks', () => {
+    const long = '第一句内容。'.repeat(40) + '第二句内容。'.repeat(40);
+    const plan = buildTextPlan({ textContent: long, maxPieceTokens: 40 });
+    expect(plan.pieces.length).toBeGreaterThan(1);
+    expect(plan.pieces[0].text.endsWith('。')).toBe(true);
+    expect(plan.pieces[0].text.length).toBeLessThan(long.length);
+
+    const paragraphs = buildTextPlan({ textContent: '第一段\n\n第二段', maxPieceTokens: 1000 });
+    expect(paragraphs.normalizedText).toBe('第一段\n\n第二段');
   });
 });

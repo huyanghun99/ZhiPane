@@ -1,12 +1,25 @@
 import { z } from 'zod';
 
+/** z.coerce.boolean() turns the string 'false' into true — parse explicitly. */
+export function parseEnvBoolean(value: unknown, fallback: boolean): boolean {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  const normalized = String(value).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  throw new Error(`Invalid boolean environment value: ${String(value)}`);
+}
+
+const envBoolean = (fallback: boolean) =>
+  z.preprocess((v) => parseEnvBoolean(v, fallback), z.boolean());
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(39280),
   APP_SECRET: z.string().min(16).default('development-secret-change-me-now'),
   PUBLIC_BASE_URL: z.string().default('http://127.0.0.1:39280'),
   WEB_ORIGINS: z.string().optional().default(''),
-  ALLOW_SIGNUP: z.coerce.boolean().default(true),
+  ALLOW_SIGNUP: envBoolean(true),
   DATABASE_URL: z.string().default('postgres://zhipane:zhipane@127.0.0.1:5432/zhipane'),
   EMBEDDING_DIMENSION: z.coerce.number().int().positive().default(1536),
   STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
@@ -21,9 +34,9 @@ const envSchema = z.object({
   RAG_RATE_LIMIT_PER_USER_PER_MINUTE: z.coerce.number().int().positive().default(20),
   RAG_RATE_LIMIT_PER_SPACE_PER_MINUTE: z.coerce.number().int().positive().default(60),
   // Agent / MCP (cloud deployment): scoped Bearer tokens + external AI jobs.
-  AGENT_MCP_ENABLED: z.coerce.boolean().default(true),
+  AGENT_MCP_ENABLED: envBoolean(true),
   AGENT_TOKEN_MAX_TTL_DAYS: z.coerce.number().int().positive().default(90),
-  CALDAV_ENABLED: z.coerce.boolean().default(true),
+  CALDAV_ENABLED: envBoolean(true),
   // Independent AI text-transform limits. Model budgets are token based;
   // HTTP limits below are request-protection only (bytes / characters).
   AI_TRANSFORM_MODEL_CONTEXT_TOKENS: z.coerce.number().int().positive().optional(),

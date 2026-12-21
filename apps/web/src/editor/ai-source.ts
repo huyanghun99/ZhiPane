@@ -7,17 +7,35 @@ export const LOCAL_CONTEXT_CHARS = 600;
 export const CURSOR_CONTEXT_CHARS = 1400;
 export const AFTER_CONTEXT_CHARS = 200;
 
+/**
+ * Headings are siblings of the current block, not its ancestors. Walk the
+ * document's top-level blocks up to `pos` and keep the nearest heading stack
+ * (h1 > h2 > h3), discarding headings superseded by an equal/deeper level.
+ */
 export function headingPathAt(editor: Editor, pos: number): string[] {
-  const size = editor.state.doc.content.size;
-  const $pos = editor.state.doc.resolve(Math.min(Math.max(pos, 0), size));
-  const headings: Array<{ level: number; text: string }> = [];
-  for (let depth = $pos.depth; depth > 0; depth--) {
-    const node = $pos.node(depth);
-    if (node.type.name === 'heading') {
-      headings.unshift({ level: Number(node.attrs.level ?? 1) || 1, text: node.textContent.trim() });
-    }
+  const doc = editor.state.doc;
+  if (typeof (doc as unknown as { childCount?: number }).childCount !== 'number') return [];
+  const size = doc.content.size;
+  const at = Math.min(Math.max(pos, 0), size);
+  let start = 0;
+  let target = -1;
+  for (let i = 0; i < doc.childCount; i++) {
+    const child = doc.child(i);
+    if (at <= start + child.nodeSize) { target = i; break; }
+    start += child.nodeSize;
   }
-  return headings.map((h) => h.text).filter(Boolean);
+  if (target < 0) target = Math.max(0, doc.childCount - 1);
+  const stack: Array<{ level: number; text: string }> = [];
+  for (let i = 0; i <= target; i++) {
+    const node = doc.child(i);
+    if (node.type.name !== 'heading') continue;
+    const level = Number(node.attrs.level ?? 1) || 1;
+    const text = node.textContent.trim();
+    if (!text) continue;
+    while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+    stack.push({ level, text });
+  }
+  return stack.map((h) => h.text);
 }
 
 export function selectionSource(editor: Editor, text: string, from: number, to: number): AiTransformSource {
@@ -35,9 +53,18 @@ export function selectionSource(editor: Editor, text: string, from: number, to: 
   };
 }
 
-/** Slash-command text is UI syntax: remove a trailing "/token" before sending. */
+const SLASH_COMMAND_RE = /\/(?:总结|续写|润色|翻译|解释|summarize|continue|polish|translate|explain)[ \t]*$/u;
+
+/**
+ * Slash-command text is UI syntax: remove a trailing "/token" before sending.
+ * Only known editor commands are stripped, so URL/path fragments such as
+ * `https://example.com//` are never truncated.
+ */
 function stripSlashCommand(text: string): string {
-  return text.replace(/\/[^\s/]*[ \t]*$/u, '').replace(/[ \t]+$/u, '').trim();
+  return text
+    .replace(SLASH_COMMAND_RE, '')
+    .replace(/[ \t]+$/u, '')
+    .trim();
 }
 
 /** Cursor continuation reads a bounded local window, never the whole page. */
@@ -45,11 +72,13 @@ export function cursorSource(editor: Editor, pos: number): AiTransformSource {
   const size = editor.state.doc.content.size;
   const at = Math.min(Math.max(pos, 0), size);
   const $pos = editor.state.doc.resolve(at);
-  const currentParagraph = ['paragraph', 'heading', 'listItem', 'blockquote'].includes($pos.parent.type.name)
-    ? $pos.parent.textContent.trim()
+  // Only text strictly before the cursor may feed `before`. The parent block's
+  // textContent includes the cursor-after text and must never leak into it.
+  const parentBefore = typeof $pos.start === 'function'
+    ? $pos.parent.textBetween(0, Math.max(0, at - $pos.start()), '\n', ' ')
     : '';
   const rawBefore = editor.state.doc.textBetween(0, at, '\n', ' ').trim();
-  const before = stripSlashCommand(rawBefore) || currentParagraph;
+  const before = stripSlashCommand(rawBefore) || stripSlashCommand(parentBefore.trim());
   const after = editor.state.doc.textBetween(at, Math.min(size, at + AFTER_CONTEXT_CHARS), '\n', ' ').trim();
   return {
     type: 'cursor',
@@ -89,6 +118,29 @@ export function minimalSnapshotDoc(doc: PMNode): PMNode {
 
 export function snapshotText(doc: PMNode): string {
   return extractText(doc).trim();
+}
+
+/** AI output is always inserted as plain text nodes, never parsed as HTML. */
+export function textToInline(text: string): PMNode[] {
+  const nodes: PMNode[] = [];
+  text.split('\n').forEach((line, index) => {
+    if (index > 0) nodes.push({ type: 'hardBreak' });
+    if (line) nodes.push({ type: 'text', text: line });
+  });
+  return nodes;
+}
+
+export function textToParagraphs(text: string): PMNode[] {
+  return text
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => ({ type: 'paragraph', content: textToInline(block) }));
+}
+
+/** Single-line replacements stay inline; multi-paragraph results become blocks. */
+export function plainTextContent(text: string): PMNode[] {
+  return /\n{2,}/.test(text) ? textToParagraphs(text) : textToInline(text);
 }
 
 /** Hint only; the server recomputes a canonical hash and never trusts this. */

@@ -159,10 +159,14 @@ export const authMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   }
   if (agent.workspaceId && ['POST', 'PUT', 'PATCH'].includes(c.req.method)) {
     // Hono caches the parsed JSON body, so downstream validators still work.
-    const body = await c.req.json().catch(() => null) as { workspaceId?: unknown } | null;
-    if (typeof body?.workspaceId === 'string' &&
-        !workspaceMatchesBinding(agent.workspaceId, body.workspaceId)) {
-      return c.json({ error: 'Forbidden: token is bound to another workspace' }, 403);
+    const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (body && typeof body === 'object' && !Array.isArray(body) && 'workspaceId' in body) {
+      const declared = body.workspaceId;
+      // A bound token must not widen its scope by declaring `null` (or any
+      // other non-string) — that used to bypass the binding entirely.
+      if (typeof declared !== 'string' || !workspaceMatchesBinding(agent.workspaceId, declared)) {
+        return c.json({ error: 'Forbidden: token is bound to another workspace' }, 403);
+      }
     }
   }
   c.set('user', agent.user);

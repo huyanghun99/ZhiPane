@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import { createApp } from '../app';
 import { db, pool } from '../db/client';
 import { users, workspaces, workspaceMembers, spaces, spaceMembers } from '@zhipane/db';
@@ -11,9 +12,8 @@ let dbChecked = false;
 
 /**
  * Verify that the isolated test database was prepared by the integration
- * entry point. Migrations are applied once by scripts/prepare-test-db.mjs;
- * scanning the migration directory from every test process is deliberately
- * avoided. A missing ledger is a hard error, never a silent skip.
+ * entry point and that every on-disk migration is in the ledger. A stale
+ * database (e.g. missing 0037) is a hard error, never a silent skip.
  */
 export async function ensureDb(): Promise<void> {
   if (dbChecked) return;
@@ -21,22 +21,33 @@ export async function ensureDb(): Promise<void> {
     throw new Error('ensureDb/cleanDb may only run with NODE_ENV=test');
   }
   let ready = false;
+  let migrationIssue = '';
   try {
     const { rows } = await pool.query<{ name: string | null }>(
       'SELECT to_regclass($1)::text AS name',
       [`${TEST_SCHEMA}.schema_migrations`]
     );
     if (rows[0]?.name) {
-      const ledger = await pool.query(`SELECT 1 FROM "${TEST_SCHEMA}"."schema_migrations" LIMIT 1`);
-      ready = (ledger.rowCount ?? 0) > 0;
+      const ledger = await pool.query<{ filename: string }>(
+        `SELECT filename FROM "${TEST_SCHEMA}"."schema_migrations"`
+      );
+      const onDisk = readdirSync(new URL('../db/migrations', import.meta.url))
+        .filter((f) => f.endsWith('.sql')).sort();
+      const applied = new Set(ledger.rows.map((r) => r.filename));
+      const missing = onDisk.filter((f) => !applied.has(f));
+      const extra = [...applied].filter((f) => !onDisk.includes(f));
+      ready = (ledger.rowCount ?? 0) > 0 && missing.length === 0 && extra.length === 0;
+      if (missing.length) migrationIssue = `missing migrations: ${missing.join(', ')}`;
+      else if (extra.length) migrationIssue = `unknown migrations: ${extra.join(', ')}`;
     }
   } catch {
     ready = false;
   }
   if (!ready) {
     throw new Error(
-      'Test database is not prepared. Run `pnpm --filter @zhipane/server test:integration` ' +
-      '(or `node scripts/prepare-test-db.mjs`) before integration tests.'
+      `Test database is not prepared${migrationIssue ? ` (${migrationIssue})` : ''}. ` +
+      'Run `pnpm --filter @zhipane/server test:integration` ' +
+      '(or `node apps/server/scripts/prepare-test-db.mjs`) before integration tests.'
     );
   }
   dbChecked = true;
