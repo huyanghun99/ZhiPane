@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Calendar as CalendarIcon, BarChart2 as GanttIcon, Columns as KanbanIcon,
@@ -8,7 +9,7 @@ import type { Workspace } from '../../types';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import { useSlidingPill } from '../../hooks/useSlidingPill';
-import { getTask, type Task, type Project, type ViewMode } from './api';
+import { getCalendarTasks, getTask, getTaskReviewStats, type Task, type Project, type ViewMode } from './api';
 import { useTaskMutations, useTaskProjectsQuery, useTasksInfinite } from '../shell/useTasksShell';
 import { isTodayTask, selectCalendarTasks, selectCandidates, tasksInProject } from './taskSelectors';
 import type { TaskWorkbenchState, CalendarMode } from './taskWorkbenchState';
@@ -122,10 +123,23 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
   // Calendar events only respect project scope. Status buckets (inbox/next/today)
   // must not hide tasks that have already been scheduled — an inbox task dragged
   // into a week stays visible on the calendar even if the sidebar stops listing it.
+  const calendarFrom = `${calendarRangeStart(state)}T00:00:00`;
+  const calendarTo = `${calendarRangeEnd(state)}T23:59:59`;
+  const calendarQ = useQuery({
+    queryKey: ['task-calendar', workspaceId, state.projectId ?? 'all', calendarFrom, calendarTo, state.showCompleted],
+    queryFn: () => getCalendarTasks(workspaceId, {
+      from: new Date(calendarFrom).toISOString(),
+      to: new Date(calendarTo).toISOString(),
+      ...(state.projectId ? { projectId: state.projectId } : {}),
+      includeCompleted: state.showCompleted
+    })
+  });
+  // Server query owns the calendar; tasks from later pages can still appear.
   const calendarTasks = useMemo(() => {
-    const placed = selectCalendarTasks(allTasks, state.projectId);
-    return state.showCompleted ? placed : placed.filter((t) => t.status !== 'done');
-  }, [allTasks, state.projectId, state.showCompleted]);
+    const rows = calendarQ.data?.tasks ?? [];
+    const byScope = state.projectId ? rows.filter((t) => t.projectId === state.projectId) : rows;
+    return state.showCompleted ? byScope : byScope.filter((t) => t.status !== 'done');
+  }, [calendarQ.data, state.projectId, state.showCompleted]);
   const calendarLookupTasks = projectScoped;
   const candidateCount = useMemo(
     () => selectCandidates(allTasks, state.projectId, state.candidateBucket).length,
@@ -145,18 +159,20 @@ export function TasksView({ workspace, state, onStateChange, selectedTask, onSel
     return projectScoped;
   }, [view, state.todayOnly, state.showCompleted, projectScoped, focusNow]);
 
+  // Backend aggregates weekly facts over the full workspace, not the loaded page.
+  const reviewStatsQ = useQuery({
+    queryKey: ['task-review-stats', workspaceId],
+    queryFn: () => getTaskReviewStats(workspaceId)
+  });
   const review = useMemo(() => {
-    const now = Date.now();
-    const weekMs = 7 * 24 * 60 * 60 * 1000;
-    const active = allTasks.filter((t) => t.status !== 'done' && t.status !== 'cancelled');
-    const plannedProjectIds = new Set(active.filter((t) => ['next', 'today', 'scheduled'].includes(t.status)).map((t) => t.projectId));
+    const stats = reviewStatsQ.data;
     return {
-      done: allTasks.filter((t) => t.status === 'done' && t.completedAt && now - new Date(t.completedAt).getTime() < weekMs).length,
-      overdue: active.filter((t) => t.dueDate && new Date(t.dueDate).getTime() < now).length,
-      waiting: active.filter((t) => t.status === 'waiting' && now - new Date(t.updatedAt).getTime() > weekMs).length,
-      stalledProjects: projects.filter((p) => !p.archived && !plannedProjectIds.has(p.id)).length
+      done: stats?.completedThisWeek ?? 0,
+      overdue: stats?.overdue ?? 0,
+      waiting: stats?.waitingStalled ?? 0,
+      stalledProjects: stats?.stalledProjects ?? 0
     };
-  }, [allTasks, projects]);
+  }, [reviewStatsQ.data]);
 
   const { createTaskMut, updateTaskMut, deleteTaskMut, duplicateMut, createProjectMut, updateProjectMut } =
     useTaskMutations(workspaceId);

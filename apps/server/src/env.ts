@@ -25,6 +25,8 @@ const envSchema = z.object({
   STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
   UPLOAD_DIR: z.string().default('./data/uploads'),
   AI_DRIVER: z.enum(['mock', 'openai', 'openai-compatible', 'ollama', 'gemini']).default('mock'),
+  /** Explicit simulation switch. Never inferred from NODE_ENV. */
+  AI_MOCK_PROVIDER: envBoolean(false),
   AI_COMPLETION_MODEL: z.string().default('mock-chat'),
   AI_EMBEDDING_MODEL: z.string().default('mock-embedding'),
   EMBEDDING_BASE_URL: z.string().optional().default(''),
@@ -33,8 +35,14 @@ const envSchema = z.object({
   OPENAI_API_KEY: z.string().optional().default(''),
   RAG_RATE_LIMIT_PER_USER_PER_MINUTE: z.coerce.number().int().positive().default(20),
   RAG_RATE_LIMIT_PER_SPACE_PER_MINUTE: z.coerce.number().int().positive().default(60),
+  // Autosave revision cadence: first body change always archives the previous
+  // body, then at most one archive per interval. Explicit saves/restores always
+  // archive. 0 disables interval-based autosave archiving (first change still).
+  REVISION_INTERVAL_MS: z.coerce.number().int().min(0).default(5 * 60_000),
   // Agent / MCP (cloud deployment): scoped Bearer tokens + external AI jobs.
   AGENT_MCP_ENABLED: envBoolean(true),
+  /** External AI jobs are paused by default until lease/version protocol is verified. */
+  AI_EXTERNAL_JOBS_ENABLED: envBoolean(false),
   AGENT_TOKEN_MAX_TTL_DAYS: z.coerce.number().int().positive().default(90),
   CALDAV_ENABLED: envBoolean(true),
   // Independent AI text-transform limits. Model budgets are token based;
@@ -62,3 +70,14 @@ const envSchema = z.object({
 });
 
 export const env = envSchema.parse(process.env);
+
+if (env.NODE_ENV === 'production') {
+  const missing: string[] = [];
+  if (env.APP_SECRET === 'development-secret-change-me-now') missing.push('APP_SECRET');
+  if (!env.DATABASE_URL || env.DATABASE_URL.startsWith('postgres://zhipane:zhipane@')) missing.push('DATABASE_URL');
+  if (!/^https?:\/\//.test(env.PUBLIC_BASE_URL)) missing.push('PUBLIC_BASE_URL');
+  if (!env.WEB_ORIGINS.trim()) missing.push('WEB_ORIGINS');
+  if (missing.length) {
+    throw new Error(`Production configuration is missing or insecure: ${missing.join(', ')}`);
+  }
+}

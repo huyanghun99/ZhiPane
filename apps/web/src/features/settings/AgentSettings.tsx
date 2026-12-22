@@ -3,10 +3,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, KeyRound, Plus, Trash2, Cpu, CalendarDays, Cloud, Save as SaveIcon } from 'lucide-react';
 import {
   AGENT_SCOPES, getAgentPreferences, saveAgentPreferences, listAgentTokens,
-  createAgentToken, revokeAgentToken, getAgentConfig, type AgentPreferences
+  createAgentToken, revokeAgentToken, getAgentConfig, getAgentMode, type AgentPreferences
 } from '../../api';
 import { api } from '../../api';
 import { useToast } from '../../components/Toast';
+import { useDialog } from '../../components/Dialog';
 import type { Workspace } from '../../types';
 
 const SCOPE_LABEL: Record<string, string> = {
@@ -40,9 +41,11 @@ function copy(text: string, toast: ReturnType<typeof useToast>) {
 export function AgentSettings() {
   const qc = useQueryClient();
   const toast = useToast();
+  const dialog = useDialog();
   const prefsQ = useQuery({ queryKey: ['agent-preferences'], queryFn: getAgentPreferences });
   const tokensQ = useQuery({ queryKey: ['agent-tokens'], queryFn: listAgentTokens });
   const configQ = useQuery({ queryKey: ['agent-config'], queryFn: getAgentConfig });
+  const modeQ = useQuery({ queryKey: ['agent-mode'], queryFn: getAgentMode });
   const workspacesQ = useQuery<{ workspaces: Workspace[] }>({ queryKey: ['workspaces'], queryFn: () => api('/api/workspaces') });
 
   const p = prefsQ.data;
@@ -117,6 +120,16 @@ export function AgentSettings() {
     onError: (e: Error) => toast.error(`撤销失败：${e.message}`)
   });
 
+  const askRevoke = async (t: { id: string; name: string }) => {
+    const ok = await dialog.confirm({
+      title: `撤销 Token「${t.name}」？`,
+      message: '撤销后立即失效且无法恢复；使用它的 MCP / CalDAV 客户端需要换成新 Token。',
+      confirmText: '撤销',
+      danger: true
+    });
+    if (ok) revoke.mutate(t.id);
+  };
+
   const mcpJson = useMemo(() => JSON.stringify(configQ.data?.workbuddy ?? {}, null, 2), [configQ.data]);
   const workspaces = workspacesQ.data?.workspaces ?? [];
 
@@ -132,6 +145,11 @@ export function AgentSettings() {
               <option value="external">WorkBuddy / 桌面智能体（外部作业，服务端不调大模型）</option>
             </select>
           </label>
+          {modeQ.data?.paused && (
+            <p className="error" style={{ margin: 0, fontSize: 12 }}>
+              外部 AI 作业当前已暂停：{modeQ.data.reason}。UI / MCP / REST 均不能领取、提交或重新排队；历史结果仍可按权限查看。
+            </p>
+          )}
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>
             对话与向量化可以是<b>两个不同的服务</b>，各自独立的 Base URL、API Key 与模型。两种模式下向量化都由服务端完成；external 模式只把「文本 → 结构化 Wiki 结果」交给智能体。
             <br />
@@ -204,13 +222,13 @@ export function AgentSettings() {
               <button className="ghost sm" onClick={() => setNewToken(null)}>我已保存</button>
             </div>
           )}
-          {(tokensQ.data?.tokens ?? []).map((t) => (
+          {(tokensQ.data?.tokens ?? []).filter((t) => !t.revoked_at).map((t) => (
             <div key={t.id} className="agent-token-row">
               <div style={{ minWidth: 0 }}>
                 <b>{t.name}</b>
-                <div className="muted small">{t.scopes.join('、')} · {t.revoked_at ? '已撤销' : `至 ${t.expires_at ? new Date(t.expires_at).toLocaleDateString() : '长期'}`}</div>
+                <div className="muted small">{t.scopes.join('、')} · 至 {t.expires_at ? new Date(t.expires_at).toLocaleDateString() : '长期'}</div>
               </div>
-              {!t.revoked_at && <button className="ghost sm danger" onClick={() => revoke.mutate(t.id)}><Trash2 size={13} /> 撤销</button>}
+              <button className="ghost sm danger" onClick={() => void askRevoke(t)}><Trash2 size={13} /> 撤销</button>
             </div>
           ))}
         </div>

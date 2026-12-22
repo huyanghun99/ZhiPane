@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useLocation } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { RotateCw } from 'lucide-react';
-import { api, post, put, archivePage } from '../../api';
-import { ApiError } from '../../api';
+import { api, post, archivePage, ApiError } from '../../api';
 import { ImportModal } from '../../ImportModal';
 import { ShareModal } from '../../ShareModal';
 import { RichEditor } from '../../editor/RichEditor';
@@ -15,34 +14,36 @@ import { useDialog } from '../../components/Dialog';
 import { useFavorites } from '../../hooks/useFavorites';
 import { useEditorStatus, type SaveState } from '../shell/editorStatus';
 import { useDeletePage } from './useDeletePage';
-import { loadDraft, saveDraft, clearDraft, draftEquals, type LocalDraft } from '../../editor/draft';
+import {
+  loadDraft, saveDraft, clearDraft, draftEquals, migrateLegacyDraft,
+  type LocalDraft, type DraftScope
+} from '../../editor/draft';
 import {
   consumeBlockScroll, consumePendingScroll, parseBlockTarget, scrollEditorToBlock, scrollEditorToText
 } from '../../editor/scrollTo';
 import { ConflictModal } from './ConflictModal';
 import { RevisionModal } from './RevisionModal';
 import { SaveBarrier, ensureSaved as ensureSavedPage } from './saveBarrier';
+import { pageSaveCoordinator, type SaveResult } from './saveCoordinator';
 import type { PageDetail, Space, TreeNode, Workspace } from '../../types';
 
+function newSessionId(): string {
+  try { return crypto.randomUUID(); } catch { return `session-${Math.random().toString(36).slice(2)}`; }
+}
+
 /**
- * Center-column document editor (Phase 3 + Phase 4).
+ * Center-column document editor.
  *
- * Phase 4 adds:
- *  - local draft recovery (debounced mirror to localStorage; a recovery
- *    banner when a draft diverges from the server version)
- *  - a proper version-conflict recovery UI (ConflictModal) instead of a
- *    bare confirm()
- *
- * To never clobber in-progress edits, the editor is seeded from a
- * `seed` state (not the live `doc` buffer). External reloads (page
- * switch, draft recovery, conflict resolution) bump a remount key so the
- * editor re-initialises from the new seed; autosave only touches the
- * live buffer and never resets the editor.
+ * All save paths go through the page-scoped `pageSaveCoordinator`: the editor
+ * only owns display state. Draft recovery uses one explicit document-replace
+ * function that updates title/doc state AND the buffer refs together, so no
+ * Tiptap onCreate/onUpdate callback is needed to bring them into agreement.
  */
-export function PageEditor({ workspace, space, pageId, onSelectPage }: {
+export function PageEditor({ workspace, space, pageId, userId, onSelectPage }: {
   workspace: Workspace;
   space: Space;
   pageId: string;
+  userId: string;
   onSelectPage: (id: string) => void;
 }) {
   const qc = useQueryClient();
@@ -51,6 +52,9 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const dialog = useDialog();
   const { setStatus } = useEditorStatus();
   const { isFavorite, toggle: toggleFavorite } = useFavorites();
+
+  const sessionIdRef = useRef(newSessionId());
+  const sessionId = sessionIdRef.current;
 
   const { data, isLoading, isError, error, refetch } = useQuery<{ page: PageDetail }>({
     queryKey: ['page-detail', pageId],
@@ -61,8 +65,8 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const page = data?.page ?? null;
 
   const [title, setTitle] = useState('');
-  const [doc, setDoc] = useState<PMNode>(emptyDoc);
   const [seed, setSeed] = useState<PMNode>(emptyDoc);
+  const [trustedDoc, setTrustedDoc] = useState<PMNode>(emptyDoc);
   const [ek, setEk] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [showImport, setShowImport] = useState(false);
@@ -73,47 +77,162 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     serverVersion: number; serverTitle?: string; serverText?: string; serverDoc: PMNode;
   } | null>(null);
 
-  // Latest-value refs so the (stable) save closures never read stale state.
-  const titleRef = useRef(title); titleRef.current = title;
+  const titleRef = useRef(title);
   const docRef = useRef<PMNode>(emptyDoc);
   const pageRef = useRef(page); pageRef.current = page;
-  const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
-  // A deferred conflict decision pauses autosave until the user types again;
-  // otherwise closing the modal would immediately reopen it via a retry.
-  const pausedUntilEditRef = useRef(false);
 
-  const syncFromServer = useCallback((p: PageDetail, remount: boolean) => {
-    const content = (p.contentJson && Object.keys(p.contentJson).length ? p.contentJson : emptyDoc) as PMNode;
-    setTitle(p.title ?? '');
-    setDoc(content);
-    docRef.current = content;
-    setSeed(content);
+  const scope: DraftScope = useMemo(
+    () => ({ userId, workspaceId: workspace.id, pageId }),
+    [userId, workspace.id, pageId]
+  );
+
+  // Re-render on coordinator status changes without coupling effects to the
+  // mutation object (which changes identity on every keystroke).
+  const statusKey = useSyncExternalStore(
+    pageSaveCoordinator.subscribe,
+    () => pageSaveCoordinator.statusKey(pageId),
+    () => 'idle|false|0|'
+  );
+  const status = useMemo(
+    () => pageSaveCoordinator.getStatus(pageId),
+    [statusKey, pageId]
+  );
+
+  /** The single place that replaces the displayed document and its buffers. */
+  const applyDocument = useCallback((nextTitle: string, nextDoc: PMNode, remount: boolean) => {
+    titleRef.current = nextTitle;
+    docRef.current = nextDoc;
+    setTitle(nextTitle);
+    setSeed(nextDoc);
     setDirty(false);
     if (remount) setEk((k) => k + 1);
   }, []);
 
-  // Load / switch page: seed the editor and check for a recoverable draft.
+  const syncFromServer = useCallback((p: PageDetail, remount: boolean) => {
+    const content = (p.contentJson && Object.keys(p.contentJson as object).length
+      ? p.contentJson : emptyDoc) as PMNode;
+    applyDocument(p.title ?? '', content, remount);
+    setTrustedDoc(content);
+    pageSaveCoordinator.setBaseline(p.id, sessionId, { ...p, contentJson: content });
+  }, [applyDocument, sessionId]);
+
+  // Load / switch page. The server response is the authority on access: only
+  // after it arrives do we even look at a legacy page-keyed draft.
   useEffect(() => {
     if (!page) return;
-    pausedUntilEditRef.current = false;
-    syncFromServer(page, true);
-    const d = loadDraft(page.id);
-    if (d && !draftEquals(d, page.title ?? '', page.contentJson)) {
-      setPendingDraft(d);
+    const serverDoc = (page.contentJson && Object.keys(page.contentJson as object).length
+      ? page.contentJson : emptyDoc) as PMNode;
+    const serverTitle = page.title ?? '';
+    pageSaveCoordinator.register({
+      pageId, sessionId, scope, title: serverTitle, doc: serverDoc,
+      contentVersion: page.contentVersion
+    });
+    applyDocument(serverTitle, serverDoc, true);
+    setTrustedDoc(serverDoc);
+
+    // A→B→A within one session: the coordinator still owns the unsaved buffer.
+    const buffered = pageSaveCoordinator.getPendingBuffer(pageId);
+    if (buffered) {
+      titleRef.current = buffered.title;
+      docRef.current = buffered.doc;
+      setTitle(buffered.title);
+      setSeed(buffered.doc);
+      setDirty(pageSaveCoordinator.getStatus(pageId).dirty);
+      setPendingDraft(null);
+      return;
+    }
+
+    migrateLegacyDraft(scope);
+    const loaded = loadDraft(scope);
+    const draft = loaded?.draft ?? null;
+    if (draft && !draftEquals(draft, serverTitle, page.contentJson)) {
+      setPendingDraft(draft);
     } else {
       setPendingDraft(null);
-      if (d) saveDraft(page.id, { title: page.title ?? '', doc: page.contentJson, savedAt: Date.now() });
+      if (loaded?.source === 'scoped') {
+        saveDraft(scope, { title: serverTitle, doc: serverDoc, savedAt: Date.now() });
+      }
     }
   }, [page?.id]);
 
-  // Mirror edits to localStorage (debounced) so a refresh never loses work.
+  // Any successful save (autosave included) advances the trusted version and
+  // query cache. The display buffer is NOT replaced unless it matches.
+  useEffect(() => pageSaveCoordinator.onSaved((res: SaveResult) => {
+    if (res.pageId !== pageId || res.sessionId !== sessionId) return;
+    const saved = res.page;
+    setTrustedDoc((saved.contentJson ?? emptyDoc) as PMNode);
+    patchTreeNode(saved);
+    qc.setQueryData<{ page: PageDetail }>(['page-detail', pageId], (old) =>
+      old ? { page: { ...old.page, ...saved } } : old
+    );
+  }), [pageId, sessionId, qc]);
+
+  const patchTreeNode = useCallback((p: PageDetail) => {
+    qc.setQueryData<{ tree: TreeNode[] }>(['page-tree', space.id], (old) => {
+      if (!old) return old;
+      const walk = (nodes: TreeNode[]): TreeNode[] =>
+        nodes.map((n) =>
+          n.id === p.id
+            ? { ...n, title: p.title, llmProcessStatus: p.llmProcessStatus }
+            : { ...n, children: walk(n.children) }
+        );
+      return { tree: walk(old.tree) };
+    });
+    qc.setQueryData<{ page: PageDetail }>(['page-detail', p.id], (old) =>
+      old ? { page: { ...old.page, title: p.title, contentJson: p.contentJson, contentVersion: p.contentVersion, llmProcessStatus: p.llmProcessStatus } } : old
+    );
+  }, [qc, space.id]);
+
+  const showConflict = useCallback(async (serverVersion: number) => {
+    let server: PageDetail | undefined;
+    try {
+      server = (await api<{ page: PageDetail }>(`/api/pages/${pageRef.current?.id}`)).page;
+    } catch {
+      server = undefined;
+    }
+    setConflict({
+      serverVersion,
+      serverTitle: server?.title,
+      serverText: server?.textContent,
+      serverDoc: (server?.contentJson && Object.keys(server.contentJson as object).length
+        ? server.contentJson : emptyDoc) as PMNode
+    });
+  }, []);
+
+  // Conflicts/error from background autosave surface here as well as from the
+  // explicit save promise.
+  const handledErrorRef = useRef<unknown>(null);
   useEffect(() => {
-    if (!dirty || !page) return;
-    const t = window.setTimeout(() => {
-      saveDraft(page.id, { title: titleRef.current, doc: docRef.current, savedAt: Date.now() });
-    }, 800);
-    return () => window.clearTimeout(t);
-  }, [dirty, title, doc, page?.id]);
+    if (status.error && status.error !== handledErrorRef.current) {
+      handledErrorRef.current = status.error;
+      const err = status.error as ApiError;
+      const data = err?.data as { serverVersion?: number } | undefined;
+      if (err?.status === 409 || (err?.message ?? '').includes('conflict') || (err?.message ?? '').includes('Version')) {
+        pageSaveCoordinator.pauseAutosave(pageId, true);
+        if (typeof data?.serverVersion === 'number') void showConflict(data.serverVersion);
+        else void showConflict(status.version + 1);
+      } else {
+        toast.error(`保存失败：${err?.message ?? '未知错误'}`);
+      }
+    }
+    if (!status.error) handledErrorRef.current = null;
+  }, [status.error, status.version, pageId, showConflict, toast]);
+
+  const saveNow = useCallback(() => {
+    if (!pageRef.current) return Promise.reject(new Error('未选择页面'));
+    return pageSaveCoordinator.save(pageId, sessionId, { autosave: false });
+  }, [pageId, sessionId]);
+
+  const barrierRef = useRef(new SaveBarrier());
+  const ensureSaved = useCallback((anchor: string) => ensureSavedPage(barrierRef.current, {
+    anchor,
+    pending: () => pageSaveCoordinator.pending(pageId),
+    savedSnapshot: () => pageSaveCoordinator.sentDoc(pageId),
+    currentDoc: () => pageSaveCoordinator.currentDoc(pageId) ?? docRef.current,
+    savedPageDoc: (res) => res.page.contentJson as PMNode,
+    cleanPage: () => pageSaveCoordinator.cleanPage(pageId),
+    save: () => pageSaveCoordinator.save(pageId, sessionId, { autosave: false })
+  }), [pageId, sessionId]);
 
   // When a citation click requests a scroll to a specific chunk, jump to it
   // once the editor content is mounted. Retries briefly while the doc loads.
@@ -149,7 +268,6 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         timer = window.setTimeout(tryScroll, 250);
         return;
       }
-      // The row may have been deleted or reverted: still show the whole note.
       if (!reportedBlockRef.current.has(key)) {
         reportedBlockRef.current.add(key);
         toast.info('来源待办已移动或删除，已打开整篇笔记');
@@ -158,170 +276,6 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     tryScroll();
     return () => { if (timer) window.clearTimeout(timer); };
   }, [location.search, page?.id, ek, toast]);
-
-  const patchTreeNode = useCallback((p: PageDetail) => {
-    qc.setQueryData<{ tree: TreeNode[] }>(['page-tree', space.id], (old) => {
-      if (!old) return old;
-      const walk = (nodes: TreeNode[]): TreeNode[] =>
-        nodes.map((n) =>
-          n.id === p.id
-            ? { ...n, title: p.title, llmProcessStatus: p.llmProcessStatus }
-            : { ...n, children: walk(n.children) }
-        );
-      return { tree: walk(old.tree) };
-    });
-    qc.setQueryData<{ page: PageDetail }>(['page-detail', p.id], (old) =>
-      old ? { page: { ...old.page, title: p.title, contentJson: p.contentJson, contentVersion: p.contentVersion, llmProcessStatus: p.llmProcessStatus } } : old
-    );
-  }, [qc, space.id]);
-
-  // Snapshot of exactly what the in-flight save sent. Used to detect edits
-  // made while the request was in flight so they are never dropped by onSuccess.
-  const savedSnapshotRef = useRef<{ title: string; doc: PMNode } | null>(null);
-  const [resaveTick, setResaveTick] = useState(0);
-
-  const doSave = useCallback((autosave: boolean, keepalive = false) => {
-    const p = pageRef.current;
-    if (!p) return Promise.reject(new Error('未选择页面'));
-    const title = titleRef.current || '未命名笔记';
-    const doc = docRef.current;
-    savedSnapshotRef.current = { title, doc };
-    return put<{ page: PageDetail }>(`/api/pages/${p.id}`, {
-      title,
-      contentJson: doc,
-      textContent: extractText(doc),
-      contentVersion: p.contentVersion,
-      autosave
-    }, keepalive ? { keepalive: true } : {});
-  }, []);
-
-  const showConflict = useCallback(async (serverVersion: number) => {
-    let server: PageDetail | undefined;
-    try {
-      server = (await api<{ page: PageDetail }>(`/api/pages/${pageRef.current?.id}`)).page;
-    } catch {
-      server = undefined;
-    }
-    setConflict({
-      serverVersion,
-      serverTitle: server?.title,
-      serverText: server?.textContent,
-      serverDoc: (server?.contentJson && Object.keys(server.contentJson).length ? server.contentJson : emptyDoc) as PMNode
-    });
-  }, []);
-
-  const handleSaveError = useCallback((e: unknown) => {
-    const err = e as ApiError;
-    const data = err?.data as { serverVersion?: number } | undefined;
-    if ((err?.status === 409 || (err?.message ?? '').includes('conflict') || (err?.message ?? '').includes('Version')) && data && typeof data.serverVersion === 'number') {
-      void showConflict(data.serverVersion);
-    } else {
-      toast.error(`保存失败：${err?.message ?? '未知错误'}`);
-    }
-  }, [showConflict, toast]);
-
-  // saveNow is defined after `autoSave` (below) so it can close over it.
-
-  const autoSave = useMutation({
-    mutationFn: () => doSave(true),
-    onSuccess: (res) => {
-      const snapshot = savedSnapshotRef.current;
-      const changedWhileSaving = snapshot && (
-        snapshot.title !== (titleRef.current || '未命名笔记') ||
-        JSON.stringify(snapshot.doc) !== JSON.stringify(docRef.current)
-      );
-      patchTreeNode(res.page);
-      if (changedWhileSaving) {
-        // Keep the local draft and dirty flag; the next autosave tick will
-        // send the newer text instead of silently reverting the user.
-        setResaveTick((t) => t + 1);
-        return;
-      }
-      setDirty(false);
-      saveDraft(res.page.id, { title: titleRef.current || res.page.title, doc: docRef.current, savedAt: Date.now() });
-    },
-    onError: handleSaveError
-  });
-  // Keep the latest mutate function in a ref so effects don't re-subscribe on
-  // every keystroke when react-query swaps its mutation object.
-  const autoSaveMutateRef = useRef(autoSave.mutate);
-  autoSaveMutateRef.current = autoSave.mutate;
-
-  // "立即同步" — force a save right now (save button / Ctrl-S / blur / unload
-  // flush). Reuses the same autoSave pipeline; saving is automatic, this just
-  // bypasses the debounce timer.
-  const saveNow = useCallback(() => {
-    if (dirtyRef.current && !autoSave.isPending) autoSave.mutate();
-  }, [autoSave]);
-
-  // Awaitable path for actions (e.g. linking a note todo to a task) that must
-  // not run against an unsaved snapshot. Coalesces concurrent callers onto one
-  // in-flight mutation; the ordinary `onSave(): void` contract is unchanged.
-  const barrierRef = useRef(new SaveBarrier());
-  const savePromiseRef = useRef<Promise<{ page: PageDetail }> | null>(null);
-  const autoSaveAsyncRef = useRef(autoSave.mutateAsync);
-  autoSaveAsyncRef.current = autoSave.mutateAsync;
-  const runSave = useCallback(() => {
-    if (!savePromiseRef.current) {
-      const pending = autoSaveAsyncRef.current().finally(() => { savePromiseRef.current = null; });
-      savePromiseRef.current = pending;
-    }
-    return savePromiseRef.current;
-  }, []);
-  const ensureSaved = useCallback((anchor: string) => ensureSavedPage(barrierRef.current, {
-    anchor,
-    pending: () => savePromiseRef.current,
-    savedSnapshot: () => savedSnapshotRef.current?.doc ?? null,
-    currentDoc: () => docRef.current,
-    savedPageDoc: (res) => res.page.contentJson as PMNode,
-    cleanPage: () => (!dirtyRef.current && !savePromiseRef.current && pageRef.current ? { page: pageRef.current } : null),
-    save: runSave
-  }), [runSave]);
-
-  const savingRef = useRef(false);
-  useEffect(() => { savingRef.current = autoSave.isPending; }, [autoSave.isPending]);
-  const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (!dirty || !page || pausedUntilEditRef.current) return;
-    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
-    autosaveTimer.current = setTimeout(() => {
-      if (!savingRef.current) autoSaveMutateRef.current();
-    }, 2000);
-    return () => { if (autosaveTimer.current) clearTimeout(autosaveTimer.current); };
-  }, [dirty, title, doc, page?.id, resaveTick]);
-
-  // Flush on blur / tab hidden / unload so work is never lost even if the 2s
-  // debounce hasn't fired. Unload uses keepalive so the browser cannot cancel
-  // the request mid-flight.
-  useEffect(() => {
-    const flush = () => { if (dirtyRef.current && !savingRef.current) autoSaveMutateRef.current(); };
-    const onUnload = () => {
-      if (!dirtyRef.current || savingRef.current) return;
-      dirtyRef.current = false;
-      void doSave(true, true).catch(() => { /* localStorage draft remains */ });
-    };
-    const onVis = () => { if (document.visibilityState === 'hidden') flush(); };
-    window.addEventListener('beforeunload', onUnload);
-    document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('blur', flush);
-    return () => {
-      window.removeEventListener('beforeunload', onUnload);
-      document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('blur', flush);
-    };
-  }, [doSave]);
-
-  // Ctrl/Cmd+S → immediate sync.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        saveNow();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [saveNow]);
 
   const exportPage = useCallback(async () => {
     if (!page) return;
@@ -351,8 +305,6 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     if (ok) deletePage({ id: page.id, title });
   }, [page, title, dialog, deletePage]);
 
-  // Archiving is reversible: status='archived' hides the note from the tree
-  // (listPagesLight only selects 'normal'), and the Archive Center restores it.
   const requestArchive = useCallback(async () => {
     if (!page) return;
     const ok = await dialog.confirm({
@@ -376,34 +328,27 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   const recoverDraft = useCallback(() => {
     const d = pendingDraft;
     if (!d) return;
-    setSeed(d.doc as PMNode);
-    setTitle(d.title);
-    setDoc(d.doc as PMNode);
-    setDirty(true);
-    setEk((k) => k + 1);
+    const nextDoc = d.doc as PMNode;
+    applyDocument(d.title, nextDoc, true);
+    pageSaveCoordinator.updateBuffer(pageId, sessionId, { title: d.title, doc: nextDoc });
     setPendingDraft(null);
-  }, [pendingDraft]);
+  }, [pendingDraft, applyDocument, pageId, sessionId]);
 
   const discardDraft = useCallback(() => {
-    if (pageRef.current) clearDraft(pageRef.current.id);
+    clearDraft(scope);
     setPendingDraft(null);
-  }, []);
+  }, [scope]);
 
   // ---- Conflict resolution ----
   const keepMine = useCallback(async () => {
     const c = conflict;
     if (!c) return;
     try {
-      const res = await put<{ page: PageDetail }>(`/api/pages/${pageRef.current?.id}`, {
-        title: titleRef.current,
-        contentJson: docRef.current,
-        textContent: extractText(docRef.current),
-        contentVersion: c.serverVersion,
-        autosave: false
-      });
+      pageSaveCoordinator.adoptServerVersion(pageId, sessionId, c.serverVersion);
+      const res = await pageSaveCoordinator.save(pageId, sessionId, { autosave: false });
       const p = res.page;
-      syncFromServer(p, true);
-      saveDraft(p.id, { title: p.title, doc: p.contentJson, savedAt: Date.now() });
+      applyDocument(p.title, (p.contentJson ?? emptyDoc) as PMNode, true);
+      setTrustedDoc((p.contentJson ?? emptyDoc) as PMNode);
       patchTreeNode(p);
       toast.success('已用本地版本覆盖');
     } catch (e) {
@@ -411,7 +356,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     } finally {
       setConflict(null);
     }
-  }, [conflict, patchTreeNode, toast, syncFromServer]);
+  }, [conflict, pageId, sessionId, applyDocument, patchTreeNode, toast]);
 
   const useTheirs = useCallback(() => {
     const c = conflict;
@@ -420,7 +365,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
       { ...(pageRef.current as PageDetail), title: c.serverTitle ?? '', contentJson: c.serverDoc, contentVersion: c.serverVersion } as PageDetail,
       true
     );
-    saveDraft(pageRef.current!.id, { title: c.serverTitle ?? '', doc: c.serverDoc, savedAt: Date.now() });
+    setPendingDraft(null);
     setConflict(null);
   }, [conflict, syncFromServer]);
 
@@ -432,7 +377,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         contentJson: docRef.current,
         textContent: extractText(docRef.current)
       });
-      if (pageRef.current) clearDraft(pageRef.current.id);
+      clearDraft(scope);
       await qc.invalidateQueries({ queryKey: ['page-tree', space.id] });
       toast.success('已另存为副本');
       setConflict(null);
@@ -440,22 +385,27 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     } catch (e) {
       toast.error(`另存失败：${(e as Error).message}`);
     }
-  }, [space.id, qc, toast, onSelectPage]);
+  }, [space.id, scope, qc, toast, onSelectPage]);
 
-  // Publish save state + actions to the top bar.
-  const saving = autoSave.isPending;
+  // Ctrl/Cmd+S → immediate save through the same coordinator.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void saveNow().catch(() => { /* surfaced via save status */ });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saveNow]);
+
+  const saving = status.state === 'saving';
   const saveState: SaveState = conflict
     ? 'conflict'
-    : autoSave.isError
-    ? 'error'
-    : saving ? 'saving' : dirty ? 'dirty' : page ? 'saved' : 'idle';
-  // Keep the latest action callbacks in a ref so the publishing effect below
-  // can subscribe only to stable primitives (page?.id / saveState / setStatus).
-  // Without this, callbacks such as `requestDelete` (rebuilt every render because
-  // useDeletePage captures a fresh inline arrow) would change on every render,
-  // re-running this effect every render → setStatus mutates the editorStatus
-  // context → every consumer re-renders → an infinite loop that pegs the CPU
-  // (React 19 does not trip the max-depth guard for setState inside a passive effect).
+    : status.state === 'error' || status.state === 'conflict' ? status.state
+      : saving ? 'saving' : dirty ? 'dirty' : page ? 'saved' : 'idle';
+  const contentVersion = page ? (status.version || page.contentVersion) : undefined;
+
   const actionsRef = useRef({
     onSave: () => {},
     onShare: () => {},
@@ -469,7 +419,7 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
   });
   const fav = page ? isFavorite(page.id) : false;
   actionsRef.current = {
-    onSave: () => saveNow(),
+    onSave: () => { void saveNow().catch(() => { /* surfaced via save status */ }); },
     onShare: () => setShowShare(true),
     onExport: () => { void exportPage(); },
     onImport: () => setShowImport(true),
@@ -484,15 +434,13 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
     }
   };
 
-  // Publish everything the always-mounted kb toolbar needs. The effect only
-  // depends on primitives so it cannot re-run on every render (see note above).
   useEffect(() => {
     setStatus({
       hasPage: !!page,
       saveState,
       pageTitle: title,
       pageId: page?.id,
-      contentVersion: page?.contentVersion,
+      contentVersion,
       llmStatus: page?.llmProcessStatus,
       favorite: fav,
       onSave: () => actionsRef.current.onSave(),
@@ -505,9 +453,9 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
       onRevisionHistory: () => actionsRef.current.onRevisionHistory(),
       onToggleFavorite: () => actionsRef.current.onToggleFavorite()
     });
-  }, [page?.id, page?.contentVersion, page?.llmProcessStatus, title, saveState, fav, setStatus]);
+  }, [page?.id, contentVersion, page?.llmProcessStatus, title, saveState, fav, setStatus]);
 
-  // Clear the toolbar status when this editor unmounts (page switch / close).
+  // Unmount only clears the toolbar. Queued work stays with the coordinator.
   useEffect(() => () => setStatus({ hasPage: false, saveState: 'idle' }), [setStatus]);
 
   if (isLoading && !page) return <EditorSkeleton />;
@@ -529,33 +477,42 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
         </div>
       )}
 
-      {/* Version / LLM status / save / favourite now live in the always-mounted
-          KbToolbar, so switching pages no longer makes these controls jump. */}
       <div className="page-title-row">
         <input
           className="title-input"
           value={title}
           placeholder="无标题笔记"
-          onChange={(e) => { pausedUntilEditRef.current = false; setTitle(e.target.value); setDirty(true); }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            const pm = document.querySelector('.editor-content .ProseMirror') as HTMLElement | null;
-            pm?.focus();
-          }
-        }}
+          onChange={(e) => {
+            const next = e.target.value;
+            titleRef.current = next;
+            pageSaveCoordinator.updateBuffer(pageId, sessionId, { title: next });
+            setTitle(next);
+            setDirty(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const pm = document.querySelector('.editor-content .ProseMirror') as HTMLElement | null;
+              pm?.focus();
+            }
+          }}
         />
       </div>
       <RichEditor
         key={`${page.id}:${ek}`}
         content={seed}
+        savedContent={trustedDoc}
         workspaceId={workspace.id}
         spaceId={space.id}
         pageId={page.id}
-        onChange={({ contentJson }) => { pausedUntilEditRef.current = false; docRef.current = contentJson; setDoc(contentJson); setDirty(true); }}
-        onSave={() => saveNow()}
+        onChange={({ contentJson }) => {
+          docRef.current = contentJson;
+          pageSaveCoordinator.updateBuffer(pageId, sessionId, { doc: contentJson });
+          setDirty(true);
+        }}
+        onSave={() => { void saveNow().catch(() => { /* surfaced via save status */ }); }}
         onEnsureSaved={(sourceBlockId) => ensureSaved(sourceBlockId).then((res) => res.page)}
-        contentVersion={page.contentVersion}
+        contentVersion={contentVersion}
         dirty={dirty}
         title={title}
       />
@@ -567,22 +524,26 @@ export function PageEditor({ workspace, space, pageId, onSelectPage }: {
           myText={extractText(docRef.current)}
           serverTitle={conflict.serverTitle}
           serverText={conflict.serverText}
-          onKeepMine={keepMine}
+          onKeepMine={() => { void keepMine(); }}
           onUseTheirs={useTheirs}
-          onSaveCopy={saveCopy}
-          onCancel={() => { pausedUntilEditRef.current = true; setConflict(null); }}
+          onSaveCopy={() => { void saveCopy(); }}
+          onCancel={() => {
+            pageSaveCoordinator.pauseAutosave(pageId, true);
+            setConflict(null);
+          }}
         />
       )}
 
       {revisionOpen && (
         <RevisionModal
           pageId={page.id}
+          expectedContentVersion={contentVersion ?? page.contentVersion}
           onClose={() => setRevisionOpen(false)}
           onRestored={(restored) => {
             syncFromServer(restored, true);
-            saveDraft(restored.id, { title: restored.title, doc: restored.contentJson as PMNode, savedAt: Date.now() });
             patchTreeNode(restored);
             void qc.invalidateQueries({ queryKey: ['page-revisions', restored.id] });
+            toast.success('已恢复到所选版本');
           }}
         />
       )}

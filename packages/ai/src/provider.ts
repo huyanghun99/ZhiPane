@@ -9,7 +9,7 @@ export interface AiUsage {
 }
 
 /** Upstream completion reason. `length` means the answer was cut off. */
-export type AiFinishReason = 'stop' | 'length' | 'content_filter' | 'error' | 'unknown';
+export type AiFinishReason = 'stop' | 'length' | 'content_filter' | 'error' | 'incomplete' | 'unknown';
 
 export interface AiCallOptions {
   /** Active cancellation. Implementations must not retry an aborted call. */
@@ -474,6 +474,10 @@ export class OpenAICompatibleProvider implements AiProvider {
       throw new Error(`LLM 流式请求失败 (${res.status}): ${await res.text().catch(() => res.statusText)}`);
     }
     const reader = res.body!.getReader();
+    // Abort must interrupt a read() that is waiting on the network, not just
+    // set a flag that only gets checked after the next token arrives.
+    const onAbort = () => { void reader.cancel().catch(() => { /* already closed */ }); };
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
     const decoder = new TextDecoder();
     let buffer = '';
     let reasoning = '';
@@ -494,37 +498,59 @@ export class OpenAICompatibleProvider implements AiProvider {
       // otherwise we would leak its chain-of-thought into the user's answer.
       if (!emittedContent && reasoning.trim()) yield reasoning.trim();
     };
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') { yield* flush(); finish(callFinishReason ?? 'unknown'); return; }
-        try {
-          const json = JSON.parse(payload);
-          const choice = json?.choices?.[0] ?? {};
-          const reason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason);
-          if (reason) callFinishReason = reason;
-          const delta = choice.delta;
-          if (typeof delta?.content === 'string' && delta.content) {
-            emittedContent = true;
-            if (options?.signal?.aborted) { finish('stop'); return; }
-            yield delta.content;
-          } else if (typeof delta?.reasoning_content === 'string') {
-            reasoning += delta.reasoning_content;
-          }
-        } catch {
-          /* ignore keep-alive / partial chunks */
+    const pendingTokens: string[] = [];
+    /** Returns true when the upstream signalled [DONE]. */
+    const consumeLine = (line: string): boolean => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) return false;
+      const payload = trimmed.slice(5).trim();
+      if (payload === '[DONE]') { finish(callFinishReason ?? 'unknown'); return true; }
+      try {
+        const json = JSON.parse(payload);
+        const choice = json?.choices?.[0] ?? {};
+        const reason = OpenAICompatibleProvider.readFinishReason(choice.finish_reason);
+        if (reason) callFinishReason = reason;
+        const delta = choice.delta;
+        if (typeof delta?.content === 'string' && delta.content) {
+          emittedContent = true;
+          if (options?.signal?.aborted) { finish('stop'); return false; }
+          // Generator cannot yield from a helper; caller drains pendingTokens.
+          pendingTokens.push(delta.content);
+        } else if (typeof delta?.reasoning_content === 'string') {
+          reasoning += delta.reasoning_content;
+        }
+      } catch {
+        /* ignore keep-alive / partial chunks */
+      }
+      return false;
+    };
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          const doneFrame = consumeLine(line);
+          while (pendingTokens.length) yield pendingTokens.shift()!;
+          if (doneFrame) { yield* flush(); return; }
         }
       }
+      // A final frame without a trailing newline is still a complete frame.
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        const doneFrame = consumeLine(buffer);
+        while (pendingTokens.length) yield pendingTokens.shift()!;
+        if (doneFrame) { yield* flush(); return; }
+      }
+      yield* flush();
+      // EOF without [DONE] is an incomplete close, never a successful answer.
+      finish(callFinishReason ?? 'incomplete');
+    } finally {
+      options?.signal?.removeEventListener('abort', onAbort);
+      try { reader.releaseLock(); } catch { /* a pending read owns the lock */ }
     }
-    yield* flush();
-    finish(callFinishReason ?? 'unknown');
   }
 
   async embed(text: string): Promise<number[]> {

@@ -8,7 +8,7 @@ import {
   listRevisions, restoreRevision
 } from '../../services/page.service';
 import { canViewSpace, canEditSpace, canEditPage, canViewPage, getReadableSpaceIds } from '../../services/permission.service';
-import { askRag } from '../../services/rag.service';
+import { askRag, RagScopeError, resolveRagScope } from '../../services/rag.service';
 import { ragSessions } from '@zhipane/db';
 import { recordActivity } from '../../services/activity.service';
 import { AttachmentError, attachmentSrc, storeAttachment } from '../../services/attachments.service';
@@ -29,12 +29,17 @@ export const kbSchemas = {
   kb_get_tree: z.object({ spaceId: S.id }),
   kb_get_page: z.object({ pageId: S.id, includeMarkdown: z.boolean().optional().default(true) }),
   kb_list_revisions: z.object({ pageId: S.id }),
-  kb_restore_revision: z.object({ pageId: S.id, revisionId: S.id, idempotencyKey: S.idempotency }),
+  kb_restore_revision: z.object({
+    pageId: S.id, revisionId: S.id,
+    expectedContentVersion: z.number().int().positive().optional(),
+    idempotencyKey: S.idempotency
+  }),
   kb_search_pages: z.object({ q: z.string().min(1).max(200), workspaceId: S.id.optional(), limit: z.number().int().min(1).max(50).optional() }),
   kb_search_fulltext: searchArgs,
   kb_search_semantic: searchArgs,
   kb_search_hybrid: searchArgs,
-  kb_rag_ask: searchArgs.extend({ extendedThinking: z.boolean().optional() }),
+  kb_rag_ask: searchArgs.extend({ extendedThinking: z.boolean().optional() })
+    .refine((v) => !!v.spaceId, { message: 'spaceId is required for RAG' }),
   kb_create_page: z.object({ spaceId: S.id, title: S.text, contentJson: z.unknown().optional(), blocks: z.array(blockSchema).max(50).optional(), markdown: z.string().min(1).max(8 * 1024 * 1024).optional(), parentPageId: S.optionalId, idempotencyKey: S.idempotency }),
   kb_upload_asset: z.object({ pageId: S.id, fileName: z.string().min(1).max(200), mimeType: z.string().min(1).max(120), base64: z.string().min(1).max(14_000_000), idempotencyKey: S.idempotency }),
   kb_insert_blocks: z.object({ pageId: S.id, blocks: z.array(blockSchema).min(1).max(50), position: z.enum(['start', 'end']).optional(), afterBlockId: z.string().max(64).optional(), contentVersion: z.number().int().optional(), idempotencyKey: S.idempotency }),
@@ -174,14 +179,22 @@ export const kbTools: ToolDef[] = [
       scopeOf(c, 'kb:read');
       const v = schemas.kb_rag_ask.parse(a);
       const workspaceId = await searchWorkspace(c, v);
+      let scope;
+      try {
+        scope = await resolveRagScope({
+          userId: user(c).id, workspaceId, spaceId: v.spaceId, pageId: v.pageId
+        });
+      } catch (err) {
+        if (err instanceof RagScopeError) throw new Error(err.message);
+        throw err;
+      }
       const answer = await askRag({
         userId: user(c).id,
         workspaceId,
-        spaceId: v.spaceId,
+        ...scope,
         query: v.query,
         limit: v.limit ?? 10,
-        extendedThinking: v.extendedThinking ?? false,
-        pageId: v.pageId
+        extendedThinking: v.extendedThinking ?? false
       });
       const [session] = await db.insert(ragSessions).values({
         workspaceId,
@@ -378,14 +391,23 @@ export const kbTools: ToolDef[] = [
   },
   {
     name: 'kb_restore_revision', description: '把笔记回滚到指定历史版本', scope: 'kb:write',
-    inputSchema: obj({ pageId: str('page uuid'), revisionId: str('revision uuid'), ...idem }, ['pageId', 'revisionId']),
+    inputSchema: obj({
+      pageId: str('page uuid'), revisionId: str('revision uuid'),
+      expectedContentVersion: num('客户端看到的内容版本（可选；缺省时由服务端读取）'), ...idem
+    }, ['pageId', 'revisionId']),
     run: async (c, a) => {
       scopeOf(c, 'kb:write');
       const v = schemas.kb_restore_revision.parse(a);
       await workspaceOfPage(c, v.pageId);
       if (!(await canEditPage(user(c).id, v.pageId))) throw new Error('Forbidden');
-      const result = await restoreRevision(user(c), v.pageId, v.revisionId);
-      if (!('page' in result)) throw new Error('Revision not found');
+      const expected = v.expectedContentVersion ?? (await getPageDetail(v.pageId))?.contentVersion;
+      if (!expected) throw new Error('Page not found');
+      const result = await restoreRevision(user(c), v.pageId, v.revisionId, expected);
+      if (!('page' in result)) {
+        throw new Error(result.reason === 'conflict'
+          ? `Version conflict: current version is ${result.serverVersion}`
+          : 'Revision not found');
+      }
       return { page: result.page };
     }
   },
@@ -438,17 +460,18 @@ export const kbTools: ToolDef[] = [
         if (!(await canEditSpace(user(c).id, v.spaceId))) throw new Error('Forbidden: no edit access to target space');
       }
       if (v.parentPageId === v.pageId) throw new Error('A page cannot be its own parent');
-      // Reuse the web service so cross-space moves also migrate page-scoped
-      // derivatives (chunks / AI profile / knowledge map / claims) and resolve
-      // the target workspace from the space id.
+      // Same-space moves only; the shared service rejects cross-space /
+      // cross-workspace moves and self/descendant cycles before any write.
       const result = await updatePage(user(c), v.pageId, {
         ...(v.parentPageId !== undefined ? { parentPageId: v.parentPageId } : {}),
         ...(v.spaceId !== undefined ? { spaceId: v.spaceId } : {}),
         ...(v.position !== undefined ? { position: v.position } : {})
       });
       if (!result.ok) throw new Error(result.reason === 'bad_parent'
-        ? 'Target parent does not belong to the target space'
-        : `Move failed: ${result.reason}`);
+        ? 'Target parent is invalid or would create a cycle'
+        : result.reason === 'cross_space_moves_disabled'
+          ? 'Cross-space / cross-workspace moves are disabled'
+          : `Move failed: ${result.reason}`);
       return { ok: true, page: result.page };
     }
   },
@@ -520,7 +543,8 @@ export const kbPublicSchemas = {
     pageId: S.id,
     parentPageId: z.string().uuid().nullable().optional(),
     spaceId: S.id.optional(), position: z.number().int().optional(),
-    revisionId: S.id.optional(), idempotencyKey: S.idempotency
+    revisionId: S.id.optional(), expectedContentVersion: z.number().int().positive().optional(),
+    idempotencyKey: S.idempotency
   }).refine((v) => v.action !== 'restore_revision' || !!v.revisionId, {
     message: 'action=restore_revision requires revisionId'
   }),
@@ -601,7 +625,8 @@ export const kbPublicTools: ToolDef[] = [
       action: { type: 'string', enum: ['move', 'archive', 'unarchive', 'delete', 'restore_revision'] },
       pageId: str('page uuid'), parentPageId: str('父笔记 uuid 或 null'),
       spaceId: str('目标空间 uuid'), position: num('排序位置'),
-      revisionId: str('action=restore_revision 时的 revision uuid'), ...idem
+      revisionId: str('action=restore_revision 时的 revision uuid'),
+      expectedContentVersion: num('action=restore_revision 时的客户端内容版本（可选）'), ...idem
     }, ['action', 'pageId']),
     run: async (c, a) => {
       const v = kbPublicSchemas.kb_manage_page.parse(a);

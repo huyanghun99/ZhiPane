@@ -1,10 +1,55 @@
-import type { AiMessage } from '@zhipane/ai';
+import type { AiMessage, AiFinishReason } from '@zhipane/ai';
 import { Citation, RagAnswer, StreamRagEvent } from '@zhipane/shared';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { pages } from '@zhipane/db';
 import { createAiProviderForContext, isAiDisabledError } from './ai.service';
 import { hybridSearch } from './search.service';
+import { canViewPage, canViewSpace, canViewWorkspace } from './permission.service';
 
 const NO_ANSWER_SPACE = '知识库中未找到相关信息。';
 const NO_ANSWER_PAGE = '当前页面中未找到相关内容。';
+
+export class RagScopeError extends Error {
+  constructor(public readonly status: 400 | 403 | 404, message: string) {
+    super(message);
+    this.name = 'RagScopeError';
+  }
+}
+
+/**
+ * RAG is only legal for ONE explicitly named, readable space. Historical
+ * callers that omit the scope (or pass only a pageId) must be rejected rather
+ * than quietly widening to a workspace-wide cloud context.
+ */
+export async function resolveRagScope(params: {
+  userId: string;
+  workspaceId: string;
+  spaceId?: string;
+  pageId?: string;
+}): Promise<{ spaceId: string; pageId?: string }> {
+  if (!params.spaceId) {
+    throw new RagScopeError(400, 'spaceId is required for RAG');
+  }
+  if (!(await canViewWorkspace(params.userId, params.workspaceId))) {
+    throw new RagScopeError(403, 'Forbidden');
+  }
+  if (!(await canViewSpace(params.userId, params.spaceId))) {
+    throw new RagScopeError(403, 'Forbidden');
+  }
+  if (params.pageId) {
+    const [page] = await db.select().from(pages).where(and(
+      eq(pages.id, params.pageId),
+      eq(pages.workspaceId, params.workspaceId),
+      isNull(pages.deletedAt),
+      sql`${pages.status} <> 'deleted'`
+    )).limit(1);
+    if (!page) throw new RagScopeError(404, 'Page not found');
+    if (page.spaceId !== params.spaceId) throw new RagScopeError(403, 'pageId does not belong to the requested space');
+    if (!(await canViewPage(params.userId, params.pageId))) throw new RagScopeError(403, 'Forbidden');
+  }
+  return { spaceId: params.spaceId, pageId: params.pageId };
+}
 
 type RagHistory = { role: 'user' | 'assistant'; content: string }[];
 type RagQueryParams = { query: string; history?: RagHistory };
@@ -57,6 +102,7 @@ export async function askRag(params: {
     chunkId: r.id,
     title: r.title,
     excerpt: r.content.slice(0, 260),
+    rank: r.rank,
     score: r.score
   }));
 
@@ -86,6 +132,7 @@ export async function* streamRag(params: {
   limit: number;
   extendedThinking: boolean;
   pageId?: string;
+  signal?: AbortSignal;
 }): AsyncGenerator<StreamRagEvent> {
   let citations: Citation[] = [];
   try {
@@ -118,8 +165,12 @@ export async function* streamRag(params: {
     });
 
     let answer = '';
+    let finishReason: AiFinishReason = 'unknown' as AiFinishReason;
     const seen = new Set<number>();
-    for await (const token of ai.streamText(ragMessages(params, context))) {
+    for await (const token of ai.streamText(ragMessages(params, context), {
+      signal: params.signal,
+      onFinish: (reason) => { finishReason = reason; }
+    })) {
       answer += token;
       yield { type: 'token', text: token };
       // Surface a citation the moment its [n] marker first appears.
@@ -131,6 +182,14 @@ export async function* streamRag(params: {
           yield { type: 'citation', index: idx, citation: citations[idx - 1] };
         }
       }
+    }
+    if (finishReason === 'length' || finishReason === 'content_filter' || finishReason === 'incomplete' || finishReason === 'error') {
+      yield { type: 'error', message: '模型输出不完整，本次回答未保存。请缩小范围后重试。' };
+      return;
+    }
+    if (!answer.trim()) {
+      yield { type: 'error', message: '模型返回了空结果。' };
+      return;
     }
     yield { type: 'done', answer };
   } catch (err) {

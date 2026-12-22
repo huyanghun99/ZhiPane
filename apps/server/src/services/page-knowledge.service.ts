@@ -63,13 +63,19 @@ export async function generatePageKnowledgeArtifacts(pageId: string): Promise<Pa
     sql`${pages.status} <> 'deleted'`
   )).limit(1);
   if (!page) return null;
-  const cacheKey = `${page.id}:${page.contentVersion}`;
+  const cacheKey = `${page.id}:${page.contentVersion}:${page.currentChunkGeneration}`;
   const cached = mapCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     recordKnowledgeStage({ stage: 'page_map', pageId, contentVersion: page.contentVersion, durationMs: Date.now() - startedAt, inputCharacters: page.textContent?.length ?? 0, outputItems: cached.map.sectionTree.length, cacheHit: true });
     return cached.map;
   }
-  const chunks = await db.select({ id: documentChunks.id, content: documentChunks.content }).from(documentChunks).where(eq(documentChunks.pageId, pageId)).orderBy(documentChunks.chunkIndex);
+  const chunks = await db.select({ id: documentChunks.id, content: documentChunks.content })
+    .from(documentChunks)
+    .where(and(
+      eq(documentChunks.pageId, pageId),
+      sql`COALESCE(${documentChunks.metadata}->>'generation', 'legacy') = ${page.currentChunkGeneration}`
+    ))
+    .orderBy(documentChunks.chunkIndex);
   const map = buildPageKnowledgeMap(page.textContent || '', page.title, chunks);
   const [stored] = await db.insert(pageKnowledgeMaps).values({ workspaceId: page.workspaceId, spaceId: page.spaceId, pageId: page.id, contentVersion: page.contentVersion, status: 'ready', mapJson: map, summary: map.primaryTopic, sourceChunkCount: chunks.length, diagnostics: { inputCharacterCount: map.inputCharacterCount, processedCharacterCount: map.processedCharacterCount, coverageRatio: map.coverageRatio } }).onConflictDoUpdate({ target: [pageKnowledgeMaps.pageId, pageKnowledgeMaps.contentVersion], set: { mapJson: map, summary: map.primaryTopic, sourceChunkCount: chunks.length, diagnostics: { inputCharacterCount: map.inputCharacterCount, processedCharacterCount: map.processedCharacterCount, coverageRatio: map.coverageRatio }, updatedAt: sql`now()` } }).returning();
   await db.delete(knowledgeClaims).where(and(eq(knowledgeClaims.pageId, page.id), eq(knowledgeClaims.contentVersion, page.contentVersion)));

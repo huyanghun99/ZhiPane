@@ -134,14 +134,14 @@ export async function processOutputKnowledgeReview(job: {
   }
 
   const taskRes = await db.execute<any>(sql`
-    SELECT id::text AS id, title, page_id::text AS page_id
+    SELECT id::text AS id, title, page_id::text AS page_id, created_by_id::text AS created_by_id
     FROM tasks
     WHERE id = ${taskId}::uuid
       AND workspace_id = ${workspaceId}::uuid
       AND deleted_at IS NULL
     LIMIT 1
   `);
-  const task = taskRes.rows[0] as { id: string; title: string; page_id: string | null } | undefined;
+  const task = taskRes.rows[0] as { id: string; title: string; page_id: string | null; created_by_id: string } | undefined;
   if (!task) {
     logger.warn('output review: task missing or out of workspace', { workspaceId, taskId });
     return;
@@ -151,7 +151,9 @@ export async function processOutputKnowledgeReview(job: {
   // task-link service (link rows are already scoped + soft-delete filtered).
   const sourcePageIds = new Set<string>();
   try {
-    const links = await listLinksByTask(workspaceId, taskId);
+    // Internal jobs have no browser user; the task creator is the trusted
+    // actor whose page visibility bounds the prompt context.
+    const links = await listLinksByTask(workspaceId, taskId, task.created_by_id);
     for (const link of links ?? []) {
       if (link.relationType !== 'source' && link.relationType !== 'reference') continue;
       const id = asUuid(link.pageId);

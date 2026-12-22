@@ -57,7 +57,26 @@ export const updatePageSchema = z.object({
   // Target space for cross-space / cross-workspace moves. The target
   // workspace is resolved from this space on the server, never from the client.
   spaceId: z.string().uuid().optional()
+}).refine(
+  (v) => (v.contentJson === undefined && v.textContent === undefined) || v.contentVersion !== undefined,
+  { message: 'contentVersion is required for a body update' }
+);
+
+/** Navigation links accept only http(s) URLs, whether typed or imported. */
+export const navHttpUrl = z.string().min(1).max(2000).url()
+  .refine((v) => /^https?:\/\//i.test(v), { message: 'URL must be http(s)' });
+
+export const navImportSchema = z.object({
+  groups: z.array(z.object({
+    title: z.string().min(1).max(120),
+    links: z.array(z.object({
+      name: z.string().min(1).max(200),
+      url: navHttpUrl,
+      iconChar: z.string().max(4).nullable().optional()
+    }))
+  }))
 });
+export type NavImport = z.infer<typeof navImportSchema>;
 
 export const searchSchema = z.object({
   workspaceId: z.string().uuid(),
@@ -82,7 +101,7 @@ export const ragAskSchema = searchSchema.extend({
   // When provided, RAG is scoped to a single page (used by the
   // right-panel "ask this page" feature).
   pageId: z.string().uuid().optional()
-});
+}).refine((v) => !!v.spaceId, { message: 'spaceId is required for RAG' });
 
 export const captureSchema = z.object({
   workspaceId: z.string().uuid(),
@@ -128,7 +147,9 @@ export const addGroupMemberSchema = z.object({
 });
 
 export const restoreRevisionSchema = z.object({
-  revisionId: z.string().uuid()
+  revisionId: z.string().uuid(),
+  /** Version the client based its decision on; the server verifies in-transaction. */
+  expectedContentVersion: z.number().int().positive()
 });
 
 export const createTopicSchema = z.object({

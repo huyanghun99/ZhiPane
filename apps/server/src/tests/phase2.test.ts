@@ -165,7 +165,7 @@ describe('phase2 search: query embedding cache', () => {
 });
 
 describe('page move across spaces', () => {
-  it('moves a page to another space in the same workspace', async () => {
+  it('rejects a cross-space move without touching the original tree', async () => {
     await cleanDb();
     const app = makeApp();
     const u = await makeUser('move@example.com');
@@ -191,13 +191,11 @@ describe('page move across spaces', () => {
       method: 'PUT', headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify({ spaceId: target.id, parentPageId: null, position: 0 })
     });
-    expect(moved.status).toBe(200);
-    const body = await moved.json();
-    expect(body.page.spaceId).toBe(target.id);
+    expect(moved.status).toBe(400);
 
     const sourceTree = await (await app.request(`/api/pages/tree?spaceId=${source.id}`, { headers: { cookie } })).json();
     const targetTree = await (await app.request(`/api/pages/tree?spaceId=${target.id}`, { headers: { cookie } })).json();
-    expect(sourceTree.tree).toHaveLength(0);
-    expect(targetTree.tree.some((n: { id: string }) => n.id === pageId)).toBe(true);
+    expect(sourceTree.tree.some((n: { id: string }) => n.id === pageId)).toBe(true);
+    expect(targetTree.tree).toHaveLength(0);
   }, 60000);
 });

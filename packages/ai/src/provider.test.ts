@@ -79,6 +79,40 @@ describe('OpenAICompatibleProvider fetchWithRetry (Phase G S2)', () => {
   });
 });
 
+describe('stream termination', () => {
+  const streamResponse = (body: string) => new Response(body, {
+    status: 200, headers: { 'Content-Type': 'text/event-stream' }
+  });
+
+  it('flushes a final SSE frame that has no trailing newline', async () => {
+    const body = 'data: ' + JSON.stringify({
+      choices: [{ delta: { content: 'TAIL' }, finish_reason: 'stop' }]
+    }) + '\n\ndata: [DONE]';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(streamResponse(body)));
+    let reason = '';
+    const out: string[] = [];
+    for await (const part of makeProvider().streamText([{ role: 'user', content: 'hi' }], {
+      onFinish: (r) => { reason = r; }
+    })) out.push(part);
+    expect(out.join('')).toBe('TAIL');
+    expect(reason).toBe('stop');
+  });
+
+  it('marks EOF without [DONE] as incomplete, not a successful completion', async () => {
+    const body = 'data: ' + JSON.stringify({
+      choices: [{ delta: { content: 'PARTIAL' } }]
+    }) + '\n\n';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(streamResponse(body)));
+    let reason = '';
+    const out: string[] = [];
+    for await (const part of makeProvider().streamText([{ role: 'user', content: 'hi' }], {
+      onFinish: (r) => { reason = r; }
+    })) out.push(part);
+    expect(out.join('')).toBe('PARTIAL');
+    expect(reason).toBe('incomplete');
+  });
+});
+
 describe('reasoning-model responses', () => {
   it('uses reasoning_content when content is empty', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonRes({

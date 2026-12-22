@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { KeyRound, LogOut, Save } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { post, getAiConfig, saveAiConfig, testAiConfig, getAppSettings, saveAppSettings } from '../../api';
+import { getAiConfig, saveAiConfig, testAiConfig, getAppSettings, saveAppSettings } from '../../api';
 import type { User } from '../../types';
 import { AgentSettings } from './AgentSettings';
 
@@ -121,14 +121,6 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
     if (typeof appSettings?.hour === 'number') setOrganizeHour(appSettings.hour);
   }, [appSettings]);
 
-  const logout = useMutation({
-    mutationFn: () => post('/api/auth/logout', {}),
-    onSuccess: () => {
-      qc.clear();
-      onLogout();
-    }
-  });
-
   const cfg = data?.config;
 
   return (
@@ -183,8 +175,14 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
 
           {driver === 'mock' && (
             <div style={{ fontSize: 12, padding: '8px 10px', borderRadius: 6, background: 'color-mix(in srgb, var(--warn) 14%, var(--surface))', color: 'var(--warn)' }}>
-              当前为 Mock 模式：问答与 AI 整理返回演示结果，不会调用真实模型。填好 Key 后请保存并测试连接。
+              当前为显式 Mock 模式：问答与 AI 整理返回演示结果，不会调用真实模型，连接测试也不会判定为真实可用。填好 Key 选择真实驱动后请保存并测试连接。
             </div>
+          )}
+          <p className="muted small" style={{ margin: 0 }}>
+            local_only 空间本轮不提供真实本地模型：生成类能力显示“暂不可用”；确定性本地向量与检索仍可在不访问公网的前提下使用。
+          </p>
+          {testConn.data?.simulated && (
+            <p className="error small" style={{ margin: 0 }}>连接测试由模拟服务响应，未验证真实连通性。</p>
           )}
 
           <label style={fieldStyle}>
@@ -324,7 +322,7 @@ export function SettingsView({ me, onLogout, fullWidth, onToggleFullWidth }: {
       </div>
 
       <div style={{ marginTop: 16 }}>
-        <button className="ghost danger sm" disabled={logout.isPending} onClick={() => logout.mutate()}>
+        <button className="ghost danger sm" onClick={onLogout}>
           <LogOut size={14} /> 退出登录
         </button>
       </div>

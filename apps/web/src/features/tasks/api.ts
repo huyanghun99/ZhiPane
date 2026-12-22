@@ -147,6 +147,30 @@ export function listTasks(workspaceId: string, q: TaskQuery = {}): Promise<TaskL
   if (q.limit !== undefined) p.set('limit', String(q.limit));
   return api(`/api/tasks?${p}`);
 }
+/** Independent date-window query (long events included, cancelled excluded). */
+export function getCalendarTasks(workspaceId: string, q: {
+  from: string; to: string; projectId?: string; includeCompleted?: boolean; offset?: number; limit?: number;
+}): Promise<TaskListResponse> {
+  const p = wsParams(workspaceId);
+  p.set('from', q.from);
+  p.set('to', q.to);
+  if (q.projectId) p.set('projectId', q.projectId);
+  if (q.includeCompleted !== undefined) p.set('includeCompleted', String(q.includeCompleted));
+  if (q.offset !== undefined) p.set('offset', String(q.offset));
+  if (q.limit !== undefined) p.set('limit', String(q.limit));
+  return api(`/api/tasks/calendar?${p}`);
+}
+
+export interface TaskReviewStats {
+  completedThisWeek: number; overdue: number; waitingStalled: number; stalledProjects: number; total: number;
+}
+
+export function getTaskReviewStats(workspaceId: string, since?: string): Promise<TaskReviewStats> {
+  const p = wsParams(workspaceId);
+  if (since) p.set('since', since);
+  return api(`/api/tasks/review-stats?${p}`);
+}
+
 /** Direct deep-link lookup: a task may exist but fall outside the loaded page. */
 export function getTask(workspaceId: string, id: string): Promise<{ task: Task }> {
   return api(`/api/tasks/${id}?${wsParams(workspaceId)}`);
@@ -229,7 +253,7 @@ export function createTaskFromBlock(
 // ------------------------------------------------------------------- AI
 // Backed by ZhiPane's unified (encrypted) AI configuration rather than
 // ZenithFlow's localStorage settings.
-export function aiBreakdown(workspaceId: string, input: { title: string; notes?: string; count?: number }): Promise<{
+export function aiBreakdown(workspaceId: string, input: { taskId: string; title: string; notes?: string; count?: number }): Promise<{
   subtasks: { title: string; estimatedDuration: number }[];
 }> {
   return post('/api/tasks/ai/breakdown', wsBody(workspaceId, input));

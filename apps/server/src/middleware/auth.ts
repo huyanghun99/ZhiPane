@@ -145,7 +145,7 @@ export const authMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   }
   // Fall back to a scoped, revocable Agent token (MCP / CalDAV / external AI).
   // Imported lazily to avoid a module cycle with agent-auth.ts.
-  const { resolveAgentToken, isAgentRouteAllowed, workspaceMatchesBinding } = await import('./agent-auth');
+  const { resolveAgentToken, isAgentRouteAllowed, assertAgentAccess } = await import('./agent-auth');
   const agent = token ? await resolveAgentToken(token) : null;
   if (!agent) return c.json({ error: 'Unauthorized' }, 401);
   // An Agent Token must never silently inherit the full browser-session REST
@@ -153,21 +153,22 @@ export const authMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   if (!isAgentRouteAllowed(c.req.method, c.req.path)) {
     return c.json({ error: 'Forbidden: Agent Token cannot access this REST route' }, 403);
   }
-  // Enforce the token's workspace binding for every request that names a target.
-  if (!workspaceMatchesBinding(agent.workspaceId, c.req.query('workspaceId'))) {
-    return c.json({ error: 'Forbidden: token is bound to another workspace' }, 403);
-  }
-  if (agent.workspaceId && ['POST', 'PUT', 'PATCH'].includes(c.req.method)) {
+  let target = c.req.query('workspaceId') ?? null;
+  if (['POST', 'PUT', 'PATCH'].includes(c.req.method)) {
     // Hono caches the parsed JSON body, so downstream validators still work.
     const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
     if (body && typeof body === 'object' && !Array.isArray(body) && 'workspaceId' in body) {
-      const declared = body.workspaceId;
       // A bound token must not widen its scope by declaring `null` (or any
       // other non-string) — that used to bypass the binding entirely.
-      if (typeof declared !== 'string' || !workspaceMatchesBinding(agent.workspaceId, declared)) {
+      if (agent.workspaceId && typeof body.workspaceId !== 'string') {
         return c.json({ error: 'Forbidden: token is bound to another workspace' }, 403);
       }
+      target = typeof body.workspaceId === 'string' ? body.workspaceId : null;
     }
+  }
+  // Binding AND live membership/undeleted workspace are checked on every use.
+  if (!(await assertAgentAccess(agent, target))) {
+    return c.json({ error: 'Forbidden: token is not authorized for this workspace' }, 403);
   }
   c.set('user', agent.user);
   c.set('agentTokenId', agent.tokenId);

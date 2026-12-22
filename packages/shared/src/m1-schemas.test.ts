@@ -64,7 +64,7 @@ describe('M1 schemas', () => {
 
   it('restoreRevisionSchema requires revisionId', () => {
     const uuid = crypto.randomUUID();
-    const parsed = restoreRevisionSchema.parse({ revisionId: uuid });
+    const parsed = restoreRevisionSchema.parse({ revisionId: uuid, expectedContentVersion: 3 });
     expect(parsed.revisionId).toBe(uuid);
   });
 

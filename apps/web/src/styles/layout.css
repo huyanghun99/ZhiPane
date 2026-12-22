@@ -745,11 +745,15 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
 .rp-tabs button { padding: 6px 10px; }
 
 /* Print (export to PDF) */
+/* Zero page margin suppresses the browser's default header/footer (URL, date,
+   title, page number), which is drawn inside the @page margin area. */
+@page { margin: 0; }
 @media print {
   .topbar, .kb-toolbar, .sidebar, .right-panel, .right-region, .page-editor-head, .fav-toggle, .draft-banner, .editor-toolbar { display: none !important; }
-  .app-shell-3, .main-col, .center-and-right, .center, .page-editor { display: block !important; height: auto !important; overflow: visible !important; }
+  .app-shell-3, .shell-body, .main-col, .center-and-right, .center, .page-editor { display: block !important; grid-template-columns: none !important; height: auto !important; overflow: visible !important; }
   .page-editor { padding: 0 !important; max-width: none !important; }
-  body { background: #fff !important; }
+  body { background: #fff !important; padding: 14mm 16mm; }
+  .page-title-row { padding: 0 !important; }
   .title-input { border: 0 !important; font-size: 28px !important; font-weight: 700 !important; padding: 0 !important; margin-bottom: 16px !important; }
   .editor-content { padding: 0 !important; }
   .ProseMirror { border: 0 !important; padding: 0 !important; }

@@ -14,6 +14,8 @@ export interface Citation {
   chunkId?: string;
   title: string;
   excerpt: string;
+  /** Ranking position, not a calibrated probability. Never render as a %. */
+  rank?: number;
   score?: number;
 }
 

@@ -10,6 +10,23 @@ describe('web api helpers smoke', () => {
     expect(typeof put).toBe('function');
   });
 
+  it('keeps JSON content-type when custom headers are supplied', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await put('/api/pages/1', { title: 't' }, { headers: { 'X-Zhipane-Page-Session': 's1' } });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    const headers = new Headers(init.headers);
+    expect(headers.get('content-type')).toBe('application/json');
+    expect(headers.get('x-zhipane-page-session')).toBe('s1');
+    expect(init.method).toBe('PUT');
+  });
+
   it('turns a nested ZodError object into a readable string', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
       error: { issues: [{ path: ['source', 'text'], message: 'Required' }] }

@@ -71,10 +71,11 @@ function aiErrorMessage(code: AiTransformErrorCode, payload: unknown, fallback =
 }
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const { headers, ...rest } = options;
   const res = await fetch(path, {
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
-    ...options
+    ...rest,
+    headers: { 'Content-Type': 'application/json', ...(headers ?? {}) }
   });
   if (!res.ok) {
     let data: unknown = null;
@@ -544,8 +545,12 @@ export function listPageRevisions(pageId: string): Promise<{ revisions: PageRevi
   return api(`/api/pages/${pageId}/revisions`);
 }
 
-export function restorePageRevision(pageId: string, revisionId: string): Promise<{ page: PageDetail }> {
-  return post(`/api/pages/${pageId}/restore-revision`, { revisionId });
+export function restorePageRevision(
+  pageId: string,
+  revisionId: string,
+  expectedContentVersion: number
+): Promise<{ page: PageDetail }> {
+  return post(`/api/pages/${pageId}/restore-revision`, { revisionId, expectedContentVersion });
 }
 
 /** Rename a page (lightweight — no content-version bump). */
@@ -602,6 +607,8 @@ export function getAiConfig(): Promise<{ config: AiConfigDTO | null }> {
 
 export interface AiConfigTestResult {
   ok: boolean;
+  /** True when the response came from a simulator, not the configured service. */
+  simulated?: boolean;
   chat: { ok: boolean; latencyMs: number; error?: string };
   embedding: { ok: boolean; dimension?: number; latencyMs: number; error?: string };
 }
@@ -683,6 +690,12 @@ export function getAgentConfig(): Promise<{
   generic: { mcpServers: Record<string, unknown> };
 }> {
   return get('/api/agent/config');
+}
+
+export function getAgentMode(): Promise<{
+  mode: 'internal' | 'external'; enabled: boolean; paused: boolean; reason: string | null;
+}> {
+  return get('/api/agent/mode');
 }
 
 export function saveAppSettings(hour: number): Promise<{ ok: boolean; hour: number }> {

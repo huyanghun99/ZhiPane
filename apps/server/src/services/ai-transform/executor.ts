@@ -106,8 +106,10 @@ async function callModel(
       release();
     }
     if (deps.signal.aborted) throw new Error('CANCELLED');
-    if (finishReason === 'length' || finishReason === 'content_filter') {
-      throw new ExecutorError('TRUNCATED_OUTPUT', '模型输出达到上限，结果不完整，请缩小范围后重试。', stage);
+    // An incomplete close / upstream error is never a successful output and
+    // must never reach the success cache.
+    if (finishReason === 'length' || finishReason === 'content_filter' || finishReason === 'incomplete' || finishReason === 'error') {
+      throw new ExecutorError('TRUNCATED_OUTPUT', '模型输出不完整，请缩小范围后重试。', stage);
     }
     if (!acc.trim()) throw new ExecutorError('UPSTREAM_ERROR', '模型返回了空结果。', stage);
     result = acc;
@@ -262,23 +264,33 @@ async function executeHierarchical(deps: ExecutorDeps): Promise<string> {
   deps.onProgress('final', completed + 1, completed + 1, '正在生成最终总结');
   // A dedicated final call: regenerate skips exactly this one cache entry while
   // every segment/merge result is still reused.
+  // callModel must NOT emit tokens here: the final sequence is emitted once,
+  // below, after the complete output has passed all termination checks.
   const finalText = await callModel(
-    scoped, messages, 'final-summary', estimateTokens(input), 'final', true, deps.regenerate, finalKey
+    scoped, messages, 'final-summary', estimateTokens(input), 'final', false, deps.regenerate, finalKey
   );
   for (const part of textChunks(finalText)) deps.onToken(part);
   return finalText;
 }
 
+/**
+ * Never silently truncate the tail. If a value cannot fit the merge budget,
+ * report a budget error so the request fails instead of claiming success with
+ * lost information.
+ */
 function headForMerge(text: string, tokenLimit: number): string {
+  const chunks = text.split('\n\n');
   const out: string[] = [];
   let used = 0;
-  for (const chunk of text.split('\n\n')) {
+  for (const chunk of chunks) {
     const cost = estimateTokens(chunk);
-    if (used + cost > tokenLimit) break;
+    if (used + cost > tokenLimit) {
+      throw new ExecutorError('INPUT_TOO_LARGE', '摘要归并超出预算，无法完整保留尾部内容，请缩小范围后重试。', 'merge');
+    }
     out.push(chunk);
     used += cost;
   }
-  return out.join('\n\n') || text.slice(0, tokenLimit * 2);
+  return out.join('\n\n');
 }
 
 function groupWithinBudget(items: SummaryItem[], tokenLimit: number): SummaryItem[][] {

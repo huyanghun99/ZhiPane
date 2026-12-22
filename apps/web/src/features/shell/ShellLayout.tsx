@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookOpen } from 'lucide-react';
 import { api, post } from '../../api';
 import { urls, routeToUrl, spaceSwitchUrl } from '../../nav';
-import { extractText } from '../../editor/prosemirror';
+import { extractText, type PMNode } from '../../editor/prosemirror';
 import { getTheme, cycleTheme, type ThemeMode } from '../../theme';
 // The palette pulls in pinyin-pro's dictionary (~hundreds of KB). Split it out
 // of the entry chunk and only fetch it the first time ⌘K is used — mirrors the
@@ -35,6 +35,8 @@ import { AskView } from '../ask/AskView';
 import { useDialog } from '../../components/Dialog';
 import type { MainRoute, PageDetail, Space, TreeNode, User, Workspace } from '../../types';
 import { useTasksShell } from './useTasksShell';
+import { pageSaveCoordinator, type DraftFailure } from '../notes/saveCoordinator';
+import { cancelAllSearchRequests, clearSearchCache } from '../../hooks/searchCache';
 
 // Route-level views are fetched on first use. This keeps Tiptap / Excalidraw
 // (PageEditor), the task workbench and the graph renderer out of the entry chunk.
@@ -73,6 +75,28 @@ export function ShellLayout({ me }: { me: User }) {
   const { workspaces, workspacesLoaded, spaces, workspace, space, pageId, activeRoute, me: meUser } = ctx;
 
   const toast = useToast();
+  const [draftFailure, setDraftFailure] = useState<DraftFailure | null>(null);
+
+  // Leave-page paths are handled with the PREVIOUS page id captured in a ref,
+  // never by reading an editor ref that may already point at the new page.
+  const activePageRef = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = activePageRef.current;
+    if (previous && previous !== pageId) pageSaveCoordinator.leavePage(previous);
+    activePageRef.current = pageId;
+  }, [pageId]);
+
+  useEffect(() => {
+    const onUnload = () => pageSaveCoordinator.flushAllKeepalive();
+    window.addEventListener('beforeunload', onUnload);
+    return () => window.removeEventListener('beforeunload', onUnload);
+  }, []);
+
+  useEffect(() => pageSaveCoordinator.onDraftFailure((failure) => {
+    setDraftFailure(failure);
+    toast.error('本地草稿写入失败，修改暂未落盘');
+  }), [toast]);
+
   // All task hooks are called unconditionally here — before the root-scope
   // skeleton early return — so the render never sees a changed hook count.
   const tasksShell = useTasksShell({
@@ -211,8 +235,12 @@ export function ShellLayout({ me }: { me: User }) {
 
   const logout = useMutation({
     mutationFn: () => post('/api/auth/logout', {}),
+    // Abort requests made under the old identity before they can write back.
+    onMutate: () => cancelAllSearchRequests(),
     onSuccess: () => {
+      clearSearchCache(qc);
       qc.clear();
+      pageSaveCoordinator.reset();
       navigate(urls.home());
     }
   });
@@ -443,13 +471,14 @@ export function ShellLayout({ me }: { me: User }) {
           spaces={spaces}
           initialQuery={q}
           onOpenPage={onOpenPage}
+          userId={meUser.id}
         />
       );
     }
     if (pageMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
       if (!workspace || !space) return <AccessDenied onGoHome={() => onNavigate('home')} />;
-      return <PageEditor workspace={workspace} space={space} pageId={pageId!} onSelectPage={onSelectPage} />;
+      return <PageEditor workspace={workspace} space={space} pageId={pageId!} userId={meUser.id} onSelectPage={onSelectPage} />;
     }
     if (spaceHomeMatch) {
       if (ctx.isResolving) return <EditorSkeleton />;
@@ -696,6 +725,31 @@ export function ShellLayout({ me }: { me: User }) {
       )}
 
       <ShortcutsHelp open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {draftFailure && (
+        <div className="draft-banner" role="alert" style={{
+          position: 'fixed', bottom: 16, left: '50%', transform: 'translateX(-50%)',
+          zIndex: 200, maxWidth: 760
+        }}>
+          <span className="draft-info">
+            本地草稿写入失败（存储不可用或已满），这次修改尚未落盘。可以重试或先把正文复制到剪贴板。
+          </span>
+          <div className="draft-actions">
+            <button className="primary sm" onClick={() => {
+              if (pageSaveCoordinator.retryDraft(draftFailure)) {
+                toast.success('草稿已保存');
+                setDraftFailure(null);
+              } else {
+                toast.error('仍然无法保存草稿，请先复制正文');
+              }
+            }}>重试保存</button>
+            <button className="ghost sm" onClick={() => {
+              const text = `${draftFailure.draft.title}\n\n${extractText(draftFailure.draft.doc as PMNode)}`;
+              void navigator.clipboard?.writeText(text);
+            }}>复制正文</button>
+            <button className="ghost sm" onClick={() => setDraftFailure(null)}>知道了</button>
+          </div>
+        </div>
+      )}
       {showOnboarding && (activeRoute === 'home' || activeRoute === 'page') && (
         <Onboarding onClose={() => setShowOnboarding(false)} onCreateSpace={() => { void onCreateSpace(); }} />
       )}

@@ -99,7 +99,7 @@ describe('T1-4 backup storage key and restore workspace binding', () => {
     expect(backups[0]).toHaveProperty('storageKey', backup.storageKey);
   });
 
-  it('refuses to restore a backup into a different workspace', async () => {
+  it('refuses in-app JSON restore at the service and HTTP layers', async () => {
     const app = makeApp();
     const user = await makeUser('backup-restore@example.com');
     const wsA = await makeWorkspace(user, 'wsA');
@@ -118,12 +118,12 @@ describe('T1-4 backup storage key and restore workspace binding', () => {
       headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify({ backupId: backup.id })
     });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(410);
     const same = await app.request('/api/backups/restore?workspaceId=' + wsA.id, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify({ backupId: backup.id })
     });
-    expect(same.status).toBe(200);
+    expect(same.status).toBe(410);
   });
 });

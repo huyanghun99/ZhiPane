@@ -473,16 +473,14 @@ function RelatedTab({ pageId, space, onOpenPage }: { pageId: string; space: Spac
   }
   return (
     <div className="rp-related">
-      {related.map((n) => (
+      {related.map((n, index) => (
         <button key={n.id} className="rp-related-item" onClick={() => {
           if (n.type === 'page') onOpenPage(n.id);
           else navigate(`${urls.wiki(space.id)}?topicId=${n.id}`);
         }}>
           <span className={`rp-related-kind ${n.type}`}>{n.type === 'page' ? '笔记' : '主题'}</span>
           <span className="rp-related-title">{n.label}</span>
-          <span className="rel-bar" title={`相关度 ${Math.round(n.score)}%`}>
-            <span className="rel-fill" style={{ width: `${Math.min(100, Math.max(4, n.score))}%` }} />
-          </span>
+          <span className="src-rel rel-na" title="按图谱关联排序，不代表概率">第 {index + 1} 位</span>
         </button>
       ))}
     </div>

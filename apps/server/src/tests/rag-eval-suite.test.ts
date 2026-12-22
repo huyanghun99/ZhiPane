@@ -5,7 +5,7 @@
  * MockAiProvider (never touches the network) and prints 7 quality metrics.
  *
  * Usage:
- *   pnpm --filter @zhipane/server exec vitest run src/tests/rag-eval-suite.ts
+ *   pnpm --filter @zhipane/server exec vitest run src/tests/rag-eval-suite.test.ts
  *
  * The dataset covers 6 categories per RAG-EVALUATION.md:
  *   - 20 Chinese exact-fact questions

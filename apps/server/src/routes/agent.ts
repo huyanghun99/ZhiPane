@@ -1,7 +1,5 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { sql } from 'drizzle-orm';
-import { db } from '../db/client';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import {
   AGENT_SCOPES, createAgentToken, listAgentTokens, revokeAgentToken,
@@ -9,6 +7,7 @@ import {
 } from '../middleware/agent-auth';
 import { env } from '../env';
 import { getAppPreferences, saveAppPreferences } from '../services/app-preferences';
+import { canViewWorkspace } from '../services/permission.service';
 import {
   ExternalJobError, type AgentActor,
   listExternalJobs, claimExternalJob, heartbeatExternalJob, getExternalJobPayload, getExternalJobResult,
@@ -34,11 +33,6 @@ agentRoutes.use('/tokens/*', browserSessionOnly);
 agentRoutes.use('/preferences', browserSessionOnly);
 agentRoutes.use('/config', browserSessionOnly);
 
-async function rows<T = Record<string, unknown>>(q: ReturnType<typeof sql>): Promise<T[]> {
-  const r = await db.execute(q) as unknown as { rows: T[] };
-  return r.rows ?? [];
-}
-
 // ------------------------------------------------------------ token management
 const createTokenSchema = z.object({
   name: z.string().min(1).max(80),
@@ -55,12 +49,9 @@ agentRoutes.post('/tokens', async (c) => {
   const body = createTokenSchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: 'Invalid input', details: body.error.message }, 400);
   const v = body.data;
-  // A token may only be bound to a workspace the caller belongs to.
-  if (v.workspaceId) {
-    const ok = await rows(sql`
-      SELECT 1 FROM workspace_members WHERE workspace_id=${v.workspaceId}::uuid AND user_id=${c.get('user').id}::uuid LIMIT 1
-    `);
-    if (!ok.length) return c.json({ error: 'Forbidden: not a member of that workspace' }, 403);
+  // A token may only be bound to a workspace the caller can still view.
+  if (v.workspaceId && !(await canViewWorkspace(c.get('user').id, v.workspaceId))) {
+    return c.json({ error: 'Forbidden: not a member of that workspace' }, 403);
   }
   const created = await createAgentToken({
     userId: c.get('user').id, name: v.name, scopes: v.scopes,
@@ -197,6 +188,7 @@ agentRoutes.post('/jobs/:id/fail', async (c) => {
 });
 
 agentRoutes.get('/jobs/:id/result', async (c) => {
+  if (!requireScope(c, 'ai:claim')) return c.json({ error: 'Forbidden: ai:claim required' }, 403);
   try { return c.json({ result: await getExternalJobResult(actorOf(c), c.req.param('id')) }); }
   catch (err) { return externalError(c, err); }
 });

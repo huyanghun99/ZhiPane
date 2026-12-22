@@ -14,6 +14,7 @@ import {
   Download, GripVertical, MoreHorizontal, Pencil, Plus, Search,
   Settings as SettingsIcon, Star, Trash2, Upload
 } from 'lucide-react';
+import { navHttpUrl, navImportSchema } from '@zhipane/shared';
 import { useToast } from '../../components/Toast';
 import { useDialog } from '../../components/Dialog';
 import {
@@ -274,6 +275,10 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
     if (!siteModal || !siteName.trim() || !siteUrl.trim()) return;
     let url = siteUrl.trim();
     if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    if (!navHttpUrl.safeParse(url).success) {
+      toast.error('请输入合法的 http(s) 网址');
+      return;
+    }
     const onSuccess = () => setSiteModal(null);
     if (siteModal.linkId) updateLinkMut.mutate({ id: siteModal.linkId, name: siteName.trim(), url }, { onSuccess });
     else createLinkMut.mutate({ groupId: siteModal.groupId, name: siteName.trim(), url }, { onSuccess });
@@ -401,14 +406,17 @@ export function NavView({ workspace }: { workspace: { id: string } }) {
   const onImportFile = async (file: File) => {
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (!Array.isArray(parsed)) throw new Error('格式错误');
-      await importNav(workspaceId, parsed.map((g: { title: string; links?: { name: string; url: string; iconChar?: string }[] }) => ({
-        title: g.title, links: (g.links ?? []).map((l) => ({ name: l.name, url: l.url, iconChar: l.iconChar }))
+      const raw = JSON.parse(text);
+      // The exported shape is a bare groups array; wrap it for the shared
+      // contract so client and server validate exactly the same fields.
+      const parsed = navImportSchema.parse(Array.isArray(raw) ? { groups: raw } : raw);
+      await importNav(workspaceId, parsed.groups.map((g) => ({
+        title: g.title,
+        links: g.links.map((l) => ({ name: l.name, url: l.url, iconChar: l.iconChar?.trim() || null }))
       })));
       invalidate();
       toast.success('导航数据已导入');
-    } catch { toast.error('导入失败：文件格式错误'); }
+    } catch { toast.error('导入失败：文件格式错误或包含非法 URL'); }
   };
 
   const confirmDeleteGroup = (g: NavGroup) => {

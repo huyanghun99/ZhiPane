@@ -4,7 +4,7 @@ import { and, eq, desc } from 'drizzle-orm';
 import { ragAskSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { rateLimitMiddleware } from '../middleware/rate-limit';
-import { askRag, streamRag } from '../services/rag.service';
+import { askRag, RagScopeError, resolveRagScope, streamRag } from '../services/rag.service';
 import { isAiDisabledError, createAiProviderForContext } from '../services/ai.service';
 import { db } from '../db/client';
 import { ragSessions } from '@zhipane/db';
@@ -16,9 +16,16 @@ ragRoutes.use('*', authMiddleware);
 ragRoutes.post('/ask', rateLimitMiddleware('rag.ask'), zValidator('json', ragAskSchema), async (c) => {
   const user = c.get('user');
   const input = c.req.valid('json');
+  let scope;
+  try {
+    scope = await resolveRagScope({ userId: user.id, ...input });
+  } catch (err) {
+    if (err instanceof RagScopeError) return c.json({ error: err.message }, err.status);
+    throw err;
+  }
   let answer;
   try {
-    answer = await askRag({ userId: user.id, ...input });
+    answer = await askRag({ userId: user.id, ...input, ...scope });
   } catch (err) {
     if (isAiDisabledError(err)) return c.json({ error: 'AI is disabled for this space' }, 403);
     throw err;
@@ -44,14 +51,22 @@ ragRoutes.post('/ask', rateLimitMiddleware('rag.ask'), zValidator('json', ragAsk
 ragRoutes.post('/ask/stream', rateLimitMiddleware('rag.ask.stream'), zValidator('json', ragAskSchema), async (c) => {
   const user = c.get('user');
   const input = c.req.valid('json');
+  let scope;
+  try {
+    scope = await resolveRagScope({ userId: user.id, ...input });
+  } catch (err) {
+    if (err instanceof RagScopeError) return c.json({ error: err.message }, err.status);
+    throw err;
+  }
 
   // Pre-check the space policy. A disabled space must not even open the stream.
   try {
-    await createAiProviderForContext({ workspaceId: input.workspaceId, spaceId: input.spaceId, userId: user.id });
+    await createAiProviderForContext({ workspaceId: input.workspaceId, spaceId: scope.spaceId, userId: user.id });
   } catch (err) {
     if (isAiDisabledError(err)) return c.json({ error: 'AI is disabled for this space' }, 403);
     throw err;
   }
+  const requestSignal = c.req.raw.signal;
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -62,7 +77,7 @@ ragRoutes.post('/ask/stream', rateLimitMiddleware('rag.ask.stream'), zValidator(
       let answer = '';
       let sessionId: string | undefined;
       try {
-        for await (const ev of streamRag({ userId: user.id, ...input })) {
+        for await (const ev of streamRag({ userId: user.id, ...input, ...scope, signal: requestSignal })) {
           if (ev.type === 'sources') citations = ev.citations;
           if (ev.type === 'done') {
             answer = ev.answer;

@@ -1,14 +1,11 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import {
-  documentChunks, knowledgeClaims, pageAiProfiles, pageKnowledgeMaps,
-  pages, topicCandidates
-} from '@zhipane/db';
+import { env } from '../env';
+import { pageRevisions, pages } from '@zhipane/db';
 import { extractTextFromProseMirrorJson, tokenizeChineseFriendly } from '../utils/text';
 import { enqueueJob } from './job-runner';
 import { pageProcessDedupeKey } from './wiki-idempotency';
 import { getSpacePolicy } from './ai.service';
-import { canEditSpace } from './permission.service';
 import * as repo from '../repositories/page.repository';
 import { sanitizeProseMirrorDoc } from '../utils/text';
 
@@ -41,9 +38,64 @@ export interface CreatePageInput {
 
 export type UpdateResult =
   | { ok: true; page: Record<string, unknown> }
-  | { ok: false; reason: 'forbidden' | 'notfound' | 'conflict' | 'bad_parent' };
+  | { ok: false; reason: 'forbidden' | 'notfound' | 'conflict' | 'bad_parent' | 'version_required' | 'cross_space_moves_disabled' };
+
+export type RestoreResult =
+  | { ok: true; page: Record<string, unknown> }
+  | { ok: false; reason: 'notfound' | 'conflict'; serverVersion?: number };
+
+/** The transaction client and the root db share the query-builder surface. */
+type Executor = any;
+
+/** pgJSONB may reorder object keys; compare content structurally, not textually. */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  return `{${Object.keys(obj).sort()
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
 
 class CASConflict extends Error {}
+class PageMissing extends Error {}
+class RevisionMissing extends Error {}
+class VersionMismatch extends Error {
+  constructor(readonly version: number) { super('Version conflict'); }
+}
+
+/**
+ * Decide whether this body write must archive the previous body. The decision
+ * is made by the server inside the page-locking transaction: an autosave only
+ * archives the first change and then at most one change per interval, while
+ * explicit overwrites and restores always archive. A version that is already
+ * archived is never snapshotted twice.
+ */
+async function shouldArchiveRevision(
+  tx: Executor,
+  pageId: string,
+  version: number,
+  autosave: boolean,
+  now: number
+): Promise<boolean> {
+  const archived = await tx
+    .select({ id: pageRevisions.id })
+    .from(pageRevisions)
+    .where(and(eq(pageRevisions.pageId, pageId), eq(pageRevisions.contentVersion, version)))
+    .limit(1);
+  // The same predecessor is never archived twice (also enforced by a unique index).
+  if (archived.length > 0) return false;
+  if (!autosave) return true;
+  const [latest] = await tx
+    .select({ createdAt: pageRevisions.createdAt })
+    .from(pageRevisions)
+    .where(eq(pageRevisions.pageId, pageId))
+    .orderBy(desc(pageRevisions.createdAt))
+    .limit(1);
+  // First body change of a page: always keep its predecessor.
+  if (!latest) return true;
+  if (env.REVISION_INTERVAL_MS === 0) return false;
+  return now - new Date(latest.createdAt).getTime() >= env.REVISION_INTERVAL_MS;
+}
 
 export async function getSpaceOrNull(spaceId: string) {
   return repo.getSpaceById(spaceId);
@@ -155,39 +207,39 @@ export async function updatePage(
     return { ok: true, page: { ...current, icon: updated.icon } };
   }
 
-  // --- Move / reorder (Phase 6 + cross-space) ------------------------------
-  // Still lightweight: no contentVersion bump and no LLM re-enqueue. The target
-  // workspace is derived from the target space, never accepted from the client.
+  // --- Same-space move / reorder -------------------------------------------
+  // Cross-space / cross-workspace moves are explicitly rejected at all entry
+  // points: derivative data, attachments and references are not migrated.
   const wantsMove = input.parentPageId !== undefined || input.position !== undefined || input.spaceId !== undefined;
   if (wantsMove) {
-    const targetSpaceId = input.spaceId ?? current.spaceId;
-    const targetSpace = await repo.getSpaceById(targetSpaceId);
-    if (!targetSpace) return { ok: false, reason: 'notfound' };
-    if (targetSpace.id !== current.spaceId && !(await canEditSpace(user.id, targetSpace.id))) {
-      return { ok: false, reason: 'forbidden' };
-    }
+    if (input.spaceId && input.spaceId !== current.spaceId) return { ok: false, reason: 'cross_space_moves_disabled' };
     const newParent = input.parentPageId !== undefined ? input.parentPageId : current.parentPageId;
+    if (newParent === pageId) return { ok: false, reason: 'bad_parent' };
     if (newParent) {
       const parent = await repo.getPageById(newParent);
-      if (!parent || parent.spaceId !== targetSpace.id) return { ok: false, reason: 'bad_parent' };
+      if (!parent || parent.workspaceId !== current.workspaceId || parent.spaceId !== current.spaceId
+        || parent.deletedAt || parent.status === 'deleted') {
+        return { ok: false, reason: 'bad_parent' };
+      }
+      // Walk ancestors to reject self-reference and descendant cycles. Bound
+      // the walk so legacy corrupt data can never hang the request.
+      let cursor: string | null = newParent;
+      const seen = new Set<string>();
+      while (cursor && seen.size < 1000) {
+        if (cursor === pageId) return { ok: false, reason: 'bad_parent' };
+        if (seen.has(cursor)) return { ok: false, reason: 'bad_parent' };
+        seen.add(cursor);
+        const ancestor = await repo.getPageById(cursor);
+        cursor = ancestor?.parentPageId ?? null;
+      }
+      if (cursor) return { ok: false, reason: 'bad_parent' };
     }
     await db.transaction(async (tx) => {
       await tx.update(pages).set({
         parentPageId: newParent,
-        spaceId: targetSpace.id,
-        workspaceId: targetSpace.workspaceId,
         updatedById: user.id,
         updatedAt: sql`now()`
       }).where(eq(pages.id, pageId));
-
-      // Keep page-scoped derivatives in the same space so search, RAG and AI
-      // profiles do not leak across spaces after the move.
-      for (const table of [documentChunks, pageAiProfiles, pageKnowledgeMaps, knowledgeClaims, topicCandidates]) {
-        await tx.update(table).set({
-          workspaceId: targetSpace.workspaceId,
-          spaceId: targetSpace.id
-        }).where(eq(table.pageId, pageId));
-      }
 
       if (input.position !== undefined) {
         // `position` is an insertion INDEX in the target sibling list.
@@ -195,7 +247,7 @@ export async function updatePage(
           .select({ id: pages.id })
           .from(pages)
           .where(and(
-            eq(pages.spaceId, targetSpace.id),
+            eq(pages.spaceId, current.spaceId),
             sql`parent_page_id IS NOT DISTINCT FROM ${newParent}`,
             eq(pages.status, 'normal'),
             sql`id != ${pageId}`
@@ -213,39 +265,98 @@ export async function updatePage(
     return { ok: true, page: updated };
   }
 
-  const policy = await getSpacePolicy(current.spaceId);
+  // A body write without an explicit version is the classic "old client
+  // clobbers newer text" channel. Icons / moves / renames are lightweight
+  // metadata and deliberately do not need a content version.
+  const hasBody = input.contentJson !== undefined || input.textContent !== undefined;
+  if (hasBody && input.contentVersion === undefined) {
+    return { ok: false, reason: 'version_required' };
+  }
+
   const nextContentJson = sanitizeProseMirrorDoc(input.contentJson ?? current.contentJson);
   const nextText = input.textContent ?? extractTextFromProseMirrorJson(nextContentJson as object);
+  const bodyChanged =
+    stableStringify(nextContentJson) !== stableStringify(current.contentJson) ||
+    nextText !== current.textContent;
+  const nextTitle = input.title ?? current.title;
+  const titleChanged = nextTitle !== current.title;
+
+  // No body change: no revision, no AI job, no version bump. A stale version
+  // is still reported so the client can refresh instead of overwriting.
+  if (!bodyChanged && input.contentVersion !== undefined && input.contentVersion !== current.contentVersion) {
+    return { ok: false, reason: 'conflict' };
+  }
+  if (!bodyChanged) {
+    if (!titleChanged && input.icon === undefined) return { ok: true, page: current };
+    try {
+      const updated = await db.transaction(async (tx) => {
+        const [u] = await tx
+          .update(pages)
+          .set({
+            title: nextTitle,
+            icon: input.icon !== undefined ? input.icon : current.icon,
+            ftsTokens: tokenizeChineseFriendly(`${nextTitle}\n${current.textContent}`),
+            updatedById: user.id,
+            updatedAt: sql`now()`
+          })
+          .where(and(
+            eq(pages.id, pageId),
+            input.contentVersion !== undefined ? eq(pages.contentVersion, input.contentVersion) : sql`true`
+          ))
+          .returning();
+        if (!u) throw new CASConflict();
+        return u;
+      });
+      return { ok: true, page: updated };
+    } catch (err) {
+      if (err instanceof CASConflict) return { ok: false, reason: 'conflict' };
+      throw err;
+    }
+  }
+
+  const policy = await getSpacePolicy(current.spaceId);
+  const expectedVersion = input.contentVersion as number;
   const nextVersion = current.contentVersion + 1;
 
   try {
     const updated = await db.transaction(async (tx) => {
+      // Lock the page row first so the archive decision and the CAS write see
+      // the same version. Concurrent saves / restores serialise here.
+      const [locked] = await tx
+        .select()
+        .from(pages)
+        .where(eq(pages.id, pageId))
+        .limit(1)
+        .for('update');
+      if (!locked) throw new PageMissing();
+      if (locked.contentVersion !== expectedVersion) throw new CASConflict();
+
       const [u] = await tx
         .update(pages)
         .set({
-          title: input.title ?? current.title,
-          icon: input.icon !== undefined ? input.icon : current.icon,
+          title: input.title ?? locked.title,
+          icon: input.icon !== undefined ? input.icon : locked.icon,
           contentJson: nextContentJson,
           textContent: nextText,
-          ftsTokens: tokenizeChineseFriendly(`${input.title ?? current.title}\n${nextText}`),
+          ftsTokens: tokenizeChineseFriendly(`${input.title ?? locked.title}\n${nextText}`),
           contentVersion: nextVersion,
           llmProcessStatus: policy === 'disabled' ? 'ignored' : 'pending',
           llmDirtyReason: 'page_updated',
           updatedById: user.id,
           updatedAt: sql`now()`
         })
-        .where(and(eq(pages.id, pageId), eq(pages.contentVersion, input.contentVersion ?? current.contentVersion)))
+        .where(and(eq(pages.id, pageId), eq(pages.contentVersion, expectedVersion)))
         .returning();
       if (!u) throw new CASConflict();
 
-      if (!input.autosave) {
+      if (await shouldArchiveRevision(tx, pageId, locked.contentVersion, !!input.autosave, Date.now())) {
         await repo.insertRevision(
           {
-            pageId: current.id,
-            contentVersion: current.contentVersion,
-            title: current.title,
-            contentJson: current.contentJson,
-            textContent: current.textContent,
+            pageId: locked.id,
+            contentVersion: locked.contentVersion,
+            title: locked.title,
+            contentJson: locked.contentJson,
+            textContent: locked.textContent,
             createdById: user.id
           },
           tx
@@ -283,6 +394,7 @@ export async function updatePage(
     return { ok: true, page: updated };
   } catch (err) {
     if (err instanceof CASConflict) return { ok: false, reason: 'conflict' };
+    if (err instanceof PageMissing) return { ok: false, reason: 'notfound' };
     throw err;
   }
 }
@@ -349,46 +461,101 @@ export async function listRevisions(pageId: string) {
 export async function restoreRevision(
   user: { id: string },
   pageId: string,
-  revisionId: string
-): Promise<{ page: Record<string, unknown> } | { ok: false; reason: string }> {
-  const rev = await repo.getRevisionById(revisionId);
-  if (!rev || rev.pageId !== pageId) return { ok: false, reason: 'notfound' };
+  revisionId: string,
+  expectedContentVersion: number
+): Promise<RestoreResult> {
   const current = await repo.getPageDetail(pageId);
   if (!current) return { ok: false, reason: 'notfound' };
+  const policy = await getSpacePolicy(current.spaceId);
 
-  await repo.insertRevision({
-    pageId: current.id,
-    contentVersion: current.contentVersion,
-    title: current.title,
-    contentJson: current.contentJson,
-    textContent: current.textContent,
-    createdById: user.id
-  });
-  await db
-    .update(pages)
-    .set({
-      title: rev.title,
-      contentJson: rev.contentJson,
-      textContent: rev.textContent,
-      ftsTokens: tokenizeChineseFriendly(`${rev.title}\n${rev.textContent}`),
-      contentVersion: current.contentVersion + 1,
-      llmProcessStatus: 'pending',
-      llmDirtyReason: 'revision_restored',
-      updatedById: user.id,
-      updatedAt: sql`now()`
-    })
-    .where(eq(pages.id, pageId));
-  await enqueueJob({
-    workspaceId: current.workspaceId,
-    spaceId: current.spaceId,
-    entityType: 'page',
-    entityId: current.id,
-    type: 'page.process_llm',
-    runAfterSeconds: 30
-  });
-  // Return the *restored* row, not the pre-restore snapshot: the REST and MCP
-  // callers must see the same entity that is now persisted (title/contentJson/
-  // contentVersion all changed above).
-  const restored = await repo.getPageDetail(pageId);
-  return { page: restored ?? current };
+  try {
+    const restored = await db.transaction(async (tx) => {
+      // Locking the page serialises a restore against ordinary saves. The
+      // version check, current-body archive and restore write are atomic: a
+      // loser leaves no partial writes behind.
+      const [locked] = await tx
+        .select()
+        .from(pages)
+        .where(eq(pages.id, pageId))
+        .limit(1)
+        .for('update');
+      if (!locked) throw new PageMissing();
+      if (locked.contentVersion !== expectedContentVersion) {
+        throw new VersionMismatch(locked.contentVersion);
+      }
+      const [rev] = await tx
+        .select()
+        .from(pageRevisions)
+        .where(and(eq(pageRevisions.id, revisionId), eq(pageRevisions.pageId, pageId)))
+        .limit(1);
+      if (!rev) throw new RevisionMissing();
+
+      const archived = await tx
+        .select({ id: pageRevisions.id })
+        .from(pageRevisions)
+        .where(and(
+          eq(pageRevisions.pageId, pageId),
+          eq(pageRevisions.contentVersion, locked.contentVersion)
+        ))
+        .limit(1);
+      if (archived.length === 0) {
+        await repo.insertRevision(
+          {
+            pageId: locked.id,
+            contentVersion: locked.contentVersion,
+            title: locked.title,
+            contentJson: locked.contentJson,
+            textContent: locked.textContent,
+            createdById: user.id
+          },
+          tx
+        );
+      }
+
+      const nextVersion = locked.contentVersion + 1;
+      const [u] = await tx
+        .update(pages)
+        .set({
+          title: rev.title,
+          contentJson: rev.contentJson,
+          textContent: rev.textContent,
+          ftsTokens: tokenizeChineseFriendly(`${rev.title}\n${rev.textContent}`),
+          contentVersion: nextVersion,
+          llmProcessStatus: policy === 'disabled' ? 'ignored' : 'pending',
+          llmDirtyReason: 'revision_restored',
+          updatedById: user.id,
+          updatedAt: sql`now()`
+        })
+        .where(and(eq(pages.id, pageId), eq(pages.contentVersion, expectedContentVersion)))
+        .returning();
+      if (!u) throw new VersionMismatch(locked.contentVersion);
+
+      if (policy !== 'disabled') {
+        await enqueueJob(
+          {
+            workspaceId: current.workspaceId,
+            spaceId: current.spaceId,
+            entityType: 'page',
+            entityId: current.id,
+            type: 'page.process_llm',
+            runAfterSeconds: 30,
+            sourceVersion: nextVersion,
+            dedupeKey: pageProcessDedupeKey({
+              workspaceId: current.workspaceId,
+              spaceId: current.spaceId,
+              title: u.title,
+              textContent: u.textContent
+            })
+          },
+          tx
+        );
+      }
+      return u;
+    });
+    return { ok: true, page: restored };
+  } catch (err) {
+    if (err instanceof VersionMismatch) return { ok: false, reason: 'conflict', serverVersion: err.version };
+    if (err instanceof RevisionMissing || err instanceof PageMissing) return { ok: false, reason: 'notfound' };
+    throw err;
+  }
 }

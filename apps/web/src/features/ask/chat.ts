@@ -9,6 +9,7 @@ export interface ChatCitation {
   pageId?: string;
   title?: string;
   excerpt?: string;
+  rank?: number;
   score?: number;
 }
 

@@ -1,7 +1,8 @@
 import { z } from 'zod';
-import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, sql } from 'drizzle-orm';
-import { projects, tasks, workspaceMembers, workspaces } from '@zhipane/db';
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from 'drizzle-orm';
+import { pages, projects, spaces, taskPageLinks, tasks, workspaceMembers, workspaces } from '@zhipane/db';
 import { db } from '../db/client';
+import { canViewPage, canViewSpace, canViewWorkspace } from './permission.service';
 
 /**
  * Single source of truth for task writes (and reads) — used by BOTH the REST
@@ -185,9 +186,79 @@ export function nextRecurrenceInput(row: typeof tasks.$inferSelect): TaskCreateI
   };
 }
 
+export class TaskRelationError extends Error {
+  constructor(message: string, readonly status: 400 | 403 = 400) {
+    super(message);
+    this.name = 'TaskRelationError';
+  }
+}
+
+type TaskRelationInput = Pick<TaskCreateInput, 'projectId' | 'pageId' | 'spaceId' | 'parentTaskId' | 'dependencies'>;
+
+/**
+ * Validate the ACTUAL referenced objects for every task write path. Workspace
+ * membership alone is not enough for private pages/spaces, and a client must
+ * not be able to create parent/child execution relationships through the
+ * generic task API while that model is paused.
+ */
+export async function assertTaskRelations(scope: TaskScope, input: TaskRelationInput): Promise<void> {
+  if (!(await canViewWorkspace(scope.userId, scope.workspaceId))) {
+    throw new TaskRelationError('Forbidden', 403);
+  }
+  if (input.projectId) {
+    const [project] = await db.select({ id: projects.id }).from(projects).where(and(
+      eq(projects.id, input.projectId), eq(projects.workspaceId, scope.workspaceId), isNull(projects.deletedAt)
+    )).limit(1);
+    if (!project) throw new TaskRelationError('projectId is invalid or not visible');
+  }
+  if (input.spaceId) {
+    const [space] = await db.select({ id: spaces.id }).from(spaces).where(and(
+      eq(spaces.id, input.spaceId), eq(spaces.workspaceId, scope.workspaceId), isNull(spaces.deletedAt)
+    )).limit(1);
+    if (!space || !(await canViewSpace(scope.userId, input.spaceId))) {
+      throw new TaskRelationError('spaceId is invalid or not visible', 403);
+    }
+  }
+  if (input.pageId) {
+    const [page] = await db.select({ id: pages.id, spaceId: pages.spaceId }).from(pages).where(and(
+      eq(pages.id, input.pageId), eq(pages.workspaceId, scope.workspaceId),
+      isNull(pages.deletedAt), sql`${pages.status} <> 'deleted'`
+    )).limit(1);
+    if (!page || !(await canViewPage(scope.userId, input.pageId))) {
+      throw new TaskRelationError('pageId is invalid or not visible', 403);
+    }
+    if (input.spaceId && page.spaceId !== input.spaceId) {
+      throw new TaskRelationError('pageId does not belong to spaceId');
+    }
+  }
+  if (input.parentTaskId) {
+    throw new TaskRelationError('parentTaskId is managed internally and cannot be set by clients');
+  }
+  if (input.dependencies?.length) {
+    if (input.dependencies.length > 50) throw new TaskRelationError('Too many dependencies');
+    const found = await db.select({ id: tasks.id }).from(tasks).where(and(
+      inArray(tasks.id, input.dependencies), eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt)
+    ));
+    if (found.length !== new Set(input.dependencies).size) {
+      throw new TaskRelationError('dependencies contain invalid tasks');
+    }
+  }
+}
+
+async function applyTaskPageLink(tx: any, scope: TaskScope, taskId: string, pageId?: string | null): Promise<void> {
+  if (!pageId) return;
+  await tx.insert(taskPageLinks).values({
+    workspaceId: scope.workspaceId, taskId, pageId, relationType: 'reference', createdBy: scope.userId
+  }).onConflictDoNothing();
+}
+
 export async function createTask(scope: TaskScope, input: TaskCreateInput) {
-  const rows = await buildTaskInsert(scope, input);
-  return rows[0];
+  await assertTaskRelations(scope, input);
+  return db.transaction(async (tx) => {
+    const rows = await tx.insert(tasks).values(taskInsertValues(scope, input)).returning();
+    if (rows[0]) await applyTaskPageLink(tx, scope, rows[0].id, input.pageId);
+    return rows[0];
+  });
 }
 
 /** Extracted for the self-test as well, so an UPDATE type regression is caught. */
@@ -224,10 +295,22 @@ export function buildTaskUpdate(id: string, scope: TaskScope, patch: TaskPatchIn
     .returning();
 }
 
+/** Trusted internal path: one occurrence per (series, index), across retries. */
+async function insertNextOccurrence(tx: any, scope: TaskScope, row: typeof tasks.$inferSelect) {
+  const next = nextRecurrenceInput(row);
+  if (!next) return;
+  const values = taskInsertValues(scope, next);
+  values.seriesId = row.seriesId ?? row.id;
+  values.occurrenceIndex = (row.occurrenceIndex ?? 0) + 1;
+  await tx.insert(tasks).values(values).onConflictDoNothing();
+}
+
 export async function patchTask(id: string, scope: TaskScope, patch: TaskPatchInput) {
+  await assertTaskRelations(scope, patch);
   const set = buildTaskUpdateSet(patch);
   return db.transaction(async (tx) => {
     const where = and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt));
+    let updatedRow: typeof tasks.$inferSelect | null = null;
     if (patch.status === 'done') {
       // Claim the transition with a guarded UPDATE. Only the caller that
       // actually moved the row out of a non-done status may derive the next
@@ -235,57 +318,38 @@ export async function patchTask(id: string, scope: TaskScope, patch: TaskPatchIn
       const claimed = await tx.update(tasks).set(set)
         .where(and(where, ne(tasks.status, 'done'))).returning();
       if (claimed[0]) {
-        const row = claimed[0];
-        if (row.recurrenceUnit) {
-          const next = nextRecurrenceInput(row);
-          if (next) await tx.insert(tasks).values(taskInsertValues(scope, next));
-        }
-        return row;
+        updatedRow = claimed[0];
+        if (updatedRow.recurrenceUnit) await insertNextOccurrence(tx, scope, updatedRow);
       }
     }
-    const updated = await tx.update(tasks).set(set).where(where).returning();
-    return updated[0] ?? null;
+    if (!updatedRow) {
+      const updated = await tx.update(tasks).set(set).where(where).returning();
+      updatedRow = updated[0] ?? null;
+    }
+    if (updatedRow && patch.pageId !== undefined) {
+      // Link write and task update commit together; no half-updated task.
+      if (patch.pageId) await applyTaskPageLink(tx, scope, id, patch.pageId);
+      else await tx.delete(taskPageLinks).where(and(
+        eq(taskPageLinks.taskId, id), eq(taskPageLinks.workspaceId, scope.workspaceId),
+        eq(taskPageLinks.relationType, 'reference')
+      ));
+    }
+    return updatedRow;
   });
 }
 
+/** Soft-delete exactly one task; historical parent links are left untouched. */
 export async function deleteTask(id: string, scope: TaskScope) {
-  await db.transaction(async (tx) => {
-    const result = await tx.execute<{ id: string }>(sql`
-      WITH RECURSIVE subtree AS (
-        SELECT id FROM tasks WHERE id = ${id}::uuid AND workspace_id = ${scope.workspaceId}::uuid
-        UNION ALL
-        SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id = s.id
-        WHERE t.workspace_id = ${scope.workspaceId}::uuid
-      )
-      SELECT id FROM subtree
-    `);
-    const ids = result.rows.map((r) => r.id);
-    if (!ids.length) return;
-    // Soft-delete children in the same transaction as the parent so the task
-    // tree cannot leave visible orphans behind.
-    await tx.update(tasks)
-      .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
-      .where(and(inArray(tasks.id, ids), eq(tasks.workspaceId, scope.workspaceId)));
-  });
+  await db.update(tasks)
+    .set({ deletedAt: sql`now()`, updatedAt: sql`now()` })
+    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId), isNull(tasks.deletedAt)));
 }
 
+/** Restore exactly one task; other occurrences of a series stay as they were. */
 export async function restoreTask(id: string, scope: TaskScope) {
-  await db.transaction(async (tx) => {
-    const result = await tx.execute<{ id: string }>(sql`
-      WITH RECURSIVE subtree AS (
-        SELECT id FROM tasks WHERE id = ${id}::uuid AND workspace_id = ${scope.workspaceId}::uuid
-        UNION ALL
-        SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id = s.id
-        WHERE t.workspace_id = ${scope.workspaceId}::uuid
-      )
-      SELECT id FROM subtree
-    `);
-    const ids = result.rows.map((r) => r.id);
-    if (!ids.length) return;
-    await tx.update(tasks)
-      .set({ deletedAt: null, updatedAt: sql`now()` })
-      .where(and(inArray(tasks.id, ids), eq(tasks.workspaceId, scope.workspaceId)));
-  });
+  await db.update(tasks)
+    .set({ deletedAt: null, updatedAt: sql`now()` })
+    .where(and(eq(tasks.id, id), eq(tasks.workspaceId, scope.workspaceId), isNotNull(tasks.deletedAt)));
 }
 
 export async function completeTask(id: string, scope: TaskScope) {
@@ -303,10 +367,7 @@ export async function completeTask(id: string, scope: TaskScope) {
       ))
       .returning();
     const row = rows[0];
-    if (row && row.recurrenceUnit) {
-      const next = nextRecurrenceInput(row);
-      if (next) await tx.insert(tasks).values(taskInsertValues(scope, next));
-    }
+    if (row && row.recurrenceUnit) await insertNextOccurrence(tx, scope, row);
     return row ?? null;
   });
 }
@@ -366,4 +427,58 @@ export async function listCalendar(scope: TaskScope, from: string, to: string) {
     gte(sql`COALESCE(${tasks.endDate}, ${tasks.startDate}, ${tasks.dueDate})`, new Date(from)),
     lte(sql`COALESCE(${tasks.startDate}, ${tasks.dueDate})`, new Date(to))
   )).orderBy(sql`COALESCE(${tasks.startDate}, ${tasks.dueDate})`);
+}
+
+/**
+ * Independent calendar window query. Long events that START before `from`
+ * but are still active are included; deleted/cancelled tasks never are.
+ */
+export async function queryCalendar(scope: TaskScope, input: {
+  from: string; to: string; projectId?: string; includeCompleted?: boolean; limit?: number; offset?: number;
+}) {
+  const fromDate = new Date(input.from);
+  const toDate = new Date(input.to);
+  if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime()) || fromDate > toDate) {
+    throw new TaskRelationError('Invalid calendar window');
+  }
+  const conditions = [
+    eq(tasks.workspaceId, scope.workspaceId),
+    isNull(tasks.deletedAt),
+    ne(tasks.status, 'cancelled'),
+    gte(sql`COALESCE(${tasks.endDate}, ${tasks.startDate}, ${tasks.dueDate})`, fromDate),
+    lte(sql`COALESCE(${tasks.startDate}, ${tasks.dueDate})`, toDate)
+  ];
+  if (input.projectId) conditions.push(eq(tasks.projectId, input.projectId));
+  if (input.includeCompleted === false) conditions.push(ne(tasks.status, 'done'));
+  const { limit, offset } = normalizeTaskPage({ limit: input.limit, offset: input.offset });
+  const [rows, countRow] = await Promise.all([
+    db.select().from(tasks).where(and(...conditions))
+      .orderBy(sql`COALESCE(${tasks.startDate}, ${tasks.dueDate})`, asc(tasks.id))
+      .limit(limit).offset(offset),
+    db.select({ count: sql<number>`count(*)::int` }).from(tasks).where(and(...conditions))
+  ]);
+  return { tasks: rows, total: Number(countRow[0]?.count ?? 0), limit, offset };
+}
+
+/** Server-side weekly review facts — never derived from a loaded task page. */
+export async function getTaskReviewStats(scope: TaskScope, since: string) {
+  const sinceDate = new Date(since);
+  const result = await db.execute(sql`
+    SELECT
+      count(*) FILTER (WHERE status = 'done' AND completed_at >= ${sinceDate}::timestamptz)::int AS completed_this_week,
+      count(*) FILTER (WHERE status NOT IN ('done','cancelled') AND due_date < now())::int AS overdue,
+      count(*) FILTER (WHERE status = 'waiting' AND updated_at < now() - interval '7 days')::int AS waiting_stalled,
+      count(DISTINCT project_id) FILTER (WHERE status = 'waiting' AND updated_at < now() - interval '7 days')::int AS stalled_projects,
+      count(*) FILTER (WHERE status <> 'cancelled')::int AS total
+    FROM tasks
+    WHERE workspace_id = ${scope.workspaceId}::uuid AND deleted_at IS NULL
+  `);
+  const r = (result as unknown as { rows: Record<string, number>[] }).rows?.[0] ?? {};
+  return {
+    completedThisWeek: Number(r.completed_this_week ?? 0),
+    overdue: Number(r.overdue ?? 0),
+    waitingStalled: Number(r.waiting_stalled ?? 0),
+    stalledProjects: Number(r.stalled_projects ?? 0),
+    total: Number(r.total ?? 0)
+  };
 }

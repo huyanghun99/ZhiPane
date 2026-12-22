@@ -42,6 +42,13 @@ bash start-dev.sh           # 或分别 pnpm start（后端 39280）与 pnpm --f
 - 前端 `features/nav/`：`NavView.tsx` 主视图、`api.ts` 封装、霓虹绿玻璃拟态 `components.css`。
 - 左侧栏可折叠（状态持久化于 `localStorage`）。
 
+## 生产发布与备份
+
+- 生产入口：`docker build -t zhipane .` 后以 `NODE_ENV=production`、`APP_SECRET`、`DATABASE_URL`、`PUBLIC_BASE_URL`、`WEB_ORIGINS`、`UPLOAD_DIR`、`BACKUP_DIR` 启动；缺关键配置会直接失败，不回退开发默认值。
+- 迁移是发布步骤：先备份旧库，再 `pnpm db:migrate`，失败停止发布；回滚方式见 `docs/BACKUP-RESTORE.md`。
+- 备份/恢复：`bash scripts/backup-postgres.sh`、`bash scripts/restore-postgres.sh`，详见 `docs/BACKUP-RESTORE.md`。应用内 JSON 恢复入口已关闭。
+- CI 统一执行 `pnpm check:full`（隔离测试库、集成组串行、公网 AI 禁用）。
+
 ## 文档
 
-更详细的设计、实施计划与特性说明见 `docs/`（`AGENTS.md`、`FEATURES.md`、`plan02~04.md`、`DESIGN-v1.3.md` 等）。
+当前行为契约见 `docs/V1-CONTRACT.md`；验证命令见 `docs/VALIDATION.md`；备份步骤见 `docs/BACKUP-RESTORE.md`。`plan02`~`plan06` 等历史计划只记录历史背景，不作为当前能力承诺。

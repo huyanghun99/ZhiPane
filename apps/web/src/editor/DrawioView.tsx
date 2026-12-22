@@ -10,6 +10,8 @@ const EMPTY_XML =
 
 const DRAWIO_URL =
   'https://embed.diagrams.net/?embed=1&ui=min&proto=json&noSaveBtn=1&noExitBtn=1&saveAndExit=0&spin=0&libraries=1';
+/** Fixed origin for both outbound messages and inbound validation. */
+const DRAWIO_ORIGIN = 'https://embed.diagrams.net';
 
 export const DrawioView = memo(function DrawioView({ node, updateAttributes, selected, deleteNode }: NodeViewProps) {
   const xml = (node.attrs.xml as string) || '';
@@ -55,7 +57,7 @@ export const DrawioView = memo(function DrawioView({ node, updateAttributes, sel
   function requestXml() {
     iframeRef.current?.contentWindow?.postMessage(
       JSON.stringify({ action: 'export', format: 'xml' }),
-      '*'
+      DRAWIO_ORIGIN
     );
   }
 
@@ -64,7 +66,7 @@ export const DrawioView = memo(function DrawioView({ node, updateAttributes, sel
     setSaving(true);
     iframeRef.current?.contentWindow?.postMessage(
       JSON.stringify({ action: 'export', format: 'xmlsvg', xml: nextXml }),
-      '*'
+      DRAWIO_ORIGIN
     );
   }
 
@@ -91,7 +93,7 @@ export const DrawioView = memo(function DrawioView({ node, updateAttributes, sel
     sentLoadRef.current = true;
     iframeRef.current?.contentWindow?.postMessage(
       JSON.stringify({ action: 'load', xml: xmlRef.current || EMPTY_XML, autosave: 1 }),
-      '*'
+      DRAWIO_ORIGIN
     );
   };
 
@@ -100,6 +102,9 @@ export const DrawioView = memo(function DrawioView({ node, updateAttributes, sel
     sentLoadRef.current = false;
     dirtyRef.current = false;
     const handler = (e: MessageEvent) => {
+      // Never accept messages from another frame (or an opener) posing as
+      // diagrams.net, even if the JSON payload looks valid.
+      if (e.origin !== DRAWIO_ORIGIN || e.source !== iframeRef.current?.contentWindow) return;
       let msg: { event?: string; format?: string; xml?: string; data?: unknown; dirty?: boolean } | null = null;
       try {
         msg = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;

@@ -206,6 +206,8 @@ export const wikiTools: ToolDef[] = [
         SELECT ts.id, ts.topic_id, ts.page_id, ts.chunk_id, ts.evidence_excerpt,
                ts.source_content_version, dc.chunk_index, dc.title AS chunk_title,
                dc.content AS chunk_content, p.title AS page_title,
+               dc.metadata->>'generation' AS chunk_generation,
+               p.current_chunk_generation AS current_generation,
                wt.workspace_id, wt.space_id
         FROM topic_sources ts
         JOIN wiki_topics wt ON wt.id = ts.topic_id
@@ -220,10 +222,15 @@ export const wikiTools: ToolDef[] = [
       const source = e.chunk_content || e.evidence_excerpt || '';
       const offset = Math.max(0, Number(v.cursor ?? '0') || 0);
       const budget = v.maxChars ?? 4000;
+      const historical = !!e.chunk_generation
+        && e.chunk_generation !== (e.current_generation ?? 'legacy');
       return {
         status: e.chunk_content || e.page_title ? 'ok' : 'partial',
         evidence_id: e.id, topic_id: e.topic_id, page_id: e.page_id,
         page_title: e.page_title ?? null, source_revision: e.source_content_version ?? null,
+        historical,
+        reviewRequired: historical,
+        note: historical ? '历史索引证据，内容可能已变化，使用前请复核。' : null,
         locator: e.chunk_id ? `chunk:${e.chunk_index ?? 0}` : 'page',
         quote: (e.evidence_excerpt || '').slice(0, budget),
         text: source.slice(offset, offset + budget),

@@ -33,10 +33,11 @@ function highlight(text: string, terms: string[]): React.ReactNode {
   return out;
 }
 
-export function SearchView({ workspace, space, spaces, initialQuery, onOpenPage }: {
-  workspace: Workspace; space: Space; spaces: Space[]; initialQuery?: string; onOpenPage: (id: string) => void;
+export function SearchView({ workspace, space, spaces, initialQuery, onOpenPage, userId }: {
+  workspace: Workspace; space: Space; spaces: Space[]; initialQuery?: string; onOpenPage: (id: string) => void; userId: string;
 }) {
   const { query, setQuery, mode, setMode, scope, setScope, results, loading, error, run } = useSearch({
+    userId,
     workspaceId: workspace.id,
     spaceId: space.id
   });

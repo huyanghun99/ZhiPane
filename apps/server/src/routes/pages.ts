@@ -146,7 +146,7 @@ pageRoutes.get('/:pageId/tasks', async (c) => {
   // Reading task links follows page read permission, not just workspace membership.
   if (!(await canViewPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
   try {
-    return c.json({ tasks: await listTasksByPage(page.workspaceId, pageId) });
+    return c.json({ tasks: await listTasksByPage(page.workspaceId, pageId, user.id) });
   } catch (err) { return taskLinkError(c, err); }
 });
 
@@ -338,7 +338,11 @@ pageRoutes.put('/:pageId', zValidator('json', updatePageSchema), async (c) => {
   if (!result.ok) {
     if (result.reason === 'notfound') return c.json({ error: 'Not found' }, 404);
     if (result.reason === 'forbidden') return c.json({ error: 'Forbidden' }, 403);
-    if (result.reason === 'bad_parent') return c.json({ error: '目标父页面不属于目标空间' }, 400);
+    if (result.reason === 'bad_parent') return c.json({ error: '目标父页面无效或会形成循环' }, 400);
+    if (result.reason === 'cross_space_moves_disabled') return c.json({ error: '跨空间/跨工作区移动暂不支持' }, 400);
+    if (result.reason === 'version_required') {
+      return c.json({ error: 'contentVersion is required for a body update' }, 400);
+    }
     if (result.reason === 'conflict') {
       const cur = await getPageDetail(pageId);
       return c.json({ error: 'Version conflict', serverVersion: cur?.contentVersion }, 409);
@@ -368,7 +372,13 @@ pageRoutes.post('/:pageId/restore-revision', zValidator('json', restoreRevisionS
   const pageId = c.req.param('pageId');
   const input = c.req.valid('json');
   if (!(await canEditPage(user.id, pageId))) return c.json({ error: 'Forbidden' }, 403);
-  const result = await restoreRevision(user, pageId, input.revisionId);
-  if (!('page' in result)) return c.json({ error: 'Revision not found' }, 404);
+  const result = await restoreRevision(user, pageId, input.revisionId, input.expectedContentVersion);
+  if (!('page' in result)) {
+    if (result.reason === 'conflict') {
+      const cur = await getPageDetail(pageId);
+      return c.json({ error: 'Version conflict', serverVersion: cur?.contentVersion ?? result.serverVersion }, 409);
+    }
+    return c.json({ error: 'Revision not found' }, 404);
+  }
   return c.json({ page: result.page });
 });

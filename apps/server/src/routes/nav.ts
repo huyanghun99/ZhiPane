@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { zValidator } from '@hono/zod-validator';
+import { navHttpUrl, navImportSchema } from '@zhipane/shared';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
 import { navGroups, navLinks, navSearchEngines } from '@zhipane/db';
@@ -28,6 +29,22 @@ async function resolveWorkspace(c: Context, userId: string): Promise<string> {
 }
 
 const DEFAULT_ENGINE = { name: 'Bing', urlTemplate: 'https://cn.bing.com/search?q=%s' };
+
+/**
+ * Authorize a link through link -> group -> workspace. Callers must resolve
+ * the workspace first; a link outside it is indistinguishable from a missing
+ * link so the response never discloses another workspace's data.
+ */
+async function findAuthorizedLink(workspaceId: string, linkId: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(linkId)) return null;
+  const [row] = await db
+    .select({ id: navLinks.id })
+    .from(navLinks)
+    .innerJoin(navGroups, eq(navGroups.id, navLinks.groupId))
+    .where(and(eq(navLinks.id, linkId), eq(navGroups.workspaceId, workspaceId)))
+    .limit(1);
+  return row ?? null;
+}
 
 // ---------------------------------------------------------------- read
 navRoutes.get('/', async (c) => {
@@ -97,7 +114,7 @@ navRoutes.delete('/groups/:id', async (c) => {
 // ---------------------------------------------------------------- links
 const linkInput = z.object({
   name: z.string().min(1).max(200),
-  url: z.string().min(1).max(2000),
+  url: navHttpUrl,
   iconChar: z.string().max(4).optional().nullable(),
   position: z.number().int().optional()
 });
@@ -123,22 +140,34 @@ navRoutes.post('/groups/:id/links', zValidator('json', linkInput), async (c) => 
 });
 
 navRoutes.patch('/links/:id', zValidator('json', linkInput.partial()), async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
+  if (!(await findAuthorizedLink(workspaceId, id))) return c.json({ error: 'link not found' }, 404);
   const body = c.req.valid('json');
   const [row] = await db
     .update(navLinks)
     .set({ ...body, iconChar: body.iconChar === undefined ? undefined : body.iconChar ?? null, updatedAt: new Date() })
-    .where(eq(navLinks.id, id))
+    .where(and(
+      eq(navLinks.id, id),
+      inArray(navLinks.groupId, db.select({ id: navGroups.id }).from(navGroups).where(eq(navGroups.workspaceId, workspaceId)))
+    ))
     .returning();
   if (!row) return c.json({ error: 'link not found' }, 404);
   return c.json({ link: row });
 });
 
 navRoutes.delete('/links/:id', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
+  if (!(await findAuthorizedLink(workspaceId, id))) return c.json({ error: 'link not found' }, 404);
   const [row] = await db
     .delete(navLinks)
-    .where(eq(navLinks.id, id))
+    .where(and(
+      eq(navLinks.id, id),
+      inArray(navLinks.groupId, db.select({ id: navGroups.id }).from(navGroups).where(eq(navGroups.workspaceId, workspaceId)))
+    ))
     .returning();
   if (!row) return c.json({ error: 'link not found' }, 404);
   return c.json({ ok: true });
@@ -146,11 +175,17 @@ navRoutes.delete('/links/:id', async (c) => {
 
 // Record a click (open count + last opened).
 navRoutes.post('/links/:id/open', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
   const id = c.req.param('id');
+  if (!(await findAuthorizedLink(workspaceId, id))) return c.json({ error: 'link not found' }, 404);
   const [row] = await db
     .update(navLinks)
     .set({ openCount: sql`${navLinks.openCount} + 1`, lastOpenedAt: new Date() })
-    .where(eq(navLinks.id, id))
+    .where(and(
+      eq(navLinks.id, id),
+      inArray(navLinks.groupId, db.select({ id: navGroups.id }).from(navGroups).where(eq(navGroups.workspaceId, workspaceId)))
+    ))
     .returning();
   if (!row) return c.json({ error: 'link not found' }, 404);
   return c.json({ link: row });
@@ -166,6 +201,27 @@ navRoutes.post('/reorder', zValidator('json', reorderSchema), async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   const body = c.req.valid('json');
+  // Validate the ENTIRE batch first: one foreign link/group rejects all writes.
+  const targetGroupIds = [...new Set([
+    ...(body.groups ?? []).map((g) => g.id),
+    ...(body.links ?? []).map((l) => l.groupId)
+  ])];
+  if (targetGroupIds.length) {
+    const found = await db.select({ id: navGroups.id }).from(navGroups)
+      .where(and(eq(navGroups.workspaceId, workspaceId), inArray(navGroups.id, targetGroupIds)));
+    if (found.length !== targetGroupIds.length) {
+      return c.json({ error: 'reorder contains a group outside this workspace' }, 403);
+    }
+  }
+  const sourceLinkIds = [...new Set((body.links ?? []).map((l) => l.id))];
+  if (sourceLinkIds.length) {
+    const found = await db.select({ id: navLinks.id }).from(navLinks)
+      .innerJoin(navGroups, eq(navGroups.id, navLinks.groupId))
+      .where(and(inArray(navLinks.id, sourceLinkIds), eq(navGroups.workspaceId, workspaceId)));
+    if (found.length !== sourceLinkIds.length) {
+      return c.json({ error: 'reorder contains a link outside this workspace' }, 403);
+    }
+  }
   await db.transaction(async (tx) => {
     if (body.groups) {
       for (const g of body.groups) {
@@ -176,7 +232,10 @@ navRoutes.post('/reorder', zValidator('json', reorderSchema), async (c) => {
     if (body.links) {
       for (const l of body.links) {
         await tx.update(navLinks).set({ position: l.position, groupId: l.groupId, updatedAt: new Date() })
-          .where(eq(navLinks.id, l.id));
+          .where(and(
+            eq(navLinks.id, l.id),
+            inArray(navLinks.groupId, db.select({ id: navGroups.id }).from(navGroups).where(eq(navGroups.workspaceId, workspaceId)))
+          ));
       }
     }
   });
@@ -272,12 +331,7 @@ navRoutes.get('/export', async (c) => {
   return c.json({ groups: data });
 });
 
-const importSchema = z.object({
-  groups: z.array(z.object({
-    title: z.string().min(1),
-    links: z.array(z.object({ name: z.string().min(1), url: z.string().min(1), iconChar: z.string().optional() }))
-  }))
-});
+const importSchema = navImportSchema;
 
 navRoutes.post('/import', zValidator('json', importSchema), async (c) => {
   const user = c.get('user');
@@ -291,7 +345,7 @@ navRoutes.post('/import', zValidator('json', importSchema), async (c) => {
       for (let li = 0; li < g.links.length; li++) {
         const l = g.links[li];
         const [link] = await tx.insert(navLinks).values({
-          groupId: group.id, name: l.name, url: l.url, iconChar: l.iconChar ?? null, position: li
+          groupId: group.id, name: l.name, url: l.url, iconChar: l.iconChar?.trim() || null, position: li
         }).returning();
         created.push(link);
       }

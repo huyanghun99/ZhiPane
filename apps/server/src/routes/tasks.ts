@@ -7,18 +7,19 @@ import { zValidator } from '@hono/zod-validator';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { db } from '../db/client';
 import {
-  tasks, projects, spaces, spaceMembers
+  tasks, projects, spaces, spaceMembers, taskPageLinks
 } from '@zhipane/db';
 import { createAiProviderForContext, isAiDisabledError, resolveWorkspaceRuntimeConfig } from '../services/ai.service';
 import {
   taskCreateSchema, taskPatchSchema, createTask, patchTask, deleteTask, listTasks,
-  countTasks, normalizeTaskPage, TASK_SCALARS, TASK_DATES
+  countTasks, normalizeTaskPage, TASK_SCALARS, TASK_DATES,
+  assertTaskRelations, TaskRelationError, queryCalendar, getTaskReviewStats
 } from '../services/task-write.service';
-import { canManageWorkspace, canViewSpace, canViewWorkspace } from '../services/permission.service';
-import { getSpaceById } from '../repositories/page.repository';
+import { canManageWorkspace, canViewPage, canViewSpace, canViewWorkspace } from '../services/permission.service';
+import { getPageById, getSpaceById } from '../repositories/page.repository';
 import { getProjectContext } from '../services/project-context.service';
 import {
-  listLinksByTask, linkTaskPage, unlinkTaskPage, syncTaskPageIdLink, TaskLinkError
+  listLinksByTask, linkTaskPage, unlinkTaskPage, TaskLinkError
 } from '../services/task-link.service';
 
 export const taskRoutes = new Hono<AppEnv>();
@@ -44,6 +45,12 @@ async function resolveWorkspace(c: Context, userId: string): Promise<string> {
 
 function linkErrorResponse(c: Context, err: unknown) {
   if (err instanceof TaskLinkError) return c.json({ error: err.message }, err.status);
+  if (err instanceof TaskRelationError) return c.json({ error: err.message }, err.status);
+  throw err;
+}
+
+function taskWriteError(c: Context, err: unknown) {
+  if (err instanceof TaskRelationError) return c.json({ error: err.message }, err.status);
   throw err;
 }
 
@@ -196,7 +203,7 @@ taskRoutes.get('/:id/links', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   try {
-    const links = await listLinksByTask(workspaceId, c.req.param('id'));
+    const links = await listLinksByTask(workspaceId, c.req.param('id'), user.id);
     return c.json({ links });
   } catch (err) { return linkErrorResponse(c, err); }
 });
@@ -218,7 +225,7 @@ taskRoutes.delete('/:id/links/:linkId', async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   try {
-    await unlinkTaskPage(workspaceId, { linkId: c.req.param('linkId') });
+    await unlinkTaskPage(workspaceId, { linkId: c.req.param('linkId') }, user.id);
     return c.json({ ok: true });
   } catch (err) { return linkErrorResponse(c, err); }
 });
@@ -257,6 +264,31 @@ taskRoutes.get('/', async (c) => {
   return c.json({ tasks: rows, total, hasMore: offset + rows.length < total, offset, limit });
 });
 
+// Independent calendar window: includes long events crossing the window and
+// excludes deleted/cancelled tasks. This is NOT derived from the paged list.
+taskRoutes.get('/calendar', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  const q = c.req.query();
+  if (!q.from || !q.to) return c.json({ error: 'from and to are required' }, 400);
+  try {
+    return c.json(await queryCalendar({ userId: user.id, workspaceId }, {
+      from: q.from, to: q.to, projectId: q.projectId,
+      includeCompleted: q.includeCompleted !== 'false',
+      limit: q.limit ? Number(q.limit) : undefined,
+      offset: q.offset ? Number(q.offset) : undefined
+    }));
+  } catch (err) { return taskWriteError(c, err); }
+});
+
+/** Weekly review counters come from SQL aggregation over the whole workspace. */
+taskRoutes.get('/review-stats', async (c) => {
+  const user = c.get('user');
+  const workspaceId = await resolveWorkspace(c, user.id);
+  const since = c.req.query('since') ?? new Date(Date.now() - 7 * 86_400_000).toISOString();
+  return c.json(await getTaskReviewStats({ userId: user.id, workspaceId }, since));
+});
+
 taskRoutes.post('/', zValidator('json', taskInput), async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
@@ -269,8 +301,10 @@ taskRoutes.post('/', zValidator('json', taskInput), async (c) => {
       .where(and(eq(projects.id, body.projectId), eq(projects.workspaceId, workspaceId))).limit(1);
     if (!project) return c.json({ error: 'projectId does not belong to this workspace' }, 400);
   }
-  const row = await createTask({ userId: user.id, workspaceId }, body);
-  return c.json({ task: row }, 201);
+  try {
+    const row = await createTask({ userId: user.id, workspaceId }, body);
+    return c.json({ task: row }, 201);
+  } catch (err) { return taskWriteError(c, err); }
 });
 
 taskRoutes.get('/:id', async (c) => {
@@ -290,14 +324,11 @@ taskRoutes.patch('/:id', zValidator('json', taskPatchSchema.omit({ workspaceId: 
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
   const body = c.req.valid('json');
-  const row = await patchTask(c.req.param('id'), { userId: user.id, workspaceId }, body);
-  if (!row) return c.json({ error: 'task not found' }, 404);
-  if (body.pageId) {
-    try {
-      await syncTaskPageIdLink(workspaceId, row.id, body.pageId, user.id);
-    } catch (err) { return linkErrorResponse(c, err); }
-  }
-  return c.json({ task: row });
+  try {
+    const row = await patchTask(c.req.param('id'), { userId: user.id, workspaceId }, body);
+    if (!row) return c.json({ error: 'task not found' }, 404);
+    return c.json({ task: row });
+  } catch (err) { return taskWriteError(c, err); }
 });
 
 taskRoutes.delete('/:id', async (c) => {
@@ -307,9 +338,8 @@ taskRoutes.delete('/:id', async (c) => {
 });
 
 /**
- * Duplicate a task, optionally overriding fields. Backs ZenithFlow's
- * ctrl/cmd-drag on the calendar (copy instead of move) and the "split into
- * sessions" action, where each copy links back via parentTaskId.
+ * Duplicate a task, optionally overriding fields. Parent/child session links
+ * are paused: copies are independent tasks, not execution segments.
  */
 taskRoutes.post('/:id/duplicate', zValidator('json', taskInput.partial()), async (c) => {
   const user = c.get('user');
@@ -324,17 +354,36 @@ taskRoutes.post('/:id/duplicate', zValidator('json', taskInput.partial()), async
     .limit(1);
   if (!src) return c.json({ error: 'task not found' }, 404);
 
-  const { id: _id, createdAt: _c, updatedAt: _u, ...rest } = src;
-  const values: Record<string, unknown> = { ...rest, completedAt: null };
+  const { id: _id, createdAt: _c, updatedAt: _u, seriesId: _s, occurrenceIndex: _o, ...rest } = src;
+  const values: Record<string, unknown> = { ...rest, completedAt: null, parentTaskId: null };
   for (const k of TASK_SCALARS) {
     if (overrides[k] !== undefined) values[k] = overrides[k];
   }
+  // Client-supplied parent links are never accepted while this model is paused.
+  values.parentTaskId = null;
   for (const k of TASK_DATES) {
     const v = overrides[k as keyof typeof overrides] as string | null | undefined;
     if (v !== undefined) values[k] = v ? new Date(v) : null;
   }
-  const [row] = await db.insert(tasks).values(values as typeof tasks.$inferInsert).returning();
-  return c.json({ task: row }, 201);
+  try {
+    await assertTaskRelations({ userId: user.id, workspaceId }, {
+      projectId: values.projectId as string | null | undefined,
+      pageId: values.pageId as string | null | undefined,
+      spaceId: values.spaceId as string | null | undefined,
+      dependencies: values.dependencies as string[] | undefined
+    });
+    const row = await db.transaction(async (tx) => {
+      const [inserted] = await tx.insert(tasks).values(values as typeof tasks.$inferInsert).returning();
+      if (inserted?.pageId) {
+        await tx.insert(taskPageLinks).values({
+          workspaceId, taskId: inserted.id, pageId: inserted.pageId,
+          relationType: 'reference', createdBy: user.id
+        }).onConflictDoNothing();
+      }
+      return inserted;
+    });
+    return c.json({ task: row }, 201);
+  } catch (err) { return taskWriteError(c, err); }
 });
 
 // --------------------------------------------------------------------- AI
@@ -357,29 +406,41 @@ function parseJsonReply<T>(raw: string): T | null {
   }
 }
 
-/** Resolve the real source Space of a task-AI request before provider creation. */
+/**
+ * The task record is the only trusted source of AI scope. A missing taskId or
+ * a task without a readable space is rejected instead of falling back to a
+ * workspace-wide cloud context.
+ */
 async function resolveTaskAiSpace(
-  userId: string, workspaceId: string, taskId?: string, spaceId?: string
-): Promise<{ spaceId?: string; denied: boolean }> {
-  let resolved = spaceId;
-  if (taskId) {
-    const [task] = await db.select({ spaceId: tasks.spaceId }).from(tasks).where(and(
-      eq(tasks.id, taskId), eq(tasks.workspaceId, workspaceId), isNull(tasks.deletedAt)
-    )).limit(1);
-    if (!task) return { denied: true };
-    resolved = task.spaceId ?? resolved;
+  userId: string, workspaceId: string, taskId: string
+): Promise<{ denied: true } | { denied: false; spaceId: string; task: typeof tasks.$inferSelect }> {
+  const [task] = await db.select().from(tasks).where(and(
+    eq(tasks.id, taskId), eq(tasks.workspaceId, workspaceId), isNull(tasks.deletedAt)
+  )).limit(1);
+  if (!task || !task.spaceId) return { denied: true };
+  const space = await getSpaceById(task.spaceId);
+  if (!space || space.workspaceId !== workspaceId || !(await canViewSpace(userId, task.spaceId))) {
+    return { denied: true };
   }
-  if (resolved) {
-    const space = await getSpaceById(resolved);
-    if (!space || space.workspaceId !== workspaceId || !(await canViewSpace(userId, resolved))) {
-      return { denied: true };
-    }
-  }
-  return { spaceId: resolved ?? undefined, denied: false };
+  return { spaceId: task.spaceId, task, denied: false };
 }
 
-async function spaceAiPolicy(workspaceId: string, spaceId: string | undefined, userId: string) {
-  if (!spaceId) return 'cloud_allowed' as const;
+/** Read only pages the caller can actually view, for the task prompt. */
+async function readableTaskSourceText(userId: string, workspaceId: string, taskId: string): Promise<string[]> {
+  const links = await listLinksByTask(workspaceId, taskId, userId);
+  const texts: string[] = [];
+  for (const link of links) {
+    if (link.relationType === 'output') continue;
+    if (!(await canViewPage(userId, link.pageId))) continue;
+    const page = await getPageById(link.pageId);
+    if (!page || page.deletedAt || page.status === 'deleted') continue;
+    if (page.workspaceId !== workspaceId || page.spaceId !== link.spaceId) continue;
+    texts.push(`[${link.relationType}] ${page.title}\n${(page.textContent ?? '').slice(0, 4000)}`);
+  }
+  return texts;
+}
+
+async function spaceAiPolicy(workspaceId: string, spaceId: string, userId: string) {
   const config = await resolveWorkspaceRuntimeConfig({ workspaceId, spaceId, userId });
   return config.policy;
 }
@@ -389,19 +450,19 @@ taskRoutes.post('/ai/breakdown', zValidator('json', z.object({
   title: z.string().min(1).max(500),
   notes: z.string().max(5000).optional(),
   count: z.number().int().min(2).max(10).default(5),
-  taskId: z.string().uuid().optional(),
-  spaceId: z.string().uuid().optional()
+  taskId: z.string().uuid()
 })), async (c) => {
   const user = c.get('user');
   const workspaceId = await resolveWorkspace(c, user.id);
-  const { title, notes, count, taskId, spaceId } = c.req.valid('json');
-  const source = await resolveTaskAiSpace(user.id, workspaceId, taskId, spaceId);
+  const { title, notes, count, taskId } = c.req.valid('json');
+  const source = await resolveTaskAiSpace(user.id, workspaceId, taskId);
   if (source.denied) return c.json({ error: 'Forbidden' }, 403);
   if (await spaceAiPolicy(workspaceId, source.spaceId, user.id) === 'disabled') {
     return c.json({ error: '当前空间已禁用 AI' }, 403);
   }
 
   try {
+    const sourceText = await readableTaskSourceText(user.id, workspaceId, taskId);
     const ai = await createAiProviderForContext({ workspaceId, spaceId: source.spaceId, userId: user.id });
     const reply = await ai.generateText([
       {
@@ -413,7 +474,12 @@ taskRoutes.post('/ai/breakdown', zValidator('json', z.object({
       },
       {
         role: 'user',
-        content: `目标：${title}\n${notes ? `补充说明：${notes}\n` : ''}请拆解为最多 ${count} 个子任务。`
+        content: [
+          `目标：${title}`,
+          notes ? `补充说明：${notes}` : '',
+          ...sourceText.map((text, i) => `[来源${i + 1}] ${text}`),
+          `请拆解为最多 ${count} 个子任务。`
+        ].filter(Boolean).join('\n')
       }
     ]);
 
@@ -453,24 +519,38 @@ taskRoutes.post('/ai/prioritize', zValidator('json', z.object({
       priority: tasks.priority,
       dueDate: tasks.dueDate,
       estimatedDuration: tasks.estimatedDuration,
-      spaceId: tasks.spaceId
+      spaceId: tasks.spaceId,
+      pageId: tasks.pageId
     })
     .from(tasks)
     .where(and(...conditions))
     .limit(50);
 
-  if (rows.length === 0) return c.json({ ranking: [] });
+  // Only tasks with a real, readable source space may enter the prompt. A
+  // missing spaceId must never be interpreted as "cloud_allowed".
+  const sourceVisible: typeof rows = [];
+  for (const row of rows) {
+    if (!row.spaceId) continue;
+    if (!(await canViewSpace(user.id, row.spaceId))) continue;
+    if (row.pageId && !(await canViewPage(user.id, row.pageId))) continue;
+    sourceVisible.push(row);
+  }
+  const allowedRows = sourceVisible;
+  if (allowedRows.length === 0) return c.json({ ranking: [] });
 
   // Never send tasks from a disabled Space to any model. If a source Space is
   // local_only, use that strict context for the whole batch so no cloud call
   // can see other tasks' content.
-  const policies = new Map<string | null, string>();
-  for (const spaceId of new Set(rows.map((r) => r.spaceId))) {
-    policies.set(spaceId, await spaceAiPolicy(workspaceId, spaceId ?? undefined, user.id));
+  const policies = new Map<string, string>();
+  const spaceIds = new Set(allowedRows.map((r) => r.spaceId).filter((id): id is string => !!id));
+  for (const spaceId of spaceIds) {
+    policies.set(spaceId, await spaceAiPolicy(workspaceId, spaceId, user.id));
   }
-  const allowed = rows.filter((r) => policies.get(r.spaceId) !== 'disabled');
+  const allowed = allowedRows.filter((r) => !r.spaceId || policies.get(r.spaceId) !== 'disabled');
   if (allowed.length === 0) return c.json({ ranking: [] });
-  const strictSpace = allowed.find((r) => policies.get(r.spaceId) === 'local_only')?.spaceId ?? undefined;
+  // A restricted source forbids cloud for the whole mixed batch.
+  const strict = allowed.find((r) => r.spaceId && policies.get(r.spaceId) === 'local_only');
+  const strictSpace = strict?.spaceId ?? undefined;
 
   try {
     const ai = await createAiProviderForContext({ workspaceId, spaceId: strictSpace, userId: user.id });

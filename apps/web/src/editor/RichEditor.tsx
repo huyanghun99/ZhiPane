@@ -52,7 +52,10 @@ import { useDialog } from '../components/Dialog';
 import type { PageDetail } from '../types';
 
 type RichEditorProps = {
+  /** Seed used only to initialise / remount the editor. Never an AI baseline. */
   content: PMNode;
+  /** Trusted, server-confirmed body. Only this advances the AI save baseline. */
+  savedContent?: PMNode;
   editable?: boolean;
   workspaceId?: string;
   spaceId?: string;
@@ -78,7 +81,7 @@ function replaceWithPlainText(ed: Editor, from: number, to: number, text: string
   if (nodes.length) ed.chain().focus().insertContentAt({ from, to }, nodes).run();
 }
 
-export function RichEditor({ content, editable = true, workspaceId, spaceId, pageId, onChange, onSave, onEnsureSaved, contentVersion, dirty, title }: RichEditorProps) {
+export function RichEditor({ content, savedContent, editable = true, workspaceId, spaceId, pageId, onChange, onSave, onEnsureSaved, contentVersion, dirty, title }: RichEditorProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<Editor | null>(null);
   const [pendingKind, setPendingKind] = useState<MediaKind>('image');
@@ -365,6 +368,13 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
     return () => root.removeEventListener('click', onClick);
   }, [editor, navigate]);
 
+  // Only a server-confirmed body may advance the AI baseline. The editor seed
+  // (draft recovery, conflict resolution, page switch) must never be treated
+  // as "already saved" just because it was loaded into the editor.
+  useEffect(() => {
+    savedJsonRef.current = JSON.stringify(sanitizeProseMirrorDoc((savedContent ?? emptyDoc) as PMNode));
+  }, [savedContent]);
+
   // Sync when the external `content` prop changes (page switch, fresh server
   // data, draft/conflict resolution). We compare against the JSON we last
   // emitted (lastJsonRef): if the incoming content equals our own edit echoed
@@ -374,7 +384,6 @@ export function RichEditor({ content, editable = true, workspaceId, spaceId, pag
     if (!editor) return;
     const target = sanitizeProseMirrorDoc((content ?? emptyDoc) as PMNode);
     const targetStr = JSON.stringify(target);
-    savedJsonRef.current = targetStr;
     if (targetStr === lastJsonRef.current) return;
     const { from, to } = editor.state.selection;
     try {

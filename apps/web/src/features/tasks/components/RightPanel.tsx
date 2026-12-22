@@ -429,7 +429,9 @@ export function RightPanel({
     setAiLoading(true);
     setAiError(null);
     try {
-      const { subtasks } = await aiBreakdown(workspaceId, { title: task.title, notes: task.notes ?? undefined });
+      const { subtasks } = await aiBreakdown(workspaceId, {
+        taskId: task.id, title: task.title, notes: task.notes ?? undefined
+      });
       if (subtasks.length) {
         onAddSubtasks(subtasks.map((s) => ({
           title: s.title,

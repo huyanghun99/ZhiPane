@@ -107,9 +107,10 @@ export async function callTool(c: McpContext, name: string, args: Record<string,
   const { dryRun: _dry, ...cleanArgs } = args ?? {};
   const payload = alias?.args ? alias.args(cleanArgs) : cleanArgs;
 
+  // Gate every tool call centrally: a tool that forgot its own scopeOf must
+  // not become an unscoped capability of a low-privilege token.
+  scopeOf(c, tool.scope);
   if (isDryRun) {
-    // A preview still requires the same scope as the real call.
-    scopeOf(c, tool.scope);
     const validated = publicSchemas[tool.name].parse(payload);
     return {
       dryRun: true, tool: name, validated,

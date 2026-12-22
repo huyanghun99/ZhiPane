@@ -4,6 +4,7 @@ import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { env } from '../env';
 import { sha256 } from '../utils/crypto';
+import { canViewWorkspace } from '../services/permission.service';
 import type { AppEnv, SessionUser } from './auth';
 
 /** Scopes are additive and workspace-bounded; never a blanket admin scope. */
@@ -33,6 +34,29 @@ type TokenRow = {
 /** last_used_at is a usage hint, not an audit trail: one write per 5 minutes. */
 const LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
+async function hasActiveWorkspace(userId: string): Promise<boolean> {
+  const res = await db.execute<{ ok: boolean }>(sql`
+    SELECT 1 AS ok FROM workspace_members wm
+    JOIN workspaces w ON w.id = wm.workspace_id
+    WHERE wm.user_id = ${userId}::uuid AND w.deleted_at IS NULL LIMIT 1
+  `);
+  return (res as unknown as { rows: unknown[] }).rows.length > 0;
+}
+
+/**
+ * Per-use authorization for a scoped token: binding must match the target,
+ * and the owner must still be a member of an undeleted workspace. An unbound
+ * token without a named target still needs at least one active membership.
+ */
+export async function assertAgentAccess(
+  agent: Pick<AgentAuth, 'user' | 'workspaceId'>, target?: string | null
+): Promise<boolean> {
+  if (target && agent.workspaceId && agent.workspaceId !== target) return false;
+  const workspaceId = agent.workspaceId ?? target;
+  if (workspaceId) return canViewWorkspace(agent.user.id, workspaceId);
+  return hasActiveWorkspace(agent.user.id);
+}
+
 /** Resolve a Bearer token against agent_tokens; null when missing/expired/revoked. */
 export async function resolveAgentToken(raw: string | undefined): Promise<AgentAuth | null> {
   if (!raw) return null;
@@ -52,6 +76,10 @@ export async function resolveAgentToken(raw: string | undefined): Promise<AgentA
   `);
   const u = (ures as unknown as { rows: Array<{ id: string; email: string; name: string; is_instance_owner: boolean }> }).rows?.[0];
   if (!u) return null;
+  // A token is inert after its owner is removed from (or the workspace is
+  // deleted from) the binding. Binding is never a substitute for membership.
+  if (row.workspace_id && !(await canViewWorkspace(u.id, row.workspace_id))) return null;
+  if (!row.workspace_id && !(await hasActiveWorkspace(u.id))) return null;
 
   const lastUsed = row.last_used_at ? new Date(row.last_used_at).getTime() : 0;
   if (!Number.isFinite(lastUsed) || Date.now() - lastUsed >= LAST_USED_THROTTLE_MS) {

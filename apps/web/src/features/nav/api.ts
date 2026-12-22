@@ -94,7 +94,7 @@ export async function exportNav(workspaceId: string): Promise<{ groups: { id: st
   return api(`/api/nav/export${wsParams(workspaceId)}`);
 }
 
-export async function importNav(workspaceId: string, groups: { title: string; links: { name: string; url: string; iconChar?: string }[] }[]): Promise<{ imported: number }> {
+export async function importNav(workspaceId: string, groups: { title: string; links: { name: string; url: string; iconChar?: string | null }[] }[]): Promise<{ imported: number }> {
   return post('/api/nav/import', wsBody(workspaceId, { groups }));
 }
 

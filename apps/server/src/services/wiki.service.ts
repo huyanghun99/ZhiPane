@@ -1832,7 +1832,11 @@ export async function generateWikiArtifacts(
   // Supporting chunks for this page — each candidate references its best-match
   // chunk so the Candidate UI can show provenance (gate: "Candidate 有 Chunk 引用").
   const chunkRows = await db.execute<any>(sql`
-    SELECT id, content, embedding FROM document_chunks WHERE page_id = ${page.id} ORDER BY chunk_index
+    SELECT id, content, embedding FROM document_chunks
+    WHERE page_id = ${page.id}
+      AND COALESCE(metadata->>'generation', 'legacy')
+        = COALESCE((SELECT current_chunk_generation FROM pages WHERE pages.id = document_chunks.page_id), 'legacy')
+    ORDER BY chunk_index
   `);
   const chunks = chunkRows.rows.map((r: { id: string; content: string; embedding?: unknown }) => ({
     id: r.id,
@@ -2245,6 +2249,7 @@ async function getTopicSupportChunks(topicId: string): Promise<{ support: Suppor
     FROM document_chunks dc
     JOIN pages p ON p.id = dc.page_id
     WHERE dc.page_id = ANY(ARRAY[${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)}])
+      AND COALESCE(dc.metadata->>'generation', 'legacy') = COALESCE(p.current_chunk_generation, 'legacy')
   `);
   const support: SupportChunk[] = rows.rows.map((r: { id: string; content: string; page_id: string; content_version: number }) => ({
     chunkId: r.id, pageId: r.page_id, content: r.content, contentVersion: r.content_version

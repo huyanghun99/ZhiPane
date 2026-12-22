@@ -13,6 +13,7 @@ describe('MCP knowledge retrieval tools', () => {
   let app: ReturnType<typeof createApp>;
   let headers: Record<string, string>;
   let workspaceId: string;
+  let spaceId: string;
 
   beforeEach(async () => {
     await cleanDb();
@@ -21,6 +22,7 @@ describe('MCP knowledge retrieval tools', () => {
     const ws = await makeWorkspace(user, '检索知识库');
     const sp = await makeSpace(ws, user, '索引恢复');
     workspaceId = ws.id;
+    spaceId = sp.id;
 
     const embedding = vectorToSqlLiteral(deterministicVector(QUERY));
     await db.execute(sql`
@@ -98,7 +100,7 @@ describe('MCP knowledge retrieval tools', () => {
   });
 
   it('answers with citations and persists a RAG session', async () => {
-    const answer = await callTool('kb_rag_ask', { query: QUERY, workspaceId });
+    const answer = await callTool('kb_rag_ask', { query: QUERY, workspaceId, spaceId });
     expect(typeof answer.answer).toBe('string');
     expect(answer.answer.length).toBeGreaterThan(0);
     expect(Array.isArray(answer.citations)).toBe(true);

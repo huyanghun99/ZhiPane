@@ -66,12 +66,12 @@ function MarkdownAnswer({ answer, citations, onOpen }: {
   return <>{blocks}</>;
 }
 
-function relevanceLabel(score?: number): string {
-  if (typeof score !== 'number') return '相关';
-  const pct = Math.round(Math.min(1, Math.max(0, score)) * 100);
-  if (pct >= 75) return '高度相关';
-  if (pct >= 45) return '相关';
-  return '弱相关';
+/**
+ * RRF is a rank-fusion score, not a probability. Only show the rank the
+ * backend actually produced; never invent a percentage or calibrated grade.
+ */
+function relevanceLabel(rank?: number): string {
+  return typeof rank === 'number' && rank > 0 ? `第 ${rank} 位` : '已引用来源';
 }
 
 function SourceList({ citations, spaceName, onOpenPage }: {
@@ -90,8 +90,8 @@ function SourceList({ citations, spaceName, onOpenPage }: {
             <span className="src-title">{c.title || '来源'}</span>
             <span className="src-meta">
               <span className="src-space">{spaceName}</span>
-              <span className={`src-rel rel-${typeof c.score === 'number' ? (c.score >= 0.75 ? 'hi' : c.score >= 0.45 ? 'mid' : 'lo') : 'na'}`}>
-                {relevanceLabel(c.score)}
+              <span className={`src-rel rel-${typeof c.rank === 'number' && c.rank <= 3 ? 'hi' : 'na'}`}>
+                {relevanceLabel(c.rank)}
               </span>
             </span>
           </span>

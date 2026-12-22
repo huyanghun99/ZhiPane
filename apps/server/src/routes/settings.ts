@@ -6,6 +6,7 @@ import { aiConfigs } from '@zhipane/db';
 import { saveAiConfigSchema } from '@zhipane/shared';
 import { createAiProviderForContext } from '../services/ai.service';
 import { encryptSecret, decryptSecret, maskSecret } from '../utils/crypto';
+import { env } from '../env';
 
 export const settingsRoutes = new Hono<AppEnv>();
 settingsRoutes.use('*', authMiddleware);
@@ -34,8 +35,9 @@ settingsRoutes.post('/ai-config/test', async (c) => {
   const user = c.get('user');
   const chat: { ok: boolean; latencyMs: number; error?: string } = { ok: false, latencyMs: 0 };
   const embedding: { ok: boolean; dimension?: number; latencyMs: number; error?: string } = { ok: false, latencyMs: 0 };
+  let ai: Awaited<ReturnType<typeof createAiProviderForContext>> | undefined;
   try {
-    const ai = await withTimeout(createAiProviderForContext({ userId: user.id }), TEST_TIMEOUT_MS);
+    ai = await withTimeout(createAiProviderForContext({ userId: user.id }), TEST_TIMEOUT_MS);
     let started = Date.now();
     try {
       const text = await withTimeout(ai.generateText([{ role: 'user', content: 'Reply OK' }]), TEST_TIMEOUT_MS);
@@ -60,7 +62,16 @@ settingsRoutes.post('/ai-config/test', async (c) => {
     chat.error = message;
     embedding.error = message;
   }
-  return c.json({ ok: chat.ok && embedding.ok, chat, embedding });
+  // A simulated provider never proves real connectivity. Report it distinctly
+  // and keep the overall check red until a real service answers.
+  const simulated = env.AI_MOCK_PROVIDER || ai?.embeddingModel === 'mock-embedding';
+  const message = '模拟服务响应，未验证真实连通性';
+  return c.json({
+    ok: !simulated && chat.ok && embedding.ok,
+    simulated,
+    chat: simulated ? { ...chat, ok: false, error: chat.error ?? message } : chat,
+    embedding: simulated ? { ...embedding, ok: false, error: embedding.error ?? message } : embedding
+  });
 });
 
 // Phase G (S1): user-level AI provider override. The client sends the API key

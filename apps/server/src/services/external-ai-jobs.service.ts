@@ -4,6 +4,8 @@ import { db } from '../db/client';
 import { getAiExecutionMode } from './app-preferences';
 import { createAiProviderForContext, vectorToSqlLiteral } from './ai.service';
 import { isBoilerplateTitle } from '../utils/text';
+import { env } from '../env';
+import { addTopicSourceEvidence } from './topic-source.service';
 
 /**
  * Single source of truth for "external AI" jobs: the desktop Agent does the
@@ -128,6 +130,27 @@ export class ExternalJobError extends Error {
   }
 }
 
+/**
+ * External AI execution is paused until the lease / stale-submit protocol is
+ * verified. Every intake point (REST, MCP and internal handlers) uses this
+ * gate; reading historical results remains allowed with normal authorization.
+ */
+let externalAiOverride: boolean | undefined;
+/** Test-only override for the protocol tests; production never calls this. */
+export function setExternalAiEnabledForTests(value?: boolean): void {
+  externalAiOverride = value;
+}
+
+export function isExternalAiEnabled(): boolean {
+  return externalAiOverride ?? env.AI_EXTERNAL_JOBS_ENABLED;
+}
+
+function assertExternalAiEnabled(): void {
+  if (!isExternalAiEnabled()) {
+    throw new ExternalJobError('External AI jobs are paused by configuration', 403);
+  }
+}
+
 async function rows<T = Record<string, unknown>>(q: ReturnType<typeof sql>): Promise<T[]> {
   const r = await db.execute(q) as unknown as { rows: T[] };
   return r.rows ?? [];
@@ -197,6 +220,7 @@ async function reclaimExpiredExternalJobs(actor: AgentActor): Promise<void> {
 }
 
 export async function listExternalJobs(actor: AgentActor): Promise<ExternalJobDto[]> {
+  if (!isExternalAiEnabled()) return [];
   await reclaimExpiredExternalJobs(actor);
   const scope = inWorkspaces(await actorWorkspaceIds(actor));
   const found = await rows<JobRow>(sql`
@@ -211,6 +235,7 @@ export async function listExternalJobs(actor: AgentActor): Promise<ExternalJobDt
 }
 
 export async function claimExternalJob(actor: AgentActor): Promise<ExternalJobDto | null> {
+  assertExternalAiEnabled();
   await reclaimExpiredExternalJobs(actor);
   const scope = inWorkspaces(await actorWorkspaceIds(actor));
   const claimed = await rows<JobRow>(sql`
@@ -238,6 +263,7 @@ export async function claimExternalJob(actor: AgentActor): Promise<ExternalJobDt
 
 /** Renew the lease of a job this actor is currently holding. */
 export async function heartbeatExternalJob(actor: AgentActor, jobId: string) {
+  assertExternalAiEnabled();
   if (!/^[0-9a-f-]{36}$/i.test(jobId)) throw new ExternalJobError('Invalid job id', 400);
   const current = await rows<{
     workspace_id: string | null; type: string; status: string; locked_by: string | null;
@@ -269,6 +295,7 @@ export async function heartbeatExternalJob(actor: AgentActor, jobId: string) {
 }
 
 export async function getExternalJobPayload(actor: AgentActor, jobId: string) {
+  assertExternalAiEnabled();
   const r = await rows<JobRow>(sql`
     SELECT id, type, entity_id, workspace_id, space_id, payload, source_version, status, locked_by
     FROM jobs WHERE id=${jobId}::uuid LIMIT 1
@@ -320,6 +347,7 @@ export async function getExternalJobResult(actor: AgentActor, jobId: string) {
 }
 
 export async function reindexExternalJobs(actor: AgentActor, workspaceId: string | undefined, limit: number, force = false) {
+  assertExternalAiEnabled();
   const allowed = await actorWorkspaceIds(actor);
   if (workspaceId && !allowed.includes(workspaceId)) throw new ExternalJobError('Forbidden', 403);
   const bound = actor.workspaceId ?? workspaceId ?? null;
@@ -390,9 +418,13 @@ async function applyExternalWikiResult(job: JobRow, result: WikiResult) {
   // `getSupportChunks` returns nothing, so the Topics end up with no evidence.
   // Vectorisation is the only server-side AI step in external mode; there is
   // no chat completion here.
-  const chunkRows = await rows<{ id: string; embedding: string | null }>(sql`
-    SELECT id::text, embedding::text AS embedding
-    FROM document_chunks WHERE page_id=${job.entity_id}::uuid ORDER BY chunk_index
+  const chunkRows = await rows<{ id: string; embedding: string | null; content: string; metadata: Record<string, unknown> | null }>(sql`
+    SELECT dc.id::text, dc.embedding::text AS embedding, dc.content AS content, dc.metadata AS metadata
+    FROM document_chunks dc
+    JOIN pages p ON p.id = dc.page_id
+    WHERE dc.page_id=${job.entity_id}::uuid
+      AND COALESCE(dc.metadata->>'generation', 'legacy') = COALESCE(p.current_chunk_generation, 'legacy')
+    ORDER BY dc.chunk_index
   `);
   const chunkVectors: (number[] | null)[] = chunkRows.map((c) => {
     try { return c.embedding ? JSON.parse(c.embedding) as number[] : null; } catch { return null; }
@@ -422,16 +454,16 @@ async function applyExternalWikiResult(job: JobRow, result: WikiResult) {
     for (let i = 0; i < Math.min(a.length, b.length); i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
     return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
   };
-  const bestChunkId = (seed: number[] | undefined): string | null => {
+  const bestChunk = (seed: number[] | undefined): typeof chunkRows[number] | null => {
     if (chunkRows.length === 0) return null;
-    if (!seed) return chunkRows[0].id;
+    if (!seed) return chunkRows[0];
     let best = 0, bestScore = -Infinity, found = false;
     chunkVectors.forEach((v, i) => {
       if (!v) return;
       const score = cosine(seed, v);
       if (score > bestScore) { bestScore = score; best = i; found = true; }
     });
-    return found ? chunkRows[best].id : chunkRows[0].id;
+    return found ? chunkRows[best] : chunkRows[0];
   };
 
   let topicCount = 0;
@@ -439,7 +471,9 @@ async function applyExternalWikiResult(job: JobRow, result: WikiResult) {
     const topic = topicList[ti];
     const title = topic.title;
     const seedVec = seedVectors[ti];
-    const chunkId = bestChunkId(seedVec);
+    const evidence = bestChunk(seedVec);
+    const chunkId = evidence?.id ?? null;
+    const evidenceVersion = (evidence?.metadata?.sourceContentVersion as number | null) ?? null;
     const titleVector = seedVec ? vectorToSqlLiteral(seedVec) : null;
     if (!title) continue;
 
@@ -466,11 +500,15 @@ async function applyExternalWikiResult(job: JobRow, result: WikiResult) {
       if (near[0] && near[0].sim >= 0.94) mergedInto = near[0].id;
     }
     if (mergedInto) {
-      await db.execute(sql`
-        INSERT INTO topic_sources(topic_id, page_id, chunk_id, added_by, contribution_type)
-        VALUES (${mergedInto}::uuid, ${job.entity_id}::uuid, ${chunkId}::uuid, 'ai', 'additional_evidence')
-        ON CONFLICT (topic_id, chunk_id) WHERE chunk_id IS NOT NULL DO NOTHING
-      `);
+      await addTopicSourceEvidence({
+        topicId: mergedInto,
+        pageId: job.entity_id,
+        chunkId,
+        sourceContentVersion: evidenceVersion,
+        excerpt: evidence?.content.slice(0, 400) ?? '',
+        addedBy: 'ai',
+        contributionType: 'additional_evidence'
+      });
       await db.execute(sql`
         UPDATE wiki_topics
         SET freshness_status='stale', updated_at=now()
@@ -534,6 +572,7 @@ async function applyExternalWikiResult(job: JobRow, result: WikiResult) {
 }
 
 export async function submitExternalResult(actor: AgentActor, jobId: string, body: unknown) {
+  assertExternalAiEnabled();
   const parsed = wikiResult.safeParse(body);
   if (!parsed.success) throw new ExternalJobError(`Result schema invalid: ${parsed.error.message}`, 400);
   const r = await rows<JobRow>(sql`
@@ -567,6 +606,7 @@ export async function submitExternalResult(actor: AgentActor, jobId: string, bod
 }
 
 export async function failExternalJob(actor: AgentActor, jobId: string, reason: string) {
+  assertExternalAiEnabled();
   const job = (await rows<{ workspace_id: string | null }>(sql`
     SELECT workspace_id FROM jobs WHERE id=${jobId}::uuid LIMIT 1
   `))[0];
@@ -580,5 +620,10 @@ export async function failExternalJob(actor: AgentActor, jobId: string, reason: 
 }
 
 export async function getExternalMode() {
-  return { mode: await getAiExecutionMode() };
+  return {
+    mode: await getAiExecutionMode(),
+    enabled: isExternalAiEnabled(),
+    paused: !isExternalAiEnabled(),
+    reason: isExternalAiEnabled() ? null : '租约与旧版本提交协议未验收，外部 AI 执行已暂停'
+  };
 }

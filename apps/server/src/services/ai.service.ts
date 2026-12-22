@@ -166,8 +166,9 @@ export async function getSpacePolicy(spaceId: string): Promise<AiPrivacyPolicy> 
     )).limit(1);
     // A space we cannot resolve must never be treated as cloud-allowed.
     if (!sp) return 'disabled';
-    if (!sp.aiPrivacyPolicy || sp.aiPrivacyPolicy === 'inherit_workspace') return 'cloud_allowed';
-    return sp.aiPrivacyPolicy as AiPrivacyPolicy;
+    // Reuse the SAME resolution chain used by provider construction: a space
+    // policy alone must not bypass a disabled workspace / instance default.
+    return (await resolveWorkspaceRuntimeConfig({ workspaceId: sp.workspaceId, spaceId })).policy;
   } catch {
     return 'disabled';
   }
@@ -221,9 +222,20 @@ export function selectProviderMode(cfg: ResolvedAiRuntime): AiProviderMode {
   return 'local';
 }
 
+/**
+ * Optional provider factory for observable test doubles. Production never
+ * installs one; simulation is an explicit switch, never a NODE_ENV side effect.
+ */
+let injectedProviderFactory: ((cfg: ResolvedAiRuntime) => AiProvider) | undefined;
+export function installAiProviderFactory(factory?: (cfg: ResolvedAiRuntime) => AiProvider): void {
+  injectedProviderFactory = factory;
+}
+
 function buildProvider(cfg: ResolvedAiRuntime): AiProvider {
-  // Automated tests must never reach the network.
-  if (process.env.NODE_ENV === 'test') return new MockAiProvider(DB_VECTOR_DIM);
+  if (injectedProviderFactory) return injectedProviderFactory(cfg);
+  // Explicit simulation switch only — disabled/local_only policies are handled
+  // by createAiProviderForContext before this point.
+  if (env.AI_MOCK_PROVIDER) return new MockAiProvider(DB_VECTOR_DIM);
 
   const embeddingBaseUrl = cfg.embeddingBaseUrl || cfg.baseUrl;
   const embeddingApiKey = cfg.embeddingApiKey || cfg.apiKey;
@@ -279,7 +291,7 @@ export async function createAiProvider(): Promise<AiProvider> {
  *
  *  - `disabled`  -> throws (callers must skip AI entirely).
  *  - `local_only` -> MockAiProvider (no cloud access for LLM or Embedding).
- *  - `cloud_allowed` -> real provider (mock under NODE_ENV=test).
+ *  - `cloud_allowed` -> real provider (explicit AI_MOCK_PROVIDER simulation only).
  */
 export async function createAiProviderForContext(ctx: AiContext): Promise<AiProvider> {
   const cfg = await resolveWorkspaceRuntimeConfig(ctx);

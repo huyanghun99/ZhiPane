@@ -32,3 +32,12 @@
 服务端测试清单在 `apps/server/vitest.unit.config.ts` 与
 `apps/server/vitest.integration.config.ts` 中显式列出，两组无重叠、无遗漏。
 单元组有界并行且不运行数据库准备；集成组串行，共享一个测试库并在每个用例前批量清理。
+
+## CI 与生产冒烟边界
+
+- CI 只调用 `pnpm check:full`，覆盖 lint / build / 所有工作区测试；`NODE_ENV=test`、
+  `TEST_DATABASE_URL` 指向隔离库，`AI_MOCK_PROVIDER=true` 为显式模拟开关，
+  `AI_EXTERNAL_JOBS_ENABLED=false`，不访问公网模型。
+- 源码测试不能替代发布环境冒烟：镜像干净构建 → 迁移 → 生产启动 → 登录 → 保存 →
+  附件 → 关闭入口拒绝 → 备份恢复到隔离环境，需要在发布环境单独执行。
+- 备份恢复核对清单见 `docs/BACKUP-RESTORE.md`，V1 不支持项见 `docs/V1-CONTRACT.md`。

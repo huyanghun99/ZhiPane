@@ -65,10 +65,16 @@ export default defineConfig(() => {
       // entry stays under the 500KB minified warning threshold.
       rollupOptions: {
         output: {
-          manualChunks: {
-            'react-vendor': ['react', 'react-dom', 'react-router-dom'],
-            'tiptap-vendor': ['@tiptap/react', '@tiptap/starter-kit'],
-            'tanstack-vendor': ['@tanstack/react-query']
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('@excalidraw')) return 'excalidraw-vendor';
+            if (id.includes('mermaid')) return 'mermaid-vendor';
+            if (id.includes('katex')) return 'katex-vendor';
+            if (id.includes('pinyin-pro')) return 'pinyin-vendor';
+            if (id.includes('@tiptap') || id.includes('prosemirror')) return 'tiptap-vendor';
+            if (id.includes('@dnd-kit')) return 'dnd-vendor';
+            if (id.includes('react-router') || id.includes('/react/') || id.includes('/react-dom/')) return 'react-vendor';
+            if (id.includes('@tanstack')) return 'tanstack-vendor';
           }
         }
       }

@@ -1,15 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { createApp } from '../app';
 import {
   EXTERNAL_JOB_LEASE_MINUTES, claimExternalJob, heartbeatExternalJob,
-  listExternalJobs, type AgentActor
+  listExternalJobs, setExternalAiEnabledForTests, type AgentActor
 } from '../services/external-ai-jobs.service';
 import { cleanDb, db, makeSpace, makeUser, makeWorkspace, sessionCookie, sql } from './test-utils';
 
 /** Acceptance tests for T3-1: atomic claim + lease timeout recovery. */
 describe('external AI job lease', () => {
+  // These tests exercise the lease protocol itself; the default paused gate is
+  // verified separately. Enable it explicitly for this observable test double.
+  beforeAll(() => setExternalAiEnabledForTests(true));
+  afterAll(() => setExternalAiEnabledForTests(undefined));
   let app: ReturnType<typeof createApp>;
   let user: Awaited<ReturnType<typeof makeUser>>;
   let ws: Awaited<ReturnType<typeof makeWorkspace>>;

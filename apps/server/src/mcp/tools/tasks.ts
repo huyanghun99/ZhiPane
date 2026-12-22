@@ -7,7 +7,7 @@ import { enqueueOutputKnowledgeReview } from '../../services/wiki-curation.servi
 import {
   TASK_STATUSES, TASK_PRIORITIES, TASK_RECURRENCE_UNITS,
   taskCreateSchema, taskPatchSchema, createTask, patchTask, deleteTask, completeTask,
-  listTasks, getTask, listProjects, listCalendar
+  listTasks, getTask, listProjects, countTasks, queryCalendar
 } from '../../services/task-write.service';
 import { listLinksByTask, linkTaskPage, unlinkTaskPage } from '../../services/task-link.service';
 import { getProjectContext } from '../../services/project-context.service';
@@ -22,10 +22,14 @@ import {
 } from './_shared';
 
 export const taskSchemas = {
-  tasks_list: z.object({ workspaceId: S.id.optional(), status: z.enum(TASK_STATUSES).optional(), projectId: S.optionalId, from: z.string().optional(), to: z.string().optional(), limit: z.number().int().min(1).max(200).optional() }),
+  tasks_list: z.object({ workspaceId: S.id.optional(), status: z.enum(TASK_STATUSES).optional(), projectId: S.optionalId, from: z.string().optional(), to: z.string().optional(), limit: z.number().int().min(1).max(200).optional(), offset: z.number().int().min(0).optional() }),
   tasks_get: z.object({ id: S.id }),
   tasks_list_projects: z.object({ workspaceId: S.id.optional() }),
-  tasks_calendar: z.object({ from: z.string(), to: z.string(), workspaceId: S.id.optional() }),
+  tasks_calendar: z.object({
+    from: z.string(), to: z.string(), workspaceId: S.id.optional(), projectId: S.optionalId,
+    includeCompleted: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional(),
+    offset: z.number().int().min(0).optional()
+  }),
   tasks_create: taskCreateSchema.extend({ idempotencyKey: S.idempotency }),
   tasks_update: taskPatchSchema.omit({ workspaceId: true }).extend({ id: S.id, idempotencyKey: S.idempotency }),
   tasks_delete: z.object({ id: S.id, idempotencyKey: S.idempotency }),
@@ -55,13 +59,23 @@ export const taskTools: ToolDef[] = [
       projectId: str('项目 uuid'),
       from: str('ISO 8601 起始，如 2026-11-06T00:00:00Z'),
       to: str('ISO 8601 结束'),
-      limit: num('最多返回条数，默认 100，上限 200')
+      limit: num('最多返回条数，默认 100，上限 200'),
+      offset: num('分页起点（0 起）；返回 nextCursor 可继续翻页')
     }),
     run: async (c, a) => {
       scopeOf(c, 'tasks:read');
       const v = schemas.tasks_list.parse(a);
       const ws = await taskWorkspace(c, v.workspaceId);
-      return { tasks: await listTasks({ userId: user(c).id, workspaceId: ws }, v) };
+      const scope = { userId: user(c).id, workspaceId: ws };
+      const [tasks, total] = await Promise.all([
+        listTasks(scope, v), countTasks(scope, v)
+      ]);
+      const nextOffset = (v.offset ?? 0) + tasks.length;
+      return {
+        tasks, total,
+        nextCursor: nextOffset < total ? String(nextOffset) : null,
+        hasMore: nextOffset < total
+      };
     }
   },
   {
@@ -88,12 +102,24 @@ export const taskTools: ToolDef[] = [
   },
   {
     name: 'tasks_calendar', description: '按时间窗口查询日程（带时间的任务）', scope: 'tasks:read',
-    inputSchema: obj({ from: str('ISO 8601 起始'), to: str('ISO 8601 结束'), workspaceId: str('可选') }, ['from', 'to']),
+    inputSchema: obj({
+      from: str('ISO 8601 起始'), to: str('ISO 8601 结束'), workspaceId: str('可选'),
+      projectId: str('项目 uuid（可选）'), includeCompleted: { type: 'boolean', description: '是否包含已完成任务，默认 true' },
+      limit: num('最多返回条数，默认 200，上限 200；超限用 offset/nextCursor 翻页'),
+      offset: num('分页起点（0 起）')
+    }, ['from', 'to']),
     run: async (c, a) => {
       scopeOf(c, 'tasks:read');
       const v = schemas.tasks_calendar.parse(a);
       const ws = await taskWorkspace(c, v.workspaceId);
-      return { events: await listCalendar({ userId: user(c).id, workspaceId: ws }, v.from, v.to) };
+      const result = await queryCalendar({ userId: user(c).id, workspaceId: ws }, v);
+      const nextOffset = result.offset + result.tasks.length;
+      return {
+        events: result.tasks, total: result.total,
+        nextCursor: nextOffset < result.total ? String(nextOffset) : null,
+        hasMore: nextOffset < result.total,
+        limitExceeded: result.total > result.limit
+      };
     }
   },
   // ------------------------------------------------------------ tasks write
@@ -218,7 +244,7 @@ export const taskTools: ToolDef[] = [
       const grouped: { source: ContextLink[]; reference: ContextLink[]; output: ContextLink[] } = {
         source: [], reference: [], output: []
       };
-      const raw = await listLinksByTask(workspaceId, taskId);
+      const raw = await listLinksByTask(workspaceId, taskId, user(c).id);
       const links = (Array.isArray(raw) ? raw : (raw as { links?: unknown } | null)?.links ?? []) as Array<Record<string, unknown>>;
       for (const link of links) {
         const pageId = typeof link.pageId === 'string' ? link.pageId
@@ -282,7 +308,7 @@ export const taskTools: ToolDef[] = [
       if (!(await canEditPage(user(c).id, v.pageId))) throw new Error('Forbidden');
       const result = await unlinkTaskPage(ws, {
         taskId: v.taskId, pageId: v.pageId, relationType: toTaskPageRelation(v.relationType)
-      });
+      }, user(c).id);
       return { ok: true, result };
     }
   },
@@ -390,7 +416,8 @@ export const taskPublicSchemas = {
     view: z.enum(['list', 'calendar']).default('list'),
     workspaceId: S.id.optional(), status: z.enum(TASK_STATUSES).optional(),
     projectId: S.optionalId, from: z.string().optional(), to: z.string().optional(),
-    limit: z.number().int().min(1).max(200).optional()
+    limit: z.number().int().min(1).max(200).optional(), offset: z.number().int().min(0).optional(),
+    includeCompleted: z.boolean().optional()
   }).refine((v) => v.view !== 'calendar' || (!!v.from && !!v.to), {
     message: 'view=calendar requires from and to'
   }),
@@ -419,12 +446,16 @@ export const taskPublicTools: ToolDef[] = [
       view: { type: 'string', enum: ['list', 'calendar'], description: '默认 list' },
       workspaceId: str('可选'), status: { type: 'string', enum: [...TASK_STATUSES] },
       projectId: str('项目 uuid'), from: str('ISO 8601 起始'), to: str('ISO 8601 结束'),
-      limit: num('最多返回条数，默认 100')
+      limit: num('最多返回条数，默认 100'), offset: num('分页起点；用 nextCursor 继续'),
+      includeCompleted: { type: 'boolean', description: 'calendar 是否包含已完成任务' }
     }),
     run: async (c, a) => {
       const v = taskPublicSchemas.tasks_list.parse(a);
       return v.view === 'calendar'
-        ? delegate(taskTools, 'tasks_calendar').run(c, { from: v.from, to: v.to, workspaceId: v.workspaceId })
+        ? delegate(taskTools, 'tasks_calendar').run(c, {
+          from: v.from, to: v.to, workspaceId: v.workspaceId, projectId: v.projectId,
+          limit: v.limit, offset: v.offset, includeCompleted: v.includeCompleted
+        })
         : delegate(taskTools, 'tasks_list').run(c, v);
     }
   },

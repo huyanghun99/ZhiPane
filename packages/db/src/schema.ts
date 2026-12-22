@@ -143,6 +143,8 @@ export const pages = pgTable('pages', {
   llmDirtyReason: text('llm_dirty_reason'),
   llmProcessedAt: timestamp('llm_processed_at', { withTimezone: true }),
   wikiErrorMessage: text('wiki_error_message'),
+  /** Published index generation; historical chunks are kept as evidence. */
+  currentChunkGeneration: text('current_chunk_generation').notNull().default('legacy'),
   createdById: uuid('created_by_id').notNull().references(() => users.id),
   updatedById: uuid('updated_by_id').notNull().references(() => users.id),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
@@ -799,6 +801,9 @@ export const tasks = pgTable('tasks', {
   isAllDay: boolean('is_all_day').notNull().default(false),
   // Multi-session execution: child sessions point at the originating task.
   parentTaskId: uuid('parent_task_id').references((): AnyPgColumn => tasks.id, { onDelete: 'cascade' }),
+  /** Recurrence series identity and occurrence index (persistent idempotency). */
+  seriesId: uuid('series_id'),
+  occurrenceIndex: integer('occurrence_index'),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
@@ -807,7 +812,8 @@ export const tasks = pgTable('tasks', {
   projectIdx: index('idx_tasks_project').on(t.projectId),
   dueIdx: index('idx_tasks_due').on(t.dueDate),
   parentIdx: index('idx_tasks_parent').on(t.parentTaskId),
-  rangeIdx: index('idx_tasks_range').on(t.workspaceId, t.startDate, t.endDate)
+  rangeIdx: index('idx_tasks_range').on(t.workspaceId, t.startDate, t.endDate),
+  seriesOccurrenceIdx: uniqueIndex('uidx_tasks_series_occurrence').on(t.seriesId, t.occurrenceIndex)
 }));
 
 // Pomodoro focus sessions (ZenithFlow 番茄钟).

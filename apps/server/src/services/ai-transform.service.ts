@@ -11,6 +11,7 @@ import { executeTransform, ExecutorError } from './ai-transform/executor';
 import { CallBudget } from './ai-transform/limiter';
 import { transformCache } from './ai-transform/cache';
 import { logger } from './logger';
+import { env } from '../env';
 
 export class TransformServiceError extends Error {
   constructor(public readonly code: AiTransformErrorCode, message: string) {
@@ -223,7 +224,7 @@ export async function* runTransform(ctx: TransformContext): AsyncGenerator<AiTra
     }));
     const providerMode = selectProviderMode(runtime);
     // local_only and embedding-only both resolve to MockAiProvider for chat.
-    const mock = process.env.NODE_ENV === 'test'
+    const mock = env.AI_MOCK_PROVIDER
       || runtime.policy === 'local_only'
       || providerMode === 'local'
       || providerMode === 'embedding-only';

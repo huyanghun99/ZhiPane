@@ -7,8 +7,9 @@ import { useToast } from '../../components/Toast';
 import type { PageDetail } from '../../types';
 
 /** Read-only version browser with a guarded one-click restore. */
-export function RevisionModal({ pageId, onClose, onRestored }: {
+export function RevisionModal({ pageId, expectedContentVersion, onClose, onRestored }: {
   pageId: string;
+  expectedContentVersion: number;
   onClose: () => void;
   onRestored: (page: PageDetail) => void;
 }) {
@@ -23,9 +24,8 @@ export function RevisionModal({ pageId, onClose, onRestored }: {
   const selected = revisions.find((r) => r.id === selectedId) ?? revisions[0] ?? null;
 
   const restoreMut = useMutation({
-    mutationFn: (revisionId: string) => restorePageRevision(pageId, revisionId),
+    mutationFn: (revisionId: string) => restorePageRevision(pageId, revisionId, expectedContentVersion),
     onSuccess: (res) => {
-      toast.success('已恢复到所选版本');
       onRestored(res.page as PageDetail);
       onClose();
     },

@@ -2,7 +2,7 @@ import { and, desc, eq, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { documentChunks, jobs } from '@zhipane/db';
 import { env } from '../env';
-import { createAiProviderForContext, isAiDisabledError, vectorToSqlLiteral, type AiProvider } from './ai.service';
+import { createAiProviderForContext, getSpacePolicy, isAiDisabledError, vectorToSqlLiteral, type AiProvider } from './ai.service';
 import * as metrics from './job-metrics';
 import { tokenizeChineseFriendly, segmentProseMirrorContent } from '../utils/text';
 import { generateWikiArtifacts, markTopicsStaleForPage, refreshTopicSuggestions, buildPageProfile, consolidateCandidates } from './wiki.service';
@@ -11,6 +11,7 @@ import { evaluateLifecycle } from './lifecycle.service';
 import { generateClosurePackage, storeClosurePackage } from './closure.service';
 import { logger } from './logger';
 import { getAiExecutionMode } from './app-preferences';
+import { isExternalAiEnabled } from './external-ai-jobs.service';
 import { OUTPUT_REVIEW_JOB_TYPE, processOutputKnowledgeReview } from './wiki-output-review.service';
 
 export interface EnqueueInput {
@@ -138,6 +139,7 @@ async function processPageLlm(job: any) {
     return;
   }
 
+  const initialPolicy = await getSpacePolicy(page.space_id);
   let ai: AiProvider;
   try {
     ai = await createAiProviderForContext({ workspaceId: page.workspace_id, spaceId: page.space_id });
@@ -199,10 +201,13 @@ async function processPageLlm(job: any) {
   const firstVector = embeddings.find((e): e is number[] => Array.isArray(e) && e.length > 0);
   const embeddingDim: number | null = firstVector?.length ?? env.EMBEDDING_DIMENSION;
 
-  // ---- Atomic rebuild ----
-  // Segmentation and every embedding call have completed by now. Swap the old
-  // index for the new one in ONE transaction: an embedding failure (thrown
-  // above) leaves the previous chunks completely untouched.
+  // ---- Restricted atomic publication ----
+  // Segmentation and embeddings happen OUTSIDE the transaction. Inside it we
+  // re-lock the page, re-check source version / deletion / privacy, insert a
+  // NEW generation and flip the current pointer atomically. Old chunks are
+  // kept as historical evidence and never matched by current-content reads.
+  const generation = `job:${job.id}:v${sourceVersion ?? 'unknown'}`;
+  const provenance = sourceVersion == null ? 'unknown' : 'recorded';
   const values: any[] = chunks.map((content, i) => {
     const emb = embeddings[i];
     return {
@@ -215,27 +220,58 @@ async function processPageLlm(job: any) {
       ftsTokens: tokenizeChineseFriendly(content),
       embedding: emb ? sql`${vectorToSqlLiteral(emb)}::vector` : null,
       embeddingModel,
-      embeddingDimension: embeddingDim
+      embeddingDimension: embeddingDim,
+      metadata: {
+        generation,
+        sourceContentVersion: sourceVersion ?? null,
+        provenance,
+        publishedAt: new Date().toISOString()
+      }
     };
   });
   let published = false;
   await db.transaction(async (tx) => {
-    // Re-check under a row lock: the page may have been edited while the
-    // embeddings were in flight. Never replace a newer body's index.
-    const current = await tx.execute<{ content_version: number }>(sql`
-      SELECT content_version FROM pages WHERE id = ${page.id}::uuid FOR UPDATE
+    const currentRes = await tx.execute<{
+      content_version: number; deleted_at: string | null; status: string;
+      workspace_id: string; space_id: string;
+    }>(sql`
+      SELECT content_version, deleted_at, status, workspace_id, space_id
+      FROM pages WHERE id = ${page.id}::uuid FOR UPDATE
     `);
-    const currentVersion = Number(current.rows[0]?.content_version ?? 0);
-    if (sourceVersion != null && currentVersion !== sourceVersion) {
+    const current = currentRes.rows[0];
+    const cancel = async (reason: string) => {
       await tx.execute(sql`
-        UPDATE jobs SET status='cancelled', error_message='stale version', updated_at=now()
-        WHERE id=${job.id}
+        UPDATE jobs SET status='cancelled', error_message=${reason}, updated_at=now() WHERE id=${job.id}
       `);
-      metrics.recordSkipped(`page ${page.id} stale at publish (job ${sourceVersion}, page ${currentVersion})`);
+      metrics.recordSkipped(`page ${page.id} ${reason}`);
+    };
+    if (!current || current.deleted_at || current.status === 'deleted'
+      || current.workspace_id !== page.workspace_id || current.space_id !== page.space_id) {
+      await cancel('page deleted or moved before publish');
       return;
     }
-    await tx.delete(documentChunks).where(eq(documentChunks.pageId, page.id));
-    if (values.length > 0) await tx.insert(documentChunks).values(values);
+    if (sourceVersion != null && Number(current.content_version) !== sourceVersion) {
+      await cancel(`stale version at publish (job ${sourceVersion}, page ${current.content_version})`);
+      return;
+    }
+    // Privacy may have changed while embeddings were in flight. Never publish
+    // vectors produced under a different policy than the one now in force.
+    const publishPolicy = await getSpacePolicy(page.space_id);
+    if (publishPolicy === 'disabled' || publishPolicy !== initialPolicy) {
+      await cancel(`AI policy changed before publish (${initialPolicy} -> ${publishPolicy})`);
+      return;
+    }
+    const existing = await tx.execute(sql`
+      SELECT 1 FROM document_chunks
+      WHERE page_id = ${page.id}::uuid AND metadata->>'generation' = ${generation} LIMIT 1
+    `);
+    if (!existing.rows.length && values.length > 0) {
+      await tx.insert(documentChunks).values(values);
+    }
+    await tx.execute(sql`
+      UPDATE pages SET current_chunk_generation = ${generation}, updated_at = now()
+      WHERE id = ${page.id}::uuid
+    `);
     published = true;
   });
   if (!published) return;
@@ -245,7 +281,10 @@ async function processPageLlm(job: any) {
   // Phase 2 (D3) heuristic profile. In external mode the desktop Agent owns
   // summary/topics — writing a deterministic text slice here would show up as
   // a fake ("mock") summary and could later overwrite the real Agent result.
-  const mode = await getAiExecutionMode();
+  // While external execution is paused the internal handler must not enqueue
+  // or apply external results, even if the preference still says "external".
+  const mode = (await getAiExecutionMode()) === 'external' && isExternalAiEnabled()
+    ? 'external' : 'internal';
   if (mode !== 'external') {
     const profile = buildPageProfile(page.text_content || '', page.title);
     await db.execute(sql`

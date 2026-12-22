@@ -124,6 +124,12 @@ export async function hybridSearch(params: {
   if (readable.length === 0) return [];
   const ftsQuery = tokenizeChineseFriendly(params.query);
   const pageFilter = params.pageId ? sql` AND page_id = ${params.pageId}::uuid` : sql``;
+  // Only the page's published generation is "current content". Historical
+  // chunks stay in the table for evidence but never re-enter full-text search.
+  const currentGenerationFilter = sql`
+    AND (page_id IS NULL OR COALESCE(metadata->>'generation', 'legacy')
+      = COALESCE((SELECT current_chunk_generation FROM pages WHERE pages.id = document_chunks.page_id), 'legacy'))
+  `;
 
   const useKeyword = mode === 'keyword' || mode === 'hybrid';
   const useVector = mode === 'vector' || mode === 'hybrid';
@@ -137,6 +143,7 @@ export async function hybridSearch(params: {
         AND space_id = ANY(ARRAY[${sql.join(readable.map((id) => sql`${id}::uuid`), sql`, `)}])
         AND to_tsvector('simple', fts_tokens) @@ plainto_tsquery('simple', ${ftsQuery})
         AND (page_id IS NULL OR page_id NOT IN (SELECT id FROM pages WHERE status = 'deleted' OR deleted_at IS NOT NULL))
+        ${currentGenerationFilter}
         ${pageFilter}
       ORDER BY score DESC
       LIMIT ${params.limit * 3}
@@ -164,6 +171,7 @@ export async function hybridSearch(params: {
               AND space_id = ANY(ARRAY[${sql.join(readable.map((id) => sql`${id}::uuid`), sql`, `)}])
               AND embedding IS NOT NULL
               AND (page_id IS NULL OR page_id NOT IN (SELECT id FROM pages WHERE status = 'deleted' OR deleted_at IS NOT NULL))
+              ${currentGenerationFilter}
               ${pageFilter}
             ORDER BY embedding <=> ${vectorLiteral}::vector
             LIMIT ${params.limit * 3}

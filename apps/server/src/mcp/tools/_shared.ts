@@ -35,11 +35,14 @@ export async function rows<T = Record<string, unknown>>(q: SQL): Promise<T[]> {
 
 export function user(c: McpContext): SessionUser { return c.get('user'); }
 
-/** Enforce the token's workspace binding plus the normal membership check. */
+/**
+ * Enforce the token's workspace binding AND the current membership check.
+ * A valid binding never replaces the live workspace/space membership check.
+ */
 export async function assertWorkspace(c: McpContext, workspaceId: string) {
   const bound = c.get('agentWorkspaceId');
   if (bound && bound !== workspaceId) throw new Error('Token is not allowed to access this workspace');
-  if (!bound && !(await canViewWorkspace(user(c).id, workspaceId))) {
+  if (!(await canViewWorkspace(user(c).id, workspaceId))) {
     throw new Error('Forbidden: no access to this workspace');
   }
 }
@@ -110,10 +113,13 @@ export async function taskWorkspace(c: McpContext, explicit?: string): Promise<s
   const bound = c.get('agentWorkspaceId');
   if (bound) {
     if (explicit && explicit !== bound) throw new Error('Token is not allowed to access this workspace');
+    await assertWorkspace(c, bound);
     return bound;
   }
   if (explicit) { await assertWorkspace(c, explicit); return explicit; }
-  return getPrimaryWorkspaceId(user(c).id);
+  const primary = await getPrimaryWorkspaceId(user(c).id);
+  await assertWorkspace(c, primary);
+  return primary;
 }
 
 const TASK_PAGE_RELATIONS = ['source', 'reference', 'output'] as const;
