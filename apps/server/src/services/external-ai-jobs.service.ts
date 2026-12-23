@@ -131,9 +131,10 @@ export class ExternalJobError extends Error {
 }
 
 /**
- * External AI execution is paused until the lease / stale-submit protocol is
- * verified. Every intake point (REST, MCP and internal handlers) uses this
- * gate; reading historical results remains allowed with normal authorization.
+ * External AI execution is enabled by default and can be paused by setting
+ * AI_EXTERNAL_JOBS_ENABLED=false. Every intake point (REST, MCP and internal
+ * handlers) uses this gate; reading historical results remains allowed with
+ * normal authorization.
  */
 let externalAiOverride: boolean | undefined;
 /** Test-only override for the protocol tests; production never calls this. */
@@ -553,7 +554,7 @@ async function applyExternalWikiResult(job: JobRow, result: WikiResult) {
       INSERT INTO llm_suggestions (workspace_id, space_id, page_id, type, risk, status, payload, evidence)
       SELECT ${page.workspace_id}::uuid, ${page.space_id}::uuid, ${job.entity_id}::uuid,
              'topic_candidate', 'medium', 'pending',
-             ${JSON.stringify({ candidateId, title, source: 'external-agent' })}::jsonb,
+             ${JSON.stringify({ candidateId, candidateTitle: title, candidateSummary: topic.summary ?? '', source: 'external-agent' })}::jsonb,
              ${JSON.stringify({ claims: result.claims.slice(0, 5), confidence: topic.confidence ?? null })}::jsonb
       WHERE NOT EXISTS (
         SELECT 1 FROM llm_suggestions
@@ -624,6 +625,6 @@ export async function getExternalMode() {
     mode: await getAiExecutionMode(),
     enabled: isExternalAiEnabled(),
     paused: !isExternalAiEnabled(),
-    reason: isExternalAiEnabled() ? null : '租约与旧版本提交协议未验收，外部 AI 执行已暂停'
+    reason: isExternalAiEnabled() ? null : '外部 AI 作业已通过配置暂停（AI_EXTERNAL_JOBS_ENABLED=false）'
   };
 }

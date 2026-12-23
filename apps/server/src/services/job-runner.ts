@@ -281,8 +281,8 @@ async function processPageLlm(job: any) {
   // Phase 2 (D3) heuristic profile. In external mode the desktop Agent owns
   // summary/topics — writing a deterministic text slice here would show up as
   // a fake ("mock") summary and could later overwrite the real Agent result.
-  // While external execution is paused the internal handler must not enqueue
-  // or apply external results, even if the preference still says "external".
+  // When external execution is disabled via config the internal handler must
+  // not enqueue or apply external results, even if the preference says "external".
   const mode = (await getAiExecutionMode()) === 'external' && isExternalAiEnabled()
     ? 'external' : 'internal';
   if (mode !== 'external') {

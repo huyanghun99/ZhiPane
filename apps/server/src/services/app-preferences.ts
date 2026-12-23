@@ -43,7 +43,7 @@ const KEY = 'agent_preferences';
 
 function defaults(): StoredPreferences {
   return {
-    aiExecutionMode: 'internal',
+    aiExecutionMode: 'external',
     completion: {
       baseUrl: env.OPENAI_API_URL,
       apiKeyEncrypted: null,
@@ -71,7 +71,7 @@ async function read(): Promise<StoredPreferences> {
     const d = defaults();
     if (!v || typeof v !== 'object') return d;
     return {
-      aiExecutionMode: v.aiExecutionMode === 'external' ? 'external' : 'internal',
+      aiExecutionMode: v.aiExecutionMode === 'internal' ? 'internal' : d.aiExecutionMode,
       // Backwards compatible with rows written before completion existed.
       completion: { ...d.completion, ...(v.completion ?? {}) },
       embedding: { ...d.embedding, ...(v.embedding ?? {}) },

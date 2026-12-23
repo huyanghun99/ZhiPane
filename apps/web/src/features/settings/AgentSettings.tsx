@@ -49,7 +49,7 @@ export function AgentSettings() {
   const workspacesQ = useQuery<{ workspaces: Workspace[] }>({ queryKey: ['workspaces'], queryFn: () => api('/api/workspaces') });
 
   const p = prefsQ.data;
-  const [mode, setMode] = useState<'internal' | 'external'>('internal');
+  const [mode, setMode] = useState<'internal' | 'external'>('external');
   // Chat / completion endpoint
   const [chatBaseUrl, setChatBaseUrl] = useState('');
   const [chatModel, setChatModel] = useState('');

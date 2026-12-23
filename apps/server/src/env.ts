@@ -41,8 +41,8 @@ const envSchema = z.object({
   REVISION_INTERVAL_MS: z.coerce.number().int().min(0).default(5 * 60_000),
   // Agent / MCP (cloud deployment): scoped Bearer tokens + external AI jobs.
   AGENT_MCP_ENABLED: envBoolean(true),
-  /** External AI jobs are paused by default until lease/version protocol is verified. */
-  AI_EXTERNAL_JOBS_ENABLED: envBoolean(false),
+  /** External AI jobs are enabled by default; set false to pause claim/submit/requeue. */
+  AI_EXTERNAL_JOBS_ENABLED: envBoolean(true),
   AGENT_TOKEN_MAX_TTL_DAYS: z.coerce.number().int().positive().default(90),
   CALDAV_ENABLED: envBoolean(true),
   // Independent AI text-transform limits. Model budgets are token based;

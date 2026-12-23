@@ -10,8 +10,8 @@ import { cleanDb, db, makeSpace, makeUser, makeWorkspace, sessionCookie, sql } f
 
 /** Acceptance tests for T3-1: atomic claim + lease timeout recovery. */
 describe('external AI job lease', () => {
-  // These tests exercise the lease protocol itself; the default paused gate is
-  // verified separately. Enable it explicitly for this observable test double.
+  // These tests exercise the lease protocol itself. Pin the gate explicitly so
+  // they do not depend on the default configuration.
   beforeAll(() => setExternalAiEnabledForTests(true));
   afterAll(() => setExternalAiEnabledForTests(undefined));
   let app: ReturnType<typeof createApp>;

@@ -39,7 +39,7 @@ author: ZhiPane
 - 写：`tasks_create`、`tasks_update`（移动/改期也用它）、`tasks_manage`（`action='complete'|'delete'|'link_page'|'unlink_page'`）、`tasks_submit_output`（与 REST 共用 service，支持 priority / isAllDay / recurrence* / tags / dependencies；状态枚举见 `references/tools.md`）
 
 ### 外部 AI 作业 · 4 个（ai:claim / ai:submit）
-- 仅当全局设置把「AI 整理执行方式」设为 **WorkBuddy / 桌面智能体** 时才会产生作业。
+- 默认即为「WorkBuddy / 桌面智能体」（`external`）模式，服务端会把 LLM 整理排成外部作业；可在全局设置切回「系统接口」（`internal`）。
 - `ai_jobs_inspect`（`view='mode'|'list'|'payload'|'result'`）→ `ai_claim_job` → `ai_submit_job`（`outcome='succeeded'|'failed'`）→ `ai_reindex`。REST 有等价端点，两者共用同一 service。详见 `references/ai-pipeline.md`。
 
 ### Wiki 外脑 · 5 个（kb:read / kb:write / ai:submit）
