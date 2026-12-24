@@ -66,6 +66,9 @@ var (
 	procShowWindow          = user32.NewProc("ShowWindow")
 	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
 	procGetConsoleWindow    = kernel32.NewProc("GetConsoleWindow")
+	procCreateEventW        = kernel32.NewProc("CreateEventW")
+	procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
+	procPostMessageW        = user32.NewProc("PostMessageW")
 )
 
 type wndClassExW struct {
@@ -625,6 +628,23 @@ func setupTray() uintptr {
 	return hwnd
 }
 
+// watchQuitEvent creates a named event that the installer/uninstaller can set
+// to request a graceful shutdown (stop server + postgres cleanly) before
+// overwriting program files.
+func watchQuitEvent() {
+	name, _ := syscall.UTF16PtrFromString("Local\\ZhiPaneLauncherQuit")
+	h, _, _ := procCreateEventW.Call(0, 0, 0, uintptr(unsafe.Pointer(name))) // auto-reset, initially non-signaled
+	if h == 0 {
+		logf("CreateEventW failed for quit event")
+		return
+	}
+	go func() {
+		procWaitForSingleObject.Call(h, 0xFFFFFFFF) // INFINITE
+		logf("quit event signaled; shutting down")
+		procPostMessageW.Call(trayHwnd, wmDestroy, 0, 0)
+	}()
+}
+
 func messageLoop() {
 	var msg [8]uintptr // Win32 MSG (64-bit: 8 * 8 bytes)
 	for {
@@ -718,6 +738,7 @@ func main() {
 	writeReadyMarker()
 
 	trayHwnd = setupTray()
+	watchQuitEvent()
 	defer shutdown()
 	messageLoop()
 }

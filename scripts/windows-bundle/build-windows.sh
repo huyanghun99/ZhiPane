@@ -77,6 +77,7 @@ echo "[build] compiling launcher..."
 
 echo "[build] creating installer..."
 cp "$ROOT/scripts/windows-bundle/installer.nsi" "$WORK/"
+cp "$ROOT/scripts/windows-bundle/stop-app.ps1" "$WORK/"
 cp "$WORK/app/ZhiPane.ico" "$WORK/ZhiPane.ico"
 (cd "$WORK" && makensis -V2 installer.nsi)
 mkdir -p "$ROOT/dist"

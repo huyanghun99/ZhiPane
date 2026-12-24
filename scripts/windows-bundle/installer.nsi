@@ -18,6 +18,14 @@ InstallDir "$LOCALAPPDATA\Programs\${APP_SHORT}"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
 
+Function .onInit
+  InitPluginsDir
+FunctionEnd
+
+Function un.onInit
+  InitPluginsDir
+FunctionEnd
+
 !define MUI_ICON "ZhiPane.ico"
 !define MUI_UNICON "ZhiPane.ico"
 !define MUI_ABORTWARNING
@@ -50,6 +58,15 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 Section "安装" SecInstall
+  ; Stop any running instance belonging to this install directory BEFORE
+  ; overwriting files, otherwise Windows locks ZhiPane.exe / runtime DLLs.
+  ; stop-app.ps1 only targets processes whose executable path is under $INSTDIR.
+  SetOutPath "$PLUGINSDIR"
+  File "stop-app.ps1"
+  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\stop-app.ps1" "$INSTDIR"'
+  Pop $0
+  Pop $1
+
   SetOutPath "$INSTDIR"
   File /r "app\*"
 
@@ -93,8 +110,15 @@ Section "安装" SecInstall
       DetailPrint "服务已就绪，浏览器已打开。"
 SectionEnd
 
-Section "卸载" SecUninstall
-  ExecWait 'taskkill /F /IM ${APP_EXE}' $0
+; NSIS requires the "un." prefix so this section is compiled into Uninstall.exe
+; only — without it, the installer itself runs these Delete commands at the end.
+Section "un.卸载" un.SecUninstall
+  ; Gracefully stop only our own processes (by executable path under $INSTDIR).
+  SetOutPath "$PLUGINSDIR"
+  File "stop-app.ps1"
+  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\stop-app.ps1" "$INSTDIR"'
+  Pop $0
+  Pop $1
 
   Delete "$SMPROGRAMS\${APP_SHORT}\${APP_SHORT}.lnk"
   Delete "$SMPROGRAMS\${APP_SHORT}\卸载 ${APP_SHORT}.lnk"

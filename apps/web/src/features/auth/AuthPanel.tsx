@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Loader2, Sparkles } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { post } from '../../api';
+import { ZhiPaneLogo } from '../shell/TopBar';
 import type { User } from '../../types';
 
 export function AuthPanel() {
@@ -18,7 +19,7 @@ export function AuthPanel() {
     <div className="auth-screen">
       <div className="auth-card">
         <div className="brand">
-          <div className="brand-mark"><Sparkles size={22} /></div>
+          <ZhiPaneLogo size={46} />
           <div>
             <h1>ZhiPane 知行台</h1>
             <p>个人与小团队的 LLM-first 知识创作系统</p>
