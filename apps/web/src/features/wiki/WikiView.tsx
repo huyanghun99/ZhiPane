@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAdaptivePolling } from '../../hooks/useAdaptivePolling';
@@ -309,6 +309,14 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
 
   /* ----------------------------------------------------- Topics ---------- */
   const [activeTopic, setActiveTopic] = useState<WikiTopic | null>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
+
+  // The .topic-detail scroll container is reused across topics, so its
+  // scrollTop carries over when switching topics (and gets clamped to the
+  // bottom for a shorter topic). Reset only when the selected topic id changes.
+  useLayoutEffect(() => {
+    if (detailRef.current) detailRef.current.scrollTop = 0;
+  }, [activeTopic?.id]);
 
   // Deep link from the note right panel: ?topicId=<id> selects that topic and
   // forces the topics tab (see `tab` above).
@@ -636,7 +644,7 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
               </>
             )}
           </div>
-          <div className="topic-detail">
+          <div className="topic-detail" ref={detailRef}>
             {!activeTopic && <EmptyState icon={<Network size={36} />} title="选择左侧主题查看详情" />}
             {activeTopic && (
               <>

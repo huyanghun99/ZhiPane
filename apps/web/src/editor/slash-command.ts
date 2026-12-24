@@ -25,6 +25,25 @@ export interface SlashItem {
   command: (props: { editor: Editor; range: Range }) => void;
 }
 
+/** Stable identity for favourites, independent of array order. */
+export function slashItemId(item: SlashItem): string {
+  return `${item.group}:${item.title}`;
+}
+
+const FAVORITES_KEY = 'zhipane:slash-favorites';
+
+export function loadSlashFavorites(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch { return []; }
+}
+
+export function saveSlashFavorites(ids: string[]): void {
+  try { localStorage.setItem(FAVORITES_KEY, JSON.stringify(ids)); } catch { /* storage unavailable */ }
+}
+
 const pickFile = (editor: Editor, kind: MediaKind) =>
   (editor.storage.slashCommand?.onPickFile as ((k: MediaKind) => void) | undefined)?.(kind);
 const aiAction = (editor: Editor, range: Range, kind: AiActionKind) =>
@@ -174,6 +193,9 @@ const ITEMS: SlashItem[] = [
     command: ({ editor, range }) => aiAction(editor, range, 'summarize')
   }
 ];
+
+/** Shared command catalog so the toolbar "更多" menu stays in sync with `/`. */
+export const SLASH_ITEMS = ITEMS;
 
 /** Fuzzy subsequence match with a light score (contiguous / prefix bonuses). */
 function fuzzyScore(query: string, target: string): number {

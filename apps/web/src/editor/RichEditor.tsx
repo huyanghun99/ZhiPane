@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { EditorContent, useEditor, type Editor, ReactNodeViewRenderer } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { CodeBlock } from './CodeBlock';
@@ -49,6 +50,8 @@ import { UploadOverlay } from './UploadOverlay';
 import { classifyUrl, isSingleUrl, normalizeHref } from './url';
 import { useToast } from '../components/Toast';
 import { useDialog } from '../components/Dialog';
+import { createTaskFromPage } from '../features/tasks/api';
+import { urls } from '../nav';
 import type { PageDetail } from '../types';
 
 type RichEditorProps = {
@@ -89,6 +92,7 @@ export function RichEditor({ content, savedContent, editable = true, workspaceId
   const toast = useToast();
   const dialog = useDialog();
   const navigate = useNavigate();
+  const qc = useQueryClient();
 
   // Distinguishes edits we emitted (local) from external `content` changes so
   // the sync effect never clobbers in-progress typing (replaces the old
@@ -108,6 +112,30 @@ export function RichEditor({ content, savedContent, editable = true, workspaceId
   taskContextRef.current = { workspaceId, spaceId, pageId };
   const pageStateRef = useRef({ contentVersion, dirty, title });
   pageStateRef.current = { contentVersion, dirty, title };
+
+  // Create a task from the selected text, mirroring the note right panel's
+  // "添加任务" (same createTaskFromPage endpoint and page link), plus a toast
+  // action that jumps straight to the new task in the task workbench.
+  const createTaskMut = useMutation({
+    mutationFn: (title: string) => createTaskFromPage(
+      taskContextRef.current.workspaceId!, taskContextRef.current.pageId!, { title }
+    ),
+    onSuccess: ({ task }) => {
+      const wsId = taskContextRef.current.workspaceId;
+      const pId = taskContextRef.current.pageId;
+      void Promise.all([
+        qc.invalidateQueries({ queryKey: ['page-tasks', wsId, pId] }),
+        qc.invalidateQueries({ queryKey: ['tasks-all', wsId] }),
+        qc.invalidateQueries({ queryKey: ['task-calendar', wsId] }),
+        qc.invalidateQueries({ queryKey: ['task-review-stats', wsId] })
+      ]);
+      toast.success('已添加为任务', {
+        action: { label: '查看任务', onClick: () => navigate(`${urls.tasks()}?taskId=${task.id}`) },
+        duration: 8000
+      });
+    },
+    onError: (e: Error) => toast.error(`创建任务失败：${e.message}`)
+  });
 
   // Open the streaming AI popover for a selection or block. A result can only
   // be applied while the editor document and page identity are unchanged.
@@ -414,6 +442,7 @@ export function RichEditor({ content, savedContent, editable = true, workspaceId
           const { from, to } = editor.state.selection;
           openAi(kind, selectionSource(editor, text, from, to), anchor, { from, to });
         } : undefined}
+        onAddTask={workspaceId && pageId ? (text) => createTaskMut.mutate(text) : undefined}
       />
       <BlockHandle editor={editor} />
       <TableHandles editor={editor} />

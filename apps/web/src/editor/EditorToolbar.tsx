@@ -13,11 +13,19 @@ import {
   Bold, Italic, Underline as UnderlineIcon, Strikethrough, Code,
   Heading1, Heading2, Heading3, List, ListOrdered, ListChecks,
   Quote, Code2, Minus, Image as ImageIcon, Table as TableIcon,
-  Palette, Highlighter, Link2, Undo2, Redo2
+  Palette, Highlighter, Link2, Undo2, Redo2, MoreHorizontal
 } from 'lucide-react';
-import { useState, useRef, useEffect } from 'react';
+import { Fragment, useState, useRef, useEffect } from 'react';
 import { useDialog } from '../components/Dialog';
 import { normalizeHref } from './url';
+import { GROUP_LABELS, SLASH_ITEMS } from './slash-command';
+
+// Slash commands already represented by a dedicated toolbar button.
+const COVERED_TITLES = new Set([
+  '标题 1', '标题 2', '标题 3', '待办列表',
+  '无序列表', '有序列表', '引用', '代码块', '分割线', '图片', '表格'
+]);
+const MORE_ITEMS = SLASH_ITEMS.filter((item) => !COVERED_TITLES.has(item.title));
 
 const TEXT_COLORS = [
   { label: '默认', value: '' },
@@ -41,8 +49,10 @@ const HIGHLIGHT_COLORS = [
 export function EditorToolbar({ editor }: { editor: Editor }) {
   const [showColors, setShowColors] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
+  const [showMore, setShowMore] = useState(false);
   const colorRef = useRef<HTMLDivElement>(null);
   const hlRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
   const { prompt, alert } = useDialog();
 
   // Narrow subscription: only re-renders this toolbar (not the editor tree)
@@ -70,14 +80,34 @@ export function EditorToolbar({ editor }: { editor: Editor }) {
   });
   const s = state ?? {};
 
+  // Dismiss open dropdowns on an outside click or Escape. Listen in the
+  // capture phase: editor NodeViews (code/HTML/image/table blocks) call
+  // stopPropagation on mousedown, which would swallow a bubbling listener on
+  // window and leave the menu stuck open. Capturing never blocks the click
+  // itself, so clicking the note body still places the cursor normally.
+  const anyOpen = showColors || showHighlights || showMore;
   useEffect(() => {
+    if (!anyOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (colorRef.current && !colorRef.current.contains(e.target as Node)) setShowColors(false);
-      if (hlRef.current && !hlRef.current.contains(e.target as Node)) setShowHighlights(false);
+      const t = e.target as Node;
+      if (colorRef.current && !colorRef.current.contains(t)) setShowColors(false);
+      if (hlRef.current && !hlRef.current.contains(t)) setShowHighlights(false);
+      if (moreRef.current && !moreRef.current.contains(t)) setShowMore(false);
     };
-    window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
-  }, []);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowColors(false);
+        setShowHighlights(false);
+        setShowMore(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [anyOpen]);
 
   if (!editor) return null;
 
@@ -145,7 +175,7 @@ export function EditorToolbar({ editor }: { editor: Editor }) {
 
       {/* Text color dropdown */}
       <div className="tb-color-wrap" ref={colorRef}>
-        {btn(<Palette size={15} />, () => { setShowColors((v) => !v); setShowHighlights(false); }, false, '文字颜色')}
+        {btn(<Palette size={15} />, () => { setShowColors((v) => !v); setShowHighlights(false); setShowMore(false); }, false, '文字颜色')}
         {showColors && (
           <div className="tb-dropdown">
             {TEXT_COLORS.map((c) => (
@@ -164,7 +194,7 @@ export function EditorToolbar({ editor }: { editor: Editor }) {
 
       {/* Highlight dropdown */}
       <div className="tb-color-wrap" ref={hlRef}>
-        {btn(<Highlighter size={15} />, () => { setShowHighlights((v) => !v); setShowColors(false); }, s.highlight, '高亮')}
+        {btn(<Highlighter size={15} />, () => { setShowHighlights((v) => !v); setShowColors(false); setShowMore(false); }, s.highlight, '高亮')}
         {showHighlights && (
           <div className="tb-dropdown">
             {HIGHLIGHT_COLORS.map((c) => (
@@ -210,6 +240,39 @@ export function EditorToolbar({ editor }: { editor: Editor }) {
       <div className="tb-group">
         {btn(<ImageIcon size={15} />, insertImage, false, '插入图片')}
         {btn(<TableIcon size={15} />, insertTable, s.table, '插入表格')}
+      </div>
+
+      <div className="tb-color-wrap" ref={moreRef}>
+        {btn(<MoreHorizontal size={15} />, () => { setShowMore((v) => !v); setShowColors(false); setShowHighlights(false); }, showMore, '更多插入')}
+        {showMore && (
+          <div className="tb-menu tb-more-menu">
+            {MORE_ITEMS.map((item, i) => {
+              const showGroup = i === 0 || MORE_ITEMS[i - 1]?.group !== item.group;
+              return (
+                <Fragment key={`${item.group}:${item.title}`}>
+                  {showGroup && <div className="tb-more-group">{GROUP_LABELS[item.group]}</div>}
+                  <button
+                    type="button"
+                    className="tb-menu-item tb-more-item"
+                    title={item.description}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setShowMore(false);
+                      const { from } = editor.state.selection;
+                      // Use an empty range at the cursor: slash commands call
+                      // deleteRange(range) to remove "/token", but a toolbar
+                      // click must not delete the user's selection.
+                      item.command({ editor, range: { from, to: from } });
+                    }}
+                  >
+                    <span className="tb-more-icon">{item.icon}</span>
+                    <span>{item.title}</span>
+                  </button>
+                </Fragment>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

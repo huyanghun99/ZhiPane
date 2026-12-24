@@ -18,6 +18,10 @@
 .tb-menu-item:hover:not(:disabled) { background: var(--surface-2); }
 .tb-menu-item.danger { color: var(--danger); }
 .tb-menu-item:disabled { opacity: .4; }
+.tb-more-menu { left: auto; right: 0; transform-origin: top right; min-width: 220px; max-height: min(420px, 70vh); overflow-y: auto; }
+.tb-more-group { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--muted); padding: 6px 8px 2px; text-transform: uppercase; }
+.tb-more-item { display: flex; align-items: center; gap: 8px; width: 100%; }
+.tb-more-icon { width: 20px; text-align: center; flex: none; }
 .tb-color-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; padding: 4px; }
 .tb-swatch { width: 24px; height: 24px; border-radius: 7px; border: 1px solid rgba(0,0,0,.1); padding: 0; }
 .tb-swatch:hover { transform: scale(1.08); }
@@ -180,7 +184,9 @@
 
 /* ------- Bubble menu AI actions (Phase 3) ------- */
 .bub-ai { gap: 2px; }
-.bub-ai-menu { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); display: grid; gap: 2px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 6px; box-shadow: var(--shadow-pop); min-width: 150px; z-index: 2; animation: popIn var(--duration-fast) var(--ease-out); transform-origin: top center; }
+.bub-ai-menu, .bub-turn-menu { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); display: grid; gap: 2px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 6px; box-shadow: var(--shadow-pop); min-width: 150px; z-index: 2; animation: popIn var(--duration-fast) var(--ease-out); transform-origin: top center; }
+.bub-dropdown { max-height: calc(100vh - 16px); overflow-y: auto; }
+.bubble-menu.drop-up > .bub-dropdown { top: auto; bottom: calc(100% + 8px); transform-origin: bottom center; }
 .bub-ai-item { display: flex; align-items: center; gap: 8px; border: 0; background: transparent; color: var(--text); padding: 7px 10px; border-radius: 8px; font-size: 13px; text-align: left; width: 100%; cursor: pointer; }
 .bub-ai-item:hover { background: var(--surface-2); }
 .bub-ai-icon { width: 18px; text-align: center; }
@@ -383,9 +389,12 @@ button.primary.sm { padding: 6px 9px; font-size: 12px; }
 .slash-item { display: flex; align-items: center; gap: 10px; width: 100%; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; text-align: left; color: var(--text); cursor: pointer; }
 .slash-item:hover, .slash-item.active { background: var(--surface-3); }
 .slash-icon { width: 30px; height: 30px; display: grid; place-items: center; background: var(--surface-2); border-radius: 8px; font-size: 15px; flex-shrink: 0; }
-.slash-text { display: flex; flex-direction: column; }
+.slash-text { display: flex; flex-direction: column; min-width: 0; }
 .slash-text b { font-size: 13px; }
 .slash-text small { font-size: 11px; color: var(--muted); }
+.slash-fav { margin-left: auto; flex: none; border: 0; background: transparent; color: var(--muted); font-size: 15px; line-height: 1; padding: 4px 6px; border-radius: 6px; cursor: pointer; opacity: .55; }
+.slash-fav:hover { opacity: 1; background: var(--surface-2); color: var(--primary); }
+.slash-fav.is-on { opacity: 1; color: #d97706; }
 .slash-empty { padding: 12px; color: var(--muted); font-size: 13px; text-align: center; }
 
 /* ------- ProseMirror-rendered HTML (read-only) ------- */

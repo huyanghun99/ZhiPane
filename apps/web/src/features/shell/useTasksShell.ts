@@ -28,6 +28,11 @@ export function useTaskQueryInvalidation(workspaceId?: string | null) {
     if (!workspaceId) return;
     qc.invalidateQueries({ queryKey: taskQueryKeys.all(workspaceId) });
     qc.invalidateQueries({ queryKey: taskQueryKeys.projects(workspaceId) });
+    // Calendar and review stats are separate server queries in TasksView;
+    // without invalidating them a drag/resize only shows the new position
+    // after a manual reload.
+    qc.invalidateQueries({ queryKey: ['task-calendar', workspaceId] });
+    qc.invalidateQueries({ queryKey: ['task-review-stats', workspaceId] });
   }, [qc, workspaceId]);
 }
 

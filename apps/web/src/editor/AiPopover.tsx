@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Copy, CornerDownLeft, Loader2, RotateCw, Sparkles, X } from 'lucide-react';
 import type { AiTransformErrorCode, AiTransformSource, AiTransformEvent, AiTransformStats } from '@zhipane/shared';
 import { ApiError, aiErrorCodeFrom, createAiSnapshot, streamAiTransform } from '../api';
@@ -56,6 +56,8 @@ export function AiPopover({
   const [mock, setMock] = useState(false);
   const [stats, setStats] = useState<AiTransformStats | null>(null);
   const [copied, setCopied] = useState(false);
+  const popRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ top: 0, left: 0 });
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
   const finalTextRef = useRef('');
@@ -215,11 +217,28 @@ export function AiPopover({
     try { await navigator.clipboard.writeText(finalResult); setCopied(true); setTimeout(() => setCopied(false), 1200); } catch { /* ignore */ }
   };
 
-  const top = Math.min(request.anchor.top + 8, window.innerHeight - 60);
-  const left = Math.min(Math.max(12, request.anchor.left - 180), window.innerWidth - 372);
+  // Keep the whole popover (including its action buttons) inside the viewport,
+  // even when the selection is near the bottom and streaming output grows the
+  // body. Use untransformed sizes so the popIn scale animation cannot skew it.
+  useLayoutEffect(() => {
+    const el = popRef.current;
+    if (!el) return;
+    const place = () => {
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      const pad = 8;
+      const top = Math.min(Math.max(pad, request.anchor.top + 8), Math.max(pad, window.innerHeight - h - pad));
+      const left = Math.min(Math.max(pad, request.anchor.left - w / 2), Math.max(pad, window.innerWidth - w - pad));
+      setPos((prev) => (prev.top === top && prev.left === left ? prev : { top, left }));
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [request.anchor.top, request.anchor.left]);
 
   return (
-    <div className="ai-pop" style={{ top, left }} onMouseDown={(e) => e.stopPropagation()}>
+    <div ref={popRef} className="ai-pop" style={{ top: pos.top, left: pos.left }} onMouseDown={(e) => e.stopPropagation()}>
       <div className="ai-pop-head">
         <span className="ai-pop-title"><Sparkles size={14} /> AI {def.label}</span>
         <button className="ai-pop-x" title="关闭" onClick={onClose}><X size={14} /></button>

@@ -23,7 +23,14 @@ function scrollToHeading(outline: OutlineItem[], index: number) {
   const id = outline[index]?.id;
   const el = (id ? document.getElementById(id) : null)
     ?? (document.querySelectorAll('.editor-content h1, .editor-content h2, .editor-content h3, .editor-content h4, .editor-content h5, .editor-content h6')[index] as HTMLElement | undefined);
-  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (!el) return;
+  // The sticky editor toolbar sits at the top of the scroll container, so
+  // block:'start' would align the heading underneath it and hide the title.
+  // Reserve the toolbar's actual height (it can wrap on narrow screens) plus
+  // a small gap so the clicked heading stays visible.
+  const toolbar = document.querySelector('.editor-toolbar') as HTMLElement | null;
+  el.style.scrollMarginTop = `${(toolbar?.offsetHeight ?? 0) + 12}px`;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 // Phase C2.5 (U12): give each rendered heading a stable id so outline clicks

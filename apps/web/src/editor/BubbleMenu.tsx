@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { type Editor } from '@tiptap/react';
 import {
   Bold, Italic, Underline as UnderlineIcon, Strikethrough, Code, Highlighter,
-  Link as LinkIcon, Check, Sparkles, ChevronDown, Type, ExternalLink
+  Link as LinkIcon, Check, Sparkles, ChevronDown, Type, ExternalLink, ListTodo
 } from 'lucide-react';
 import { AI_ACTIONS, BUBBLE_AI_ACTIONS, type AiActionKind } from './ai-actions';
 import { normalizeHref } from './url';
@@ -17,6 +17,8 @@ const NON_TEXT = new Set([
 ]);
 
 const SHOW_DELAY = 200;
+const PAD = 8;
+const GAP = 8;
 
 /**
  * Bubble Menu (Phase 3 — task 4).
@@ -29,15 +31,19 @@ const SHOW_DELAY = 200;
  */
 export function BubbleMenu({
   editor,
-  onAi
+  onAi,
+  onAddTask
 }: {
   editor: Editor;
   onAi?: (kind: AiActionKind, text: string, anchor: { top: number; left: number }) => void;
+  onAddTask?: (text: string) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const dropRef = useRef<HTMLDivElement>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [show, setShow] = useState(false);
   const [pos, setPos] = useState({ top: 0, left: 0 });
+  const [dropUp, setDropUp] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState('');
@@ -113,20 +119,36 @@ export function BubbleMenu({
     return () => dom.removeEventListener('zhipane:edit-link', handler);
   }, [editor, openLink]);
 
-  // Viewport collision detection: once the menu is shown, keep it fully inside
-  // the viewport so it never overflows off-screen on selections near edges.
-  useEffect(() => {
+  // Viewport collision handling. The toolbar is placed via
+  // `transform: translate(-50%, calc(-100% - 8px))`, so `pos` is an anchor at
+  // the bottom of the toolbar (not its top-left). Derive the toolbar rect from
+  // `pos` and its untransformed size so the popIn scale animation cannot skew
+  // the measurement. Then flip the opened dropdown above the toolbar when
+  // there is not enough room below it (e.g. selection at the end of a note).
+  useLayoutEffect(() => {
     if (!show || !ref.current) return;
-    const el = ref.current;
-    const rect = el.getBoundingClientRect();
-    const pad = 8;
-    let { top, left } = pos;
-    if (rect.right > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - rect.width - pad);
-    if (rect.left < pad) left = pad;
-    if (rect.bottom > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - rect.height - pad);
-    if (rect.top < pad) top = pad;
-    if (left !== pos.left || top !== pos.top) setPos({ left, top });
-  }, [show, pos]);
+    const w = ref.current.offsetWidth;
+    const h = ref.current.offsetHeight;
+    const barTop = pos.top - h - GAP;
+    const barBottom = pos.top - GAP;
+    const barLeft = pos.left - w / 2;
+    const barRight = pos.left + w / 2;
+    let dTop = 0;
+    let dLeft = 0;
+    if (barBottom > window.innerHeight - PAD) dTop = window.innerHeight - PAD - barBottom;
+    if (barTop + dTop < PAD) dTop = Math.max(dTop, PAD - barTop);
+    if (barRight > window.innerWidth - PAD) dLeft = window.innerWidth - PAD - barRight;
+    if (barLeft + dLeft < PAD) dLeft = Math.max(dLeft, PAD - barLeft);
+    if (dTop || dLeft) {
+      setPos((p) => ({ top: p.top + dTop, left: p.left + dLeft }));
+      return;
+    }
+    const spaceBelow = window.innerHeight - barBottom - GAP - PAD;
+    const spaceAbove = barTop - GAP - PAD;
+    const drop = dropRef.current;
+    const next = !!drop && drop.offsetHeight > spaceBelow && spaceAbove > spaceBelow;
+    if (next !== dropUp) setDropUp(next);
+  }, [show, pos, aiOpen, turnOpen, linkOpen, dropUp]);
 
   if (!show) return null;
 
@@ -165,6 +187,13 @@ export function BubbleMenu({
     if (text && onAi) onAi(kind, text, pos);
   };
 
+  const addTask = () => {
+    const { from, to } = editor.state.selection;
+    const text = editor.state.doc.textBetween(from, to, '\n', ' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+    setShow(false);
+    if (text && onAddTask) onAddTask(text);
+  };
+
   // "Turn into": convert the block that contains the current selection into
   // another type (heading / paragraph / list / quote / code).
   const turnInto = (kind: 'h1' | 'h2' | 'h3' | 'p' | 'ul' | 'ol' | 'quote' | 'code') => {
@@ -185,10 +214,10 @@ export function BubbleMenu({
   };
 
   return (
-    <div ref={ref} className="bubble-menu" style={{ display: 'flex', top: pos.top, left: pos.left }}>
+    <div ref={ref} className={`bubble-menu${dropUp ? ' drop-up' : ''}`} style={{ display: 'flex', top: pos.top, left: pos.left }}>
       <button type="button" className={`bub-btn${turnOpen ? ' active' : ''}`} title="转换为" onMouseDown={stop} onClick={() => { setTurnOpen((o) => !o); setAiOpen(false); setLinkOpen(false); }}><Type size={15} /></button>
       {turnOpen && (
-        <div className="bub-turn-menu" onMouseDown={(e) => e.preventDefault()}>
+        <div ref={dropRef} className="bub-turn-menu bub-dropdown" onMouseDown={(e) => e.preventDefault()}>
           {([['h1', '标题 1'], ['h2', '标题 2'], ['h3', '标题 3'], ['p', '正文'], ['ul', '无序列表'], ['ol', '有序列表'], ['quote', '引用'], ['code', '代码块']] as const).map(([k, label]) => (
             <button key={k} type="button" className="bub-ai-item" onClick={() => turnInto(k)}>{label}</button>
           ))}
@@ -207,6 +236,12 @@ export function BubbleMenu({
       ))}
       <span className="bub-sep" />
       <button type="button" className={`bub-btn${active.link ? ' active' : ''}`} title="编辑链接" onMouseDown={stop} onClick={() => { setLinkUrl(editor.getAttributes('link').href ?? ''); setLinkError(''); setLinkOpen((o) => !o); setAiOpen(false); }}><LinkIcon size={15} /></button>
+      {onAddTask && (
+        <>
+          <span className="bub-sep" />
+          <button type="button" className="bub-btn" title="添加为任务" onMouseDown={stop} onClick={addTask}><ListTodo size={15} /></button>
+        </>
+      )}
       {onAi && (
         <button type="button" className={`bub-btn bub-ai${aiOpen ? ' active' : ''}`} title="AI 操作" onMouseDown={stop} onClick={() => { setAiOpen((o) => !o); setLinkOpen(false); }}>
           <Sparkles size={15} /> <ChevronDown size={11} />
@@ -214,7 +249,7 @@ export function BubbleMenu({
       )}
 
       {aiOpen && onAi && (
-        <div className="bub-ai-menu" onMouseDown={(e) => e.preventDefault()}>
+        <div ref={dropRef} className="bub-ai-menu bub-dropdown" onMouseDown={(e) => e.preventDefault()}>
           {BUBBLE_AI_ACTIONS.map((k) => (
             <button key={k} type="button" className="bub-ai-item" onClick={() => runAi(k)}>
               <span className="bub-ai-icon">{AI_ACTIONS[k].icon}</span> {AI_ACTIONS[k].label}
@@ -224,7 +259,7 @@ export function BubbleMenu({
       )}
 
       {linkOpen && (
-        <div className="bub-link-bar" onMouseDown={(e) => e.stopPropagation()}>
+        <div ref={dropRef} className="bub-link-bar bub-dropdown" onMouseDown={(e) => e.stopPropagation()}>
           <div className="bub-link-row">
             <input
               autoFocus
