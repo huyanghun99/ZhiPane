@@ -709,7 +709,11 @@ export function WikiView({ space, onOpenPage }: { space: Space; onOpenPage: (id:
           6s refetch, so keeping it unmounted on other tabs avoids idle work. */}
       {tab === 'graph' && (
         <div className="wiki-graph-pane">
-          <GraphView space={space} onOpenPage={onOpenPage} />
+          <GraphView
+            space={space}
+            onOpenPage={onOpenPage}
+            onOpenTopic={(id) => navigate(wikiUrl(space.id, 'topics', id))}
+          />
         </div>
       )}
 

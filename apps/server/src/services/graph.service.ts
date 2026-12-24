@@ -20,7 +20,16 @@ export interface GraphEdge {
 export interface Graph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** True when the server capped the result set — never claim a complete graph. */
+  truncated?: boolean;
+  nodeBudget?: number;
+  edgeBudget?: number;
+  centerId?: string | null;
 }
+
+export const DEFAULT_EDGE_BUDGET = 100;
+export const DEFAULT_NODE_BUDGET = 60;
+export const MAX_EDGE_BUDGET = 500;
 
 interface EdgeRow {
   id: string;
@@ -91,6 +100,37 @@ async function buildFullGraph(edgeRows: EdgeRow[]): Promise<Graph> {
   return { nodes, edges };
 }
 
+/**
+ * Apply a bounded interaction budget to a graph. `buildFullGraph` resolves the
+ * labels of all edges first; we then keep at most `edgeLimit` edges and
+ * `nodeLimit` nodes (keeping the center node if requested) and report whether
+ * anything was cut. Edges whose endpoints are dropped are removed too so the
+ * result is always internally consistent.
+ */
+function applyBudget(
+  graph: Graph,
+  edgeLimit: number,
+  nodeLimit: number,
+  centerId?: string
+): Graph {
+  const keptNodes = graph.nodes.slice(0, nodeLimit);
+  if (centerId && !keptNodes.some((n) => n.id === centerId)) {
+    const center = graph.nodes.find((n) => n.id === centerId);
+    if (center) { keptNodes.pop(); keptNodes.push(center); }
+  }
+  const ids = new Set(keptNodes.map((n) => n.id));
+  const keptEdges = graph.edges.filter((e) => ids.has(e.source) && ids.has(e.target)).slice(0, edgeLimit);
+  const truncated = graph.edges.length > edgeLimit || graph.nodes.length > nodeLimit;
+  return {
+    nodes: keptNodes,
+    edges: keptEdges,
+    truncated,
+    edgeBudget: edgeLimit,
+    nodeBudget: nodeLimit,
+    centerId: centerId ?? null
+  };
+}
+
 export async function getGraphAroundEntity(params: { workspaceId: string; spaceId: string; sourceType: string; sourceId: string }): Promise<Graph> {
   const result = await db.execute<EdgeRow>(sql`
     SELECT e.id, e.source_type, e.source_id, e.target_type, e.target_id, e.relation_type, e.confidence, e.status, e.evidence
@@ -99,7 +139,7 @@ export async function getGraphAroundEntity(params: { workspaceId: string; spaceI
       AND ((e.source_type = ${params.sourceType} AND e.source_id = ${params.sourceId})
         OR (e.target_type = ${params.sourceType} AND e.target_id = ${params.sourceId}))
       ${LIVE_ENDPOINTS}
-    ORDER BY e.confidence DESC, e.updated_at DESC LIMIT 100
+    ORDER BY e.confidence DESC, e.updated_at DESC LIMIT ${MAX_EDGE_BUDGET}
   `);
   const graph = await buildFullGraph(result.rows);
   const centerRef = `${params.sourceType}:${params.sourceId}`;
@@ -107,18 +147,24 @@ export async function getGraphAroundEntity(params: { workspaceId: string; spaceI
     const [center] = await resolveNodeLabels(new Set([centerRef]));
     if (center) graph.nodes.unshift(center);
   }
-  return graph;
+  return applyBudget(graph, DEFAULT_EDGE_BUDGET, DEFAULT_NODE_BUDGET, params.sourceId);
 }
 
-export async function getSpaceGraph(workspaceId: string, spaceId: string): Promise<Graph> {
+export async function getSpaceGraph(workspaceId: string, spaceId: string, edgeLimit = DEFAULT_EDGE_BUDGET): Promise<Graph> {
+  const capped = Math.min(MAX_EDGE_BUDGET, Math.max(20, Math.floor(edgeLimit)));
   const result = await db.execute<EdgeRow>(sql`
     SELECT e.id, e.source_type, e.source_id, e.target_type, e.target_id, e.relation_type, e.confidence, e.status, e.evidence
     FROM knowledge_edges e
     WHERE e.workspace_id = ${workspaceId} AND e.space_id = ${spaceId} AND e.status <> 'deleted'
       ${LIVE_ENDPOINTS}
-    ORDER BY e.confidence DESC, e.updated_at DESC LIMIT 500
+    ORDER BY e.confidence DESC, e.updated_at DESC LIMIT ${capped + 1}
   `);
-  return buildFullGraph(result.rows);
+  // +1 row tells us whether more edges exist without scanning the whole table.
+  const rows = result.rows.length > capped ? result.rows.slice(0, capped) : result.rows;
+  const nodeBudget = Math.min(120, Math.max(DEFAULT_NODE_BUDGET, Math.round(capped * 0.6)));
+  const graph = await buildFullGraph(rows);
+  graph.truncated = result.rows.length > capped;
+  return applyBudget(graph, capped, nodeBudget);
 }
 
 export async function getEvidenceCard(edgeId: string): Promise<{ space_id: string; [key: string]: unknown } | null> {

@@ -52,7 +52,8 @@ graphRoutes.get('/space/:spaceId', async (c) => {
   if (!(await canViewSpace(user.id, spaceId))) return c.json({ error: 'Forbidden' }, 403);
   const result = await db.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM spaces WHERE id = ${spaceId} LIMIT 1`);
   if (!result.rows[0]) return c.json({ error: 'Not found' }, 404);
-  return c.json(await getSpaceGraph(result.rows[0].workspace_id, spaceId));
+  const limit = Number(c.req.query('limit'));
+  return c.json(await getSpaceGraph(result.rows[0].workspace_id, spaceId, Number.isFinite(limit) && limit > 0 ? limit : undefined));
 });
 
 // Rebuild AI-generated Topic edges from the current active Topics. User-made

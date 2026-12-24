@@ -5,6 +5,7 @@ import { BookOpen } from 'lucide-react';
 import { api, post } from '../../api';
 import { urls, routeToUrl, spaceSwitchUrl } from '../../nav';
 import { extractText, type PMNode } from '../../editor/prosemirror';
+import { setBlockScroll } from '../../editor/scrollTo';
 import { getTheme, cycleTheme, type ThemeMode } from '../../theme';
 // The palette pulls in pinyin-pro's dictionary (~hundreds of KB). Split it out
 // of the entry chunk and only fetch it the first time ⌘K is used — mirrors the
@@ -330,7 +331,11 @@ export function ShellLayout({ me }: { me: User }) {
     },
     [navigate, workspace, space]
   );
-  const onOpenPage = useCallback((id: string) => { if (id) navigate(urls.page(id)); }, [navigate]);
+  const onOpenPage = useCallback((id: string, chunkId?: string) => {
+    if (!id) return;
+    if (chunkId) setBlockScroll(id, chunkId);
+    navigate(urls.page(id));
+  }, [navigate]);
   const onNavigate = useCallback(
     (r: MainRoute) => navigate(routeToUrl(r, workspace?.id, space?.id)),
     [navigate, workspace, space]

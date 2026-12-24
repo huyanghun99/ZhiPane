@@ -21,6 +21,7 @@ export default defineConfig({
       'src/tests/backup.test.ts',
       'src/tests/concurrency.test.ts',
       'src/tests/external-job-lease.test.ts',
+      'src/tests/graph.budget.test.ts',
       'src/tests/job-runner.test.ts',
       'src/tests/mcp.markdown.test.ts',
       'src/tests/mcp.search.test.ts',
