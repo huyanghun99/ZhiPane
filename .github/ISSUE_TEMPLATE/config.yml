@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 下载与更新日志（Releases）
+    url: https://github.com/huyanghun99/ZhiPane/releases
+    about: 获取 Windows 一键安装包与版本发布说明

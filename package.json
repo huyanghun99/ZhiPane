@@ -2,7 +2,7 @@
   "name": "zhipane",
   "version": "0.1.0",
   "private": true,
-  "description": "ZhiPane 知织 - Personal LLM Wiki starter implementation",
+  "description": "ZhiPane 知行台 - 知行合一、AI 原生、数据完全属于你的个人一体化工作台",
   "packageManager": "pnpm@9.12.0",
   "scripts": {
     "dev": "pnpm -r --parallel dev",

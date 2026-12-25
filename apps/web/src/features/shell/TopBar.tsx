@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen, CheckSquare, ChevronDown, Compass, Loader2, LogOut, Monitor, Moon,
-  Pencil, Plus, Search, Settings, Settings2, Sun, Trash2
+  Pencil, Plus, Search, Settings, Settings2, Star, Sun, Trash2
 } from 'lucide-react';
 import { del, patch, post } from '../../api';
 import { useDialog } from '../../components/Dialog';
@@ -12,6 +12,9 @@ import { useSlidingPill } from '../../hooks/useSlidingPill';
 import { urls } from '../../nav';
 import type { ModuleKey, MainRoute, User, Workspace } from '../../types';
 import type { ThemeMode } from '../../theme';
+
+export const GITHUB_REPO_URL = 'https://github.com/huyanghun99/ZhiPane';
+export const APP_VERSION = 'v0.1.0';
 
 /** Brand mark — two offset cards with a single green node. All colours come
  *  from theme tokens so it inverts cleanly in dark mode. */
@@ -202,6 +205,10 @@ export function TopBar({ module, workspace, workspaces, onPickWorkspace, onOpenK
                   {' '}主题：{theme === 'dark' ? '深色' : theme === 'light' ? '浅色' : '跟随系统'}
                 </button>
                 <button className="more-item" onClick={() => navigate(urls.settings())}><Settings size={14} /> 全局设置</button>
+                <div className="more-sep" />
+                <a className="more-item" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
+                  <Star size={14} /> GitHub ⭐ <span className="more-item-version">{APP_VERSION}</span>
+                </a>
                 <div className="more-sep" />
                 <button className="more-item danger" onClick={onLogout}><LogOut size={14} /> 退出登录</button>
               </div>

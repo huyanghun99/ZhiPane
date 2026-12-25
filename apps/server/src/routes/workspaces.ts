@@ -6,7 +6,7 @@ import { db } from '../db/client';
 import { workspaces, workspaceMembers, spaces, spaceMembers } from '@zhipane/db';
 import { authMiddleware, type AppEnv } from '../middleware/auth';
 import { canViewWorkspace, canManageWorkspace } from '../services/permission.service';
-import { provisionDefaultWorkspace } from '../services/provision.service';
+import { ensureStarterDataForWorkspace, provisionDefaultWorkspace } from '../services/provision.service';
 import { env } from '../env';
 
 export const workspaceRoutes = new Hono<AppEnv>();
@@ -14,13 +14,22 @@ workspaceRoutes.use('*', authMiddleware);
 
 workspaceRoutes.get('/', async (c) => {
   const user = c.get('user');
-  const result = await db.execute(sql`
+  const result = await db.execute<{ id: string; settings?: Record<string, unknown> | null }>(sql`
     SELECT w.*, wm.role
     FROM workspaces w
     JOIN workspace_members wm ON wm.workspace_id = w.id
     WHERE wm.user_id = ${user.id} AND w.deleted_at IS NULL
     ORDER BY w.created_at DESC
   `);
+  // Backfill starter data for workspaces created before it existed (or whose
+  // first seeding was interrupted). Guarded by a persisted version marker.
+  for (const w of result.rows) {
+    if (w.settings?.starterSeedVersion !== 1) {
+      await ensureStarterDataForWorkspace(w.id, user.id).catch((e) => {
+        console.error('[provision] starter seed failed:', e);
+      });
+    }
+  }
   return c.json({ workspaces: result.rows });
 });
 
@@ -61,6 +70,7 @@ workspaceRoutes.post('/', zValidator('json', createWorkspaceSchema), async (c) =
     lifecycleStatus: 'active'
   }).returning();
   await db.insert(spaceMembers).values({ spaceId: space.id, userId: user.id, role: 'admin' });
+  await ensureStarterDataForWorkspace(workspace.id, user.id);
   return c.json({ workspace, space }, 201);
 });
 

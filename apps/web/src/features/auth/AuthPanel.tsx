@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { post } from '../../api';
-import { ZhiPaneLogo } from '../shell/TopBar';
+import { APP_VERSION, GITHUB_REPO_URL, ZhiPaneLogo } from '../shell/TopBar';
 import type { User } from '../../types';
 
 export function AuthPanel() {
@@ -42,6 +42,11 @@ export function AuthPanel() {
         </form>
         {mutation.error && <p className="error">{String((mutation.error as Error).message)}</p>}
         <p className="auth-hint">首个注册用户将成为实例 Owner。</p>
+        <div className="auth-footer">
+          <span>{APP_VERSION}</span>
+          <span>·</span>
+          <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">GitHub ⭐</a>
+        </div>
       </div>
     </div>
   );

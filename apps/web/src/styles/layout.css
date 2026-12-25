@@ -546,8 +546,9 @@ button.sm { padding: 6px 11px; font-size: 13px; border-radius: var(--radius-md);
 
 .more-menu { position: relative; }
 .more-pop { position: absolute; top: calc(100% + 8px); right: 0; z-index: 40; min-width: 216px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); padding: 6px; display: grid; gap: 2px; animation: popIn var(--duration-fast) var(--ease-out); transform-origin: top right; }
-.more-item { justify-content: flex-start; border: 0; background: transparent; color: var(--text-2); padding: 9px 10px; border-radius: var(--radius-md); font-size: 14px; gap: 10px; white-space: nowrap; }
+.more-item { justify-content: flex-start; border: 0; background: transparent; color: var(--text-2); padding: 9px 10px; border-radius: var(--radius-md); font-size: 14px; gap: 10px; white-space: nowrap; text-decoration: none; cursor: pointer; }
 .more-item:hover { background: var(--surface-2); }
+.more-item-version { margin-left: auto; font-size: 11px; color: var(--muted); }
 .more-item.danger { color: var(--danger); }
 .more-item.danger:hover { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); }
 .more-sep { height: 1px; background: var(--border); margin: 4px 2px; }

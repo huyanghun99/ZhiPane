@@ -11,8 +11,9 @@ import { useFavorites } from '../../hooks/useFavorites';
 import { SkeletonList } from '../../components/Skeleton';
 import { EmptyState } from '../../components/EmptyState';
 import { urls } from '../../nav';
-import { listTasks, updateTask, linkTaskPage, createTask, type Task } from '../tasks/api';
+import { updateTask, linkTaskPage, createTask, type Task } from '../tasks/api';
 import { isTodayTask } from '../tasks/taskSelectors';
+import { useTasksInfinite } from '../shell/useTasksShell';
 import type { MainRoute, PageDetail, RagSession, Space, TreeNode, Workspace } from '../../types';
 
 function flatten(tree: TreeNode[]): TreeNode[] {
@@ -71,14 +72,15 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
   const needsReviewCount = wikiStats?.needs_review_count ?? 0;
   const queuedCount = wikiStats?.queued_sources ?? 0;
 
-  const { data: taskData } = useQuery<{ tasks: Task[] }>({
-    queryKey: ['tasks-all', workspace.id],
-    queryFn: () => listTasks(workspace.id, {})
-  });
+  // Share the infinite task cache with the shell sidebar/TasksView (same key).
+  // Reading `.tasks` off the infinite-query envelope directly would hide all
+  // today's tasks on the home screen.
+  const { data: taskData } = useTasksInfinite(workspace.id);
+  const allTasks = useMemo(() => taskData?.pages.flatMap((p) => p.tasks) ?? [], [taskData]);
   const todayTasks = useMemo(() => {
     const now = new Date();
-    return (taskData?.tasks ?? []).filter((t) => isTodayTask(t, now));
-  }, [taskData]);
+    return allTasks.filter((t) => isTodayTask(t, now));
+  }, [allTasks]);
   const overdueCount = todayTasks.filter((t) => t.dueDate && new Date(t.dueDate).getTime() < Date.now()).length;
 
   const { data: sessData, isLoading: sessLoading } = useQuery<{ sessions: RagSession[] }>({
@@ -167,7 +169,7 @@ export function HomeView({ workspace, space, onSelectPage, onNavigate, onNewNote
 
   const completeTask = (id: string) => {
     if (doneIds.has(id)) return;
-    const task = (taskData?.tasks ?? []).find((t) => t.id === id);
+    const task = allTasks.find((t) => t.id === id);
     setDoneIds((prev) => new Set(prev).add(id));
     completeTaskMut.mutate(id, {
       onSuccess: () => {

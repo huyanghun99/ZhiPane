@@ -31,7 +31,7 @@ export function Onboarding({ onClose, onCreateSpace }: { onClose: () => void; on
     <div className="cmdk-backdrop">
       <div className="onboarding" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="新手引导">
         <div className="onboarding-head">
-          <span className="onboarding-brand"><Sparkles size={16} /> ZhiPane</span>
+          <span className="onboarding-brand"><Sparkles size={16} /> ZhiPane 知行台</span>
           <button className="onboarding-skip" onClick={finish}>跳过</button>
         </div>
         <div className="onboarding-body">
